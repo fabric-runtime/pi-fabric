@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AgentOptions, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/compat";
-import type { Storage } from "@earendil-works/pi-durable";
+import type { HarnessOptions, Storage } from "@earendil-works/pi-durable";
 import {
   AgentSession, convertToLlm, DefaultResourceLoader, getAgentDir, ModelRuntime,
   SessionManager, SettingsManager,
@@ -22,7 +22,7 @@ const absolute = (path: string) => resolve(path === "~" ? homedir() : path.start
  * Storage is borrowed; close settles this host but does not close its storage.
  */
 export async function createDurableAgentSession(
-  options: CreateAgentSessionOptions & { storage: Storage; runId: string; fabricJournalDirectory?: string },
+  options: CreateAgentSessionOptions & { storage: Storage; runId: string; fabricJournalDirectory?: string; env?: HarnessOptions["env"] },
 ): Promise<{ session: AgentSession; agent: DurableAgent; close(): Promise<void> }> {
   if (!options.runId.trim()) throw new Error("A durable session requires a non-empty runId");
   const cwd = absolute(options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd());
@@ -140,6 +140,7 @@ export async function createDurableAgentSession(
   const agent = new DurableAgent({
     ...agentOptions, models: modelRuntime, storage: borrowedStorage, runId: options.runId,
     ...(options.fabricJournalDirectory ? { fabricJournalDirectory: options.fabricJournalDirectory } : {}),
+    ...(options.env ? { env: options.env } : {}),
   });
   try {
     if (!hasHistory) sessionManager.appendModelChange(model.provider, model.id);

@@ -6,7 +6,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Agent, runToolCall, type AgentOptions, type AgentEvent, type AgentMessage, type AgentState, type AgentTurnContext, type AgentContext, type AgentToolResult } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage, getCurrentTools, getToolStateChanges, toToolDeclaration, normalizeContext } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ImageContent, Message, Models, ToolResultMessage } from "@earendil-works/pi-ai";
-import { Harness, createRegistry, defineDoc, defineTask, type Storage, type TaskId, type Tx, type Conversation, type JsonObject } from "@earendil-works/pi-durable";
+import { Harness, createRegistry, defineDoc, defineTask, type HarnessOptions, type Storage, type TaskId, type Tx, type Conversation, type JsonObject } from "@earendil-works/pi-durable";
 
 type JsonValue = JsonObject[string];
 
@@ -73,7 +73,7 @@ type Listener = (event: AgentEvent, signal: AbortSignal) => void | Promise<void>
 
 /** A public-API Agent facade over restartable pi-durable tasks. */
 export class DurableAgent extends Agent {
-  private readonly durableOptions: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string };
+  private readonly durableOptions: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string; env?: HarnessOptions["env"] };
   private readonly observers = new Set<Listener>();
   private readonly registry = createRegistry();
   private engine?: Harness;
@@ -109,7 +109,7 @@ export class DurableAgent extends Agent {
   private readonly runTask;
 
   /** `fabricJournalDirectory` lets an interrupted fabric_exec resume from a crash journal. */
-  constructor(options: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string }) {
+  constructor(options: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string; env?: HarnessOptions["env"] }) {
     super(options);
     if (!options.runId) throw new Error("DurableAgent requires a non-empty runId");
     this.durableOptions = options;
@@ -500,7 +500,8 @@ export class DurableAgent extends Agent {
         const value = Reflect.get(target, key, target);
         return typeof value === "function" ? value.bind(target) : value;
       } });
-      const harness = await Harness.open(borrowed, { models: this.durableOptions.models, registry: this.registry }, BACKGROUND_CONTEXT);
+      const { env } = this.durableOptions;
+      const harness = await Harness.open(borrowed, { models: this.durableOptions.models, registry: this.registry, ...(env ? { env } : {}) }, BACKGROUND_CONTEXT);
       this.engine = harness;
       this.root = await harness.root(BACKGROUND_CONTEXT);
       const ledger = await harness.snapshot(Ledger, this.root.id, BACKGROUND_CONTEXT);
