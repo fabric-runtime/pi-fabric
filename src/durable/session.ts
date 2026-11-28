@@ -10,6 +10,7 @@ import {
   type CreateAgentSessionOptions, type ExtensionRunner,
 } from "@earendil-works/pi-coding-agent";
 import { DurableAgent } from "./agent.js";
+import { createEnvBaseTools } from "./env-tools.js";
 import { resolveNativeToolSelection } from "../core/child-tool-allowlist.js";
 
 const absolute = (path: string) => resolve(path === "~" ? homedir() : path.startsWith("~/") ? join(homedir(), path.slice(2)) : path);
@@ -140,7 +141,7 @@ export async function createDurableAgentSession(
   const agent = new DurableAgent({
     ...agentOptions, models: modelRuntime, storage: borrowedStorage, runId: options.runId,
     ...(options.fabricJournalDirectory ? { fabricJournalDirectory: options.fabricJournalDirectory } : {}),
-    ...(options.env ? { env: options.env } : {}),
+    ...(options.env ? { env: options.env, envCwd: cwd } : {}),
   });
   try {
     if (!hasHistory) sessionManager.appendModelChange(model.provider, model.id);
@@ -148,9 +149,20 @@ export async function createDurableAgentSession(
     const excluded = new Set(options.excludeTools);
     const selection = resolveNativeToolSelection(options.tools,
       settingsManager.getDefaultTools() ?? ["read", "bash", "edit", "write"], options.noTools);
+    // The native built-ins are built with cwd alone, so a host-supplied
+    // environment never reaches their file and process operations. Override
+    // the built-in loadout only when the host supplies one.
+    const shellCommandPrefix = settingsManager.getShellCommandPrefix();
+    const shellPath = settingsManager.getShellPath();
+    const baseTools = options.env ? createEnvBaseTools({ cwd,
+      resolve: () => agent.executionEnv(),
+      read: { autoResizeImages: settingsManager.getImageAutoResize() },
+      bash: { ...(shellCommandPrefix ? { commandPrefix: shellCommandPrefix } : {}), ...(shellPath ? { shellPath } : {}) },
+    }) : undefined;
     const session = new AgentSession({
       agent, cwd, sessionManager, settingsManager, resourceLoader, modelRuntime,
       extensionRunnerRef,
+      ...(baseTools ? { baseToolsOverride: baseTools } : {}),
       ...(options.customTools ? { customTools: options.customTools } : {}),
       ...(options.scopedModels ? { scopedModels: options.scopedModels } : {}),
       ...(options.sessionStartEvent ? { sessionStartEvent: options.sessionStartEvent } : {}),

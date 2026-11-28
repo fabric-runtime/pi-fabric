@@ -7,6 +7,7 @@ import { Agent, runToolCall, type AgentOptions, type AgentEvent, type AgentMessa
 import { getCurrentSystemMessage, getCurrentTools, getToolStateChanges, toToolDeclaration, normalizeContext } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ImageContent, Message, Models, ToolResultMessage } from "@earendil-works/pi-ai";
 import { Harness, createRegistry, defineDoc, defineTask, type HarnessOptions, type Storage, type TaskId, type Tx, type Conversation, type JsonObject } from "@earendil-works/pi-durable";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 
 type JsonValue = JsonObject[string];
 
@@ -73,7 +74,7 @@ type Listener = (event: AgentEvent, signal: AbortSignal) => void | Promise<void>
 
 /** A public-API Agent facade over restartable pi-durable tasks. */
 export class DurableAgent extends Agent {
-  private readonly durableOptions: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string; env?: HarnessOptions["env"] };
+  private readonly durableOptions: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string; env?: HarnessOptions["env"]; envCwd?: string };
   private readonly observers = new Set<Listener>();
   private readonly registry = createRegistry();
   private engine?: Harness;
@@ -109,7 +110,7 @@ export class DurableAgent extends Agent {
   private readonly runTask;
 
   /** `fabricJournalDirectory` lets an interrupted fabric_exec resume from a crash journal. */
-  constructor(options: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string; env?: HarnessOptions["env"] }) {
+  constructor(options: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string; env?: HarnessOptions["env"]; envCwd?: string }) {
     super(options);
     if (!options.runId) throw new Error("DurableAgent requires a non-empty runId");
     this.durableOptions = options;
@@ -536,6 +537,20 @@ export class DurableAgent extends Agent {
       else harness.observeCommits({ advance, end: () => {} });
       this.releaseStartup(true);
     })().catch(error => { this.releaseStartup(false); throw error; });
+  }
+  /**
+   * The host environment for this session's durable root conversation, built by
+   * `env` at each use; `undefined` when no builder is configured. Tools route
+   * their file and process operations through it so the host can run them in a
+   * sandbox or on another machine. The root conversation records no agent cwd,
+   * so the session passes the directory its tools resolve against.
+   */
+  async executionEnv(): Promise<ExecutionEnv | undefined> {
+    const build = this.durableOptions.env;
+    if (!build) return undefined;
+    await this.open();
+    const { envCwd } = this.durableOptions;
+    return build({ conversationId: this.root!.id, ...(envCwd ? { cwd: envCwd } : {}), read: this.engine! }, BACKGROUND_CONTEXT);
   }
   /** Resolves only after all controls accepted so far have committed. */
   awaitControls(): Promise<void> { return this.admission; }

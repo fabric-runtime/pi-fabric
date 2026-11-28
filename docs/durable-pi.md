@@ -586,6 +586,19 @@ await host.session.prompt("...");
 // Shutdown: await host.close(); await lease.storage.close(BACKGROUND_CONTEXT); await lease.release();
 ```
 
+**Host environment (`env`).** An optional `env: HarnessOptions["env"]` builder is
+forwarded to `Harness.open`, and its result also backs the session's native
+`read`, `bash`, `edit` and `write` tools: their file and process operations use
+the `ExecutionEnv` the builder returns for the root conversation, with `cwd` set
+to the session directory. The builder is called for each tool call, so it may
+start a sandbox or connect to another machine; returning `undefined` keeps that
+call local. Tool paths are resolved to absolute paths with the session cwd before
+they reach the environment, so a remote or sandboxed file system must expose the
+same paths. The environment's shell uses its own environment, never the host
+process environment. `grep`, `find`, `ls` and `powershell` stay local, and the
+overridden built-ins use the SDK's default rendering instead of the native tool
+renderers. Without `env`, the native tools are untouched.
+
 **Worker role.** `declareWorkerSessionRole(sessionManager)` appends the same
 worker-role entry described under "Worker role" above to a session you already
 opened. It returns `"seeded"` when it wrote the entry and `"already-seeded"`
