@@ -399,6 +399,21 @@ describe("Fabric core tool parity rendering", () => {
     expect(rendered!.lines).toContain("╰─ Full output: /tmp/bash.log");
   });
 
+  it("renders fullOutputError when truncated bash output could not be saved", () => {
+    const call = audit("bash", {
+      args: { command: "seq 1 5000" },
+      result: {
+        ok: true,
+        output: "line 1\nline 2",
+        details: { fullOutputError: "ENOSPC: no space left on device", truncation: { truncated: true } },
+      },
+      success: true,
+    });
+    const rendered = renderCoreToolBody(call, theme, options());
+    expect(rendered!.lines).toContain("├─ Output truncated by bash");
+    expect(rendered!.lines).toContain("╰─ Could not save full output: ENOSPC: no space left on device");
+  });
+
   it("keeps bash command rows aligned when the command embeds raw carriage returns", async () => {
     const command = [
       "sleep 15",

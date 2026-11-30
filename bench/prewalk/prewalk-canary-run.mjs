@@ -225,7 +225,6 @@ const env = {
   PREWALK_CANARY_TELEMETRY: path.join(outDir, "telemetry.jsonl"),
   PREWALK_CANARY_MAX_TURNS: String(turns),
   PI_SKIP_VERSION_CHECK: "1",
-  PI_TELEMETRY: "0",
 };
 for (const key of Object.keys(env)) {
   if (

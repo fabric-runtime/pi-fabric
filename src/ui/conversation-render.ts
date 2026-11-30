@@ -603,7 +603,13 @@ export class FabricConversationTranscriptRenderer {
       component.appendOutput(terminalSafe(message.output ?? "", false));
       // Mirrors interactive-mode: only the truncated flag is known at this point.
       const truncation = message.truncated ? ({ truncated: true } as TruncationResult) : undefined;
-      component.setComplete(message.exitCode, message.cancelled, truncation, message.fullOutputPath);
+      component.setComplete(
+        message.exitCode,
+        message.cancelled,
+        truncation,
+        message.fullOutputPath,
+        message.fullOutputError,
+      );
       return component;
     });
     record.component.setExpanded(options.toolsExpanded);

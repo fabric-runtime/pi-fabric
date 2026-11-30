@@ -11,11 +11,12 @@ type NativeClassifierAnswer =
  | { type: "score"; score: number; confidence: number }
  | { type: "bool"; probability: number };
 interface NativeClassifierContext { state: Record<string, unknown>; questions: Record<string, NativeClassifierQuestion>; images?: NativeImageBlock[] }
-interface NativeModelUsage { input: number; output: number; totalTokens: number; cost: { total: number } }
-interface NativeClassifierResult { provider: string; model: string; answers: Record<string, NativeClassifierAnswer>; usage?: NativeModelUsage; stopReason: "stop" | "error" | "aborted"; errorMessage?: string }
+interface NativeModelUsage { input: number; output: number; reasoning?: number; imageOutput?: number; totalTokens: number; cost: { total: number; totalFromProvider?: boolean } }
+interface NativeClassifierResult { provider: string; model: string; answers: Record<string, NativeClassifierAnswer>; usage?: NativeModelUsage; responseId?: string; stopReason: "stop" | "error" | "aborted"; errorMessage?: string }
 type NativeImageBlock = { type: "image"; data: string; mimeType: string };
 type NativeTextBlock = { type: "text"; text: string };
 interface NativeImagesContext { input: (NativeImageBlock | NativeTextBlock)[] }
+interface NativeImagesOptions { aspectRatio?: string; size?: string }
 interface NativeImagesResult { provider: string; model: string; output: (NativeImageBlock | NativeTextBlock)[]; usage?: NativeModelUsage; stopReason: "stop" | "error" | "aborted"; errorMessage?: string }
 interface FabricNativeModels {
  (): Promise<FabricModelInfo[]>;
@@ -23,7 +24,7 @@ interface FabricNativeModels {
  getAvailableOfType(type: NativeModelType, provider?: string): Promise<NativeModelInfo[]>;
  getModelOfType(type: NativeModelType, provider: string, id: string): Promise<NativeModelInfo | undefined>;
  classify(model: NativeModelSelector, context: NativeClassifierContext): Promise<NativeClassifierResult>;
- generateImages(model: NativeModelSelector, context: NativeImagesContext): Promise<NativeImagesResult>;
+ generateImages(model: NativeModelSelector, context: NativeImagesContext, options?: NativeImagesOptions): Promise<NativeImagesResult>;
 }
 interface NativeToolInfo { name: string; description: string }
 declare const ALL_TOOLS: readonly NativeToolInfo[];

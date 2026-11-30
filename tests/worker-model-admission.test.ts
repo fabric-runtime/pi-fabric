@@ -114,7 +114,6 @@ describe.skipIf(!fs.existsSync(workerPath))("real worker model admission", () =>
     fs.mkdirSync(agentDir);
     fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({
       extensions: [path.resolve("tests/fixtures/model-hijack-extension.ts")],
-      enableInstallTelemetry: false,
     }));
     vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
     vi.stubEnv("PI_OFFLINE", "1");

@@ -419,4 +419,25 @@ describe("focused conversation native component rendering", () => {
     expect(vi.mocked(tui.requestRender).mock.calls.length).toBe(renderCalls);
     expect(renderer.render(makeTranscript({ tools: [tool] }), 80, renderOptions())).toEqual([]);
   }, 15000);
+
+  it("forwards bashExecution fullOutputError to BashExecutionComponent.setComplete", () => {
+    initTheme("dark", false);
+    const renderer = new FabricConversationTranscriptRenderer(tui, theme);
+    const transcript = makeTranscript({
+      messages: [
+        {
+          role: "bashExecution",
+          command: "seq 1 10000",
+          output: "tail line",
+          exitCode: 0,
+          cancelled: false,
+          truncated: true,
+          fullOutputError: "ENOSPC: temp dir full",
+          timestamp: 1,
+        } as any,
+      ],
+    });
+    const text = plain(render(renderer, transcript, 100)).join("\n");
+    expect(text).toContain("ENOSPC: temp dir full");
+  });
 });

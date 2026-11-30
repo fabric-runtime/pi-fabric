@@ -203,6 +203,28 @@ describe("native Pi codemode bridge", () => {
     const f = fixture(); const result = await f.run('const r = await models.generateImages({provider:"test",id:"paint"},{input:[{type:"text",text:"paint"}]}); for (const b of r.output) if(b.type === "image") image(b); return {image_url:"data:image/png;base64,aGVsbG8="};');
     expect(result.success, result.error).toBe(true); expect(result.media).toHaveLength(1); expect(result.usage?.totalTokens).toBe(5); expect(f.registry.generateImages).toHaveBeenCalledTimes(1);
   });
+  it("forwards generateImages aspectRatio/size options, rejects unknown keys, and preserves 1.7 usage fields", async () => {
+    const f = fixture();
+    f.registry.generateImages.mockResolvedValue({
+      provider: "test",
+      model: "paint",
+      stopReason: "stop",
+      output: [{ type: "image", mimeType: "image/png", data: "aGVsbG8=" }],
+      usage: { input: 10, output: 120, reasoning: 20, imageOutput: 100, totalTokens: 130, cost: { input: 0.01, output: 0.05, cacheRead: 0, cacheWrite: 0, total: 0.06, totalFromProvider: true } },
+    } as any);
+    const ok = await f.run('return await models.generateImages({provider:"test",id:"paint"},{input:[{type:"text",text:"poster"}]},{aspectRatio:" 16:9 ",size:"2K"});');
+    expect(ok.success, ok.error ?? JSON.stringify(ok.typeErrors)).toBe(true);
+    expect(f.registry.generateImages).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "test", id: "bool" }),
+      { input: [{ type: "text", text: "poster" }] },
+      expect.objectContaining({ aspectRatio: "16:9", size: "2K", signal: expect.any(AbortSignal) }),
+    );
+    expect(ok.usage).toMatchObject({ reasoning: 20, imageOutput: 100, totalTokens: 130, cost: { total: 0.06, totalFromProvider: true } });
+
+    const rejected = await f.run('return await tools.call({ref:"native.generateImages",args:{model:{provider:"test",id:"paint"},context:{input:[{type:"text",text:"x"}]},options:{apiKey:"secret"}}});');
+    expect(rejected.success).toBe(false);
+    expect(f.registry.generateImages).toHaveBeenCalledTimes(1);
+  });
   it("allows only one concurrent successful store commit from a shared snapshot", async () => {
     const f = fixture(); let calls = 0; let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });

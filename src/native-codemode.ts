@@ -15,11 +15,12 @@ const question = { oneOf: [
 ] };
 const imageBlock = object({ type: { const: "image" }, data: { type: "string", maxLength: 16_777_216 }, mimeType: string });
 const block = { oneOf: [object({ type: { const: "text" }, text: string }), imageBlock] };
+const imageOptions = object({ aspectRatio: { type: "string", minLength: 1, maxLength: 64 }, size: { type: "string", minLength: 1, maxLength: 64 } }, []);
 const descriptors: FabricActionDescriptor[] = [
   ...["getModelsOfType", "getAvailableOfType"].map(name => ({ name, description: "Native Pi model catalog (credentials remain host-side).", inputSchema: catalog, risk: "read" as const })),
   { name: "getModelOfType", description: "Find a native Pi model.", inputSchema: object({ type, provider: string, id: string }), risk: "read" },
   { name: "classify", description: "Answer typed questions using the native Pi classifier registry.", inputSchema: object({ model, context: object({ state: { type: "object", additionalProperties: true }, questions: { type: "object", additionalProperties: question, minProperties: 1, maxProperties: 1_000 }, images: { type: "array", items: imageBlock, maxItems: 1_000 } }, ["state", "questions"]) }), risk: "network" },
-  { name: "generateImages", description: "Generate images using the native Pi image registry.", inputSchema: object({ model, context: object({ input: { type: "array", items: block, maxItems: 1_000 } }) }), risk: "network" },
+  { name: "generateImages", description: "Generate images using the native Pi image registry.", inputSchema: object({ model, context: object({ input: { type: "array", items: block, maxItems: 1_000 } }), options: imageOptions }, ["model", "context"]), risk: "network" },
   { name: "load", description: "Read the branch-local JSON script store.", inputSchema: object({}), risk: "read" },
   { name: "store", description: "Stage branch-local JSON state; committed only after successful execution.", inputSchema: object({ values: { type: "object", additionalProperties: true } }), risk: "write" },
 ];
@@ -161,14 +162,47 @@ export class NativeCodemodeProvider implements FabricProvider {
       } else {
         const selected = registry.getModelOfType("image", selector.provider, selector.id);
         if (!selected) throw new Error(`Unknown image model: ${selector.provider}/${selector.id}`);
-        result = await registry.generateImages(selected, args.context as unknown as ImagesContext, context.signal ? { signal: context.signal } : {});
+        const rawOptions = args.options;
+        const imageRequestOptions: { aspectRatio?: string; size?: string } = {};
+        if (rawOptions !== undefined && rawOptions !== null) {
+          if (typeof rawOptions !== "object" || Array.isArray(rawOptions)) {
+            throw new Error("models.generateImages() expects an options object as its third argument");
+          }
+          const record = rawOptions as Record<string, unknown>;
+          for (const key of Object.keys(record)) {
+            if (key !== "aspectRatio" && key !== "size") {
+              throw new Error(`models.generateImages() does not accept options.${key}`);
+            }
+          }
+          if (record.aspectRatio !== undefined) {
+            if (typeof record.aspectRatio !== "string" || record.aspectRatio.trim().length === 0) {
+              throw new Error("models.generateImages() options.aspectRatio must be a non-empty string");
+            }
+            imageRequestOptions.aspectRatio = record.aspectRatio.trim();
+          }
+          if (record.size !== undefined) {
+            if (typeof record.size !== "string" || record.size.trim().length === 0) {
+              throw new Error("models.generateImages() options.size must be a non-empty string");
+            }
+            imageRequestOptions.size = record.size.trim();
+          }
+        }
+        result = await registry.generateImages(selected, args.context as unknown as ImagesContext, {
+          ...imageRequestOptions,
+          ...(context.signal ? { signal: context.signal } : {}),
+        });
       }
       if (result.usage) {
         const usage = result.usage;
         tx.usage.push({
           input: usage.input ?? 0, output: usage.output ?? 0, totalTokens: usage.totalTokens ?? ((usage.input ?? 0) + (usage.output ?? 0)),
           cacheRead: usage.cacheRead ?? 0, cacheWrite: usage.cacheWrite ?? 0,
-          cost: { input: usage.cost?.input ?? 0, output: usage.cost?.output ?? 0, cacheRead: usage.cost?.cacheRead ?? 0, cacheWrite: usage.cost?.cacheWrite ?? 0, total: usage.cost?.total ?? 0 },
+          ...(usage.reasoning !== undefined ? { reasoning: usage.reasoning } : {}),
+          ...(usage.imageOutput !== undefined ? { imageOutput: usage.imageOutput } : {}),
+          cost: {
+            input: usage.cost?.input ?? 0, output: usage.cost?.output ?? 0, cacheRead: usage.cost?.cacheRead ?? 0, cacheWrite: usage.cost?.cacheWrite ?? 0, total: usage.cost?.total ?? 0,
+            ...(usage.cost?.totalFromProvider !== undefined ? { totalFromProvider: usage.cost.totalFromProvider } : {}),
+          },
         });
       }
       if (JSON.stringify(result).length > 16_777_216) throw new Error("Native model response exceeds 16777216 characters");

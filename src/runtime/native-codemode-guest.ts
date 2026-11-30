@@ -5,7 +5,7 @@ const __nativeModels = Object.assign(() => __call("fabric.$models", {}), {
   getAvailableOfType: (type, provider) => __call("native.getAvailableOfType", { type, provider }),
   getModelOfType: (type, provider, id) => __call("native.getModelOfType", { type, provider, id }),
   classify: (model, context) => __call("native.classify", { model: { provider: model.provider, id: model.id }, context }),
-  generateImages: (model, context) => __call("native.generateImages", { model: { provider: model.provider, id: model.id }, context }),
+  generateImages: (model, context, options) => __call("native.generateImages", options === undefined || options === null ? { model: { provider: model.provider, id: model.id }, context } : { model: { provider: model.provider, id: model.id }, context, options }),
 });
 __toolsBase.models = Object.freeze(__nativeModels);
 globalThis.models = __toolsBase.models;

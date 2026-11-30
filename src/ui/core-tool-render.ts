@@ -1515,7 +1515,12 @@ const renderBash = (
     pushArcItem(lines, arcItem(theme, `Output truncated by ${audit.tool ?? "shell"}`));
   }
   const fullOutputPath = stringOf(resultDetails(audit)?.fullOutputPath);
-  if (fullOutputPath) pushArcItem(lines, arcItem(theme, `Full output: ${escapeControlChars(fullOutputPath)}`));
+  const fullOutputError = stringOf(resultDetails(audit)?.fullOutputError);
+  if (fullOutputPath) {
+    pushArcItem(lines, arcItem(theme, `Full output: ${escapeControlChars(fullOutputPath)}`));
+  } else if (fullOutputError) {
+    pushArcItem(lines, arcItem(theme, `Could not save full output: ${escapeControlChars(fullOutputError)}`));
+  }
   return { lines, hidden: selected.hidden };
 };
 

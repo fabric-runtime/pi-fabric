@@ -109,6 +109,9 @@ const aggregateUsage = (usages: Usage[]): Usage => ({
   ...(usages.some((usage) => usage.reasoning !== undefined)
     ? { reasoning: usages.reduce((total, usage) => total + (usage.reasoning ?? 0), 0) }
     : {}),
+  ...(usages.some((usage) => usage.imageOutput !== undefined)
+    ? { imageOutput: usages.reduce((total, usage) => total + (usage.imageOutput ?? 0), 0) }
+    : {}),
   totalTokens: usages.reduce((total, usage) => total + usage.totalTokens, 0),
   cost: {
     input: usages.reduce((total, usage) => total + usage.cost.input, 0),
@@ -116,6 +119,9 @@ const aggregateUsage = (usages: Usage[]): Usage => ({
     cacheRead: usages.reduce((total, usage) => total + usage.cost.cacheRead, 0),
     cacheWrite: usages.reduce((total, usage) => total + usage.cost.cacheWrite, 0),
     total: usages.reduce((total, usage) => total + usage.cost.total, 0),
+    ...(usages.every((usage) => usage.cost.totalFromProvider === true)
+      ? { totalFromProvider: true }
+      : {}),
   },
 });
 
