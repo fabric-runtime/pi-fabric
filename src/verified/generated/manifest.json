@@ -18,7 +18,7 @@
     "proofs/execution.ts": "cd8d6383501e0997a6a62d12ae131630ae345ad4c5e902427a70e78f8da979f3",
     "proofs/actor-name.ts": "777738fad15d31e9367d4290f6f4f8f3178a41adbedc4c889222ba317552d358",
     "proofs/prompt-guidance.ts": "dba83fcc37ae159fbd82187524142d87dc8bc99ad32505d7a5c1bc8fa0bb583c",
-    "proofs/daemon.ts": "92cda056dab5abeb951e1d38cca9245743f22d22203a9ee40461d0ff5387efa0",
+    "proofs/daemon.ts": "1aee5ec802b1aebab6f56ce23025687cc0a9bc38bd0727a6ba01321996481cc6",
     "scripts/verified-kernels.ts": "c87071e9b8096f76435393c57f813a8c4ff0fa89bc39b1f18b15068defc50e10",
     "scripts/verified-kernel-pool.ts": "7869f607e4ff87ac219fe2b14df06887fbc56a43c783118e64387f477e5ead42",
     "scripts/verified-kernel-worker.ts": "d9a9a4a6e80d92f515ee4f8018193418d6937255688cf2f7e52953813bc65a4f"
@@ -52,8 +52,8 @@
     "src/verified/generated/actor-name.d.ts": "3e00439ecf058ab0b5469ada393dd6beaa93e421c1516f33bc20211034550543",
     "src/verified/generated/prompt-guidance.js": "0a3d7508cbfb03b2235aee54cdac1ffac39b429f9e3099041bfe5d1eeeac9f3d",
     "src/verified/generated/prompt-guidance.d.ts": "26066636a3f3477579673dfcac1521cbfea3206ce7ec80a378386c95111730f0",
-    "src/verified/generated/daemon.js": "e7dfb0d253baa1354b38736a29c6b99c8142d312fd73b115569299b2fb48377c",
-    "src/verified/generated/daemon.d.ts": "ecd5e00478a6d7043eb9bbc793eed29e39d12e8205028978b3bf4bbf5f564347"
+    "src/verified/generated/daemon.js": "b55562885f6bdc70108b354e43d15f8a6b6476196ef6880075998eab7ac80f49",
+    "src/verified/generated/daemon.d.ts": "bff683ffb7ea929de234d1e57b33e3de455ec10b58a73d7c985b28a05854d6de"
   },
   "claims": {
     "policy": [
@@ -199,7 +199,16 @@
       "daemonAuthGate: auth_authenticated_rpc_allowed: an authenticated open connection admits non-hello RPCs and stays authenticated",
       "daemonAuthGate: auth_never_authenticates_on_bad_token: transitioning from unauthenticated to authenticated requires matching protocol and token",
       "daemonApprovalStep: approval_write_policy_dominates: writeDenied on an initial request always transitions to Denied with Block; approval_auto_allow_exact: allowed non-prompting or nested initial requests transition to Approved with Allow; approval_ask_parks: top-level mutating initial requests requiring approval transition to Pending with Park; approval_pending_approve_exact: Approve moves Pending to Approved with Allow and is a Noop from every other state; approval_pending_deny_exact: Deny moves Pending to Denied with Block and is a Noop from every other state; approval_pending_expire_exact: Expire moves Pending to Expired with Block and is a Noop from every other state; approval_terminal_final: Approved, Denied, and Expired never change state on any event",
-      "daemonIdleStep: idle_armed_requires_empty: IdleArmed holds only with zero clients, zero active runs, and positive idleExitMs; idle_never_closes_while_busy: Tick never closes or arms idle when clients or activeRuns remain; idle_zero_disables_auto_exit: Tick never closes or arms idle when idleExitMs is zero; idle_arms_when_empty: Tick from empty Running with positive idleExitMs arms idle without closing; idle_closes_only_after_deadline: Tick from empty IdleArmed closes iff now reaches idleSince + idleExitMs; idle_connect_exact: ClientConnect on an open daemon increments clients by one and returns to Running; idle_disconnect_exact: ClientDisconnect decrements positive clients without underflow; idle_run_start_exact: RunStart on an open daemon increments activeRuns by one and returns to Running; idle_run_end_exact: RunEnd decrements positive activeRuns without underflow; idle_shutdown_closes: Shutdown on an open daemon always transitions to Closing with shouldClose; idle_closing_final: once Closing, no event reopens the daemon or fires a second shouldClose"
+      "daemonIdleStep: idle_armed_requires_empty: IdleArmed holds only with zero clients, zero active runs, and positive idleExitMs; idle_never_closes_while_busy: Tick never closes or arms idle when clients or activeRuns remain; idle_zero_disables_auto_exit: Tick never closes or arms idle when idleExitMs is zero; idle_arms_when_empty: Tick from empty Running with positive idleExitMs arms idle without closing; idle_closes_only_after_deadline: Tick from empty IdleArmed closes iff now reaches idleSince + idleExitMs; idle_connect_exact: ClientConnect on an open daemon increments clients by one and returns to Running; idle_disconnect_exact: ClientDisconnect decrements positive clients without underflow; idle_run_start_exact: RunStart on an open daemon increments activeRuns by one and returns to Running; idle_run_end_exact: RunEnd decrements positive activeRuns without underflow; idle_shutdown_closes: Shutdown on an open daemon always transitions to Closing with shouldClose; idle_closing_final: once Closing, no event reopens the daemon or fires a second shouldClose",
+      "daemonExtensionBridge: ext_bridge_fabric_native: pi-fabric itself is always handled natively and never double-loaded",
+      "daemonExtensionBridge: ext_bridge_load_failure_fails_closed: unreadable or broken third-party extensions always require isolated fallback",
+      "daemonExtensionBridge: ext_bridge_durable_export_native: healthy extensions exporting native pi-durable modules run natively without shims",
+      "daemonExtensionBridge: ext_bridge_interactive_tui_isolates: interactive sessions with custom TUI renderers require isolated fallback",
+      "daemonExtensionBridge: ext_bridge_ui_only_skips: UI-only extensions without providers, tools, or runtime hooks never force headless fallback",
+      "daemonExtensionBridge: ext_bridge_disabled_isolates_legacy: disabling the bridge forces legacy provider, tool, or hook extensions to fall back",
+      "daemonExtensionBridge: ext_bridge_provider_only_shared: provider-only legacy extensions share once per shard when bridging is enabled",
+      "daemonExtensionBridge: ext_bridge_runtime_scoped: legacy runtime-hook or custom-tool extensions use the per-conversation scoped bridge",
+      "daemonExtensionBridge: ext_bridge_fallback_exact: requiresFallback holds if and only if disposition is RequireIsolatedWorker"
     ]
   }
 }

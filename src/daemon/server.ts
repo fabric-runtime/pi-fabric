@@ -35,6 +35,7 @@ import {
   resolveDaemonPaths,
   type DaemonAnswerApprovalParams,
   type DaemonBashExecParams,
+  type DaemonCommandInfo,
   type DaemonConfigureParams,
   type DaemonConversationSummary,
   type DaemonCreateConversationParams,
@@ -46,6 +47,7 @@ import {
   type DaemonPendingApproval,
   type DaemonRpcEvent,
   type DaemonRpcRequest,
+  type DaemonRunCommandParams,
   type DaemonShardStatus,
   type DaemonStatusSnapshot,
   type DaemonSubmitParams,
@@ -54,6 +56,7 @@ import {
 } from "./protocol.js";
 import { DaemonShard, type DaemonShardCoordinatorBridge, type DaemonWatchCallbacks } from "./shard.js";
 import type { DaemonConversationMeta } from "./policy-extension.js";
+import type { PiExtensionFactoryEntry } from "./pi-extension-bridge.js";
 
 export interface DaemonServerOptions {
   agentDir?: string;
@@ -65,7 +68,7 @@ export interface DaemonServerOptions {
   idleExitMs?: number;
   contextRetentionMs?: number;
   documentRetentionMs?: number;
-  /** Run all shards in-process instead of forking child processes (auto-enabled when custom JS models/extensions/providers/storageFactory are supplied). */
+  /** Run all shards in-process instead of forking child processes (auto-enabled when custom JS models/extensions/providers/storageFactory/factories are supplied). */
   inProcessShards?: boolean;
   /** Optional injected Models factory for offline tests/benchmarks/embedders. */
   models?: Models;
@@ -79,6 +82,16 @@ export interface DaemonServerOptions {
   providers?: Readonly<Record<string, FabricDurableProvider>>;
   /** Optional custom pi-durable `Storage` factory for embedded hosts (defaults to `openNodeSqliteStorage`). */
   storageFactory?: (shardId: number, dbPath: string) => Promise<Storage>;
+  /** Automatically bridge compatible Pi ExtensionAPI extensions (providers, tools, hooks) inside shards (default true). */
+  bridgePiExtensions?: boolean;
+  /** Auto-discover Pi extensions from settings.json / .pi/extensions (defaults to true when using default ModelRuntime). */
+  loadPiExtensions?: boolean;
+  /** Explicit Pi extension file paths to bridge into shards. */
+  piExtensionPaths?: readonly string[];
+  /** Explicit inline Pi ExtensionFactory instances to bridge into shards (auto-enables inProcessShards). */
+  piExtensionFactories?: readonly PiExtensionFactoryEntry[];
+  /** Explicit native `pi-durable` extension module paths to load directly. */
+  durableExtensionPaths?: readonly string[];
 }
 
 interface ShardHandle {
@@ -87,6 +100,8 @@ interface ShardHandle {
   status(): Promise<DaemonShardStatus>;
   listModels(refresh?: boolean): Promise<DaemonModelSummary[]>;
   defaultModelRef(): Promise<string | undefined>;
+  listCommands(): Promise<DaemonCommandInfo[]>;
+  runCommand(conversationId: string, name: string, args?: string): Promise<{ handled: boolean; output?: string }>;
   createConversation(params: DaemonCreateConversationParams): Promise<DaemonConversationSummary>;
   getConversation(id: string): Promise<DaemonConversationSummary>;
   submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string }>;
@@ -147,6 +162,8 @@ function wrapLocalShard(shard: DaemonShard): ShardHandle {
     status: async () => ({ ...shard.status(), inProcess: true }),
     listModels: async (refresh) => shard.listModels(refresh),
     defaultModelRef: async () => shard.defaultModelRef(),
+    listCommands: async () => shard.listCommands(),
+    runCommand: (id, name, args) => shard.runCommand(id, name, args),
     createConversation: (params) => shard.createConversation(params),
     getConversation: (id) => shard.getConversationSummary(id),
     submit: (params) => shard.submit(params),
@@ -316,6 +333,9 @@ async function spawnRemoteShard(options: {
     status: () => callRpc<DaemonShardStatus>("status"),
     listModels: (refresh) => callRpc<DaemonModelSummary[]>("models.list", { refresh }),
     defaultModelRef: () => callRpc<string | undefined>("models.default"),
+    listCommands: () => callRpc<DaemonCommandInfo[]>("commands.list"),
+    runCommand: (conversationId, name, args) =>
+      callRpc<{ handled: boolean; output?: string }>("conversation.command", { conversationId, name, args }),
     createConversation: (params) => callRpc<DaemonConversationSummary>("conversation.create", params),
     getConversation: (id) => callRpc<DaemonConversationSummary>("conversation.get", { conversationId: id }),
     submit: (params) => callRpc("conversation.submit", params),
@@ -559,7 +579,12 @@ export class FabricDaemonServer {
           this.#options.extensions?.length ||
           this.#options.replaceCodingTools ||
           this.#options.providers ||
-          this.#options.storageFactory,
+          this.#options.storageFactory ||
+          this.#options.piExtensionFactories?.length ||
+          this.#options.piExtensionPaths?.length ||
+          this.#options.durableExtensionPaths?.length ||
+          this.#options.loadPiExtensions !== undefined ||
+          this.#options.bridgePiExtensions !== undefined,
       );
       const runInProcess = shardId === 0 || this.#options.inProcessShards === true || hasEmbeddedHooks;
       const handle = runInProcess
@@ -577,6 +602,19 @@ export class FabricDaemonServer {
               ...(this.#options.replaceCodingTools ? { replaceCodingTools: true } : {}),
               ...(this.#options.providers ? { providers: this.#options.providers } : {}),
               ...(this.#options.storageFactory ? { storageFactory: this.#options.storageFactory } : {}),
+              ...(this.#options.bridgePiExtensions !== undefined
+                ? { bridgePiExtensions: this.#options.bridgePiExtensions }
+                : {}),
+              ...(this.#options.loadPiExtensions !== undefined
+                ? { loadPiExtensions: this.#options.loadPiExtensions }
+                : {}),
+              ...(this.#options.piExtensionPaths ? { piExtensionPaths: this.#options.piExtensionPaths } : {}),
+              ...(this.#options.piExtensionFactories
+                ? { piExtensionFactories: this.#options.piExtensionFactories }
+                : {}),
+              ...(this.#options.durableExtensionPaths
+                ? { durableExtensionPaths: this.#options.durableExtensionPaths }
+                : {}),
               bridge,
             }),
           )
@@ -995,6 +1033,17 @@ export class FabricDaemonServer {
         case "bash.exec": {
           const shard0 = await this.#ensureShard(0);
           replyOk(await shard0.execBash(params as unknown as DaemonBashExecParams));
+          return;
+        }
+        case "commands.list": {
+          const shard0 = await this.#ensureShard(0);
+          replyOk({ commands: await shard0.listCommands() });
+          return;
+        }
+        case "conversation.command": {
+          const p = params as unknown as DaemonRunCommandParams;
+          const { shard, summary } = await this.#shardForConversation(p.conversationId);
+          replyOk(await shard.runCommand(summary.id, p.name, p.args ?? ""));
           return;
         }
         default:

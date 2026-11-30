@@ -77,6 +77,7 @@ Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
 | `idleExitMs` | `120000` | Shut down cleanly after being idle with zero connected clients and zero active runs (`0` disables idle exit). |
 | `contextRetentionMs` | `60000` | Evict idle conversation contexts from RAM while keeping full history in SQLite WAL. |
 | `documentRetentionMs` | `60000` | Evict idle conversation documents from RAM. |
+| `bridgePiExtensions` | `true` | Automatically bridge compatible Pi `ExtensionAPI` extensions (custom providers once per shard, tools/overrides/hooks/decisions/commands scoped per conversation) and native `pi.durableExtensions` packages inside the shared daemon. Set `false` to restrict the daemon to native `pi-durable` extensions only. |
 
 ## Standalone `pi-fabric` CLI & TUI
 
@@ -176,14 +177,53 @@ const restore = setSharedDaemonRunnerFactory((options) => myCustomHostedRunner(o
   `pi-fabric:decisions:changed:v1` / `pi-fabric:decisions:answer:v1` extension
   hooks automatically.
 
+## Automatic Pi extension & `pi.durableExtensions` bridge
+
+To run existing Pi setups inside the shared daemon without forcing every extension
+repo to rewrite for `pi-durable`, each shard runs
+[`createPiExtensionBridge`](../src/daemon/pi-extension-bridge.ts) under the
+verified `daemonExtensionBridge` policy kernel:
+
+1. **Native `pi.durableExtensions` packages (`NativeDurable`)**: Any package in
+   `~/.pi/agent/settings.json` or `.pi/settings.json` declaring
+   `"pi": { "durableExtensions": ["./dist/durable.js"] }` loads directly into
+   the shard `Harness` with zero shim overhead.
+2. **Custom provider extensions (`BridgeProviderOnly`)**: Extensions calling
+   `pi.registerProvider` / `registerNativeProvider` / `registerVirtualModel`
+   (plus `before_provider_request`, `before_provider_headers`,
+   `after_provider_response`, `provider_stream_event`) load **once per shard**
+   into the shared `ModelRuntime` (0 per-conversation closures) and remain
+   available even for `extensions: false` child runs.
+3. **Runtime, tool, & decisions extensions (`BridgeScoped`)**: Legacy Pi
+   extensions registering custom tools or overriding built-in coding tools (e.g.
+   anchor-aware `read`), hooking `tool_call`, `tool_result`, `context`,
+   `before_agent_start`, `agent_before_settle`, `session_before_compact`,
+   `pi.appendEntry` (persisted in SQLite WAL via `PiExtensionEntriesDoc`),
+   `pi.registerCommand` (forwarded over daemon RPC from the `pi-fabric` TUI), or
+   `pi.events` (`pi-fabric:decisions:capability:v1` / `request:v1` / `changed:v1`
+   / `answer:v1`) load their module **once per shard** and instantiate an
+   isolated, LRU-evicted closure per active conversation — so concurrent agents
+   never corrupt each other's closure state. Conversations created with
+   `piExtensionsEnabled: false` automatically exclude bridged tools/hooks/wraps
+   via `pi-durable` extension selection.
+4. **UI-only & fail-closed fallback (`SkipUiOnly` / `RequireIsolatedWorker`)**:
+   TUI-chrome-only extensions (`ctx.ui.custom`, shortcuts, renderers) skip
+   cleanly on headless child runs without blocking the shared daemon, while
+   interactive sessions requiring custom TUI renderers or any missing/unreadable
+   extension fail closed to the isolated worker / `pi-fabric --compat-pi`.
+
 ## Verified policy kernels
 
-Five safety-critical daemon decisions and statecharts are formally proven with
+Six safety-critical daemon decisions and statecharts are formally proven with
 `gdp-wired` in [`proofs/daemon.ts`](../proofs/daemon.ts) and executed directly
 from their compiled machines in [`src/verified/daemon.ts`](../src/verified/daemon.ts):
 
 - `daemonEligibility`: Tier-1 vs Tier-2 routing, env precedence, `launchWrapper`
   non-bypass, external runner precedence, and third-party extension fallback.
+- `daemonExtensionBridge`: per-extension classification (Fabric native priority,
+  fail-closed load errors, `pi.durableExtensions` native priority, interactive
+  custom-TUI isolation, headless UI-only skip, provider-only shard sharing,
+  per-conversation scoped bridging, and exact fallback equivalence).
 - `daemonShardRouting`: `maxShards` bounds, explicit shard validation, and
   `softLimit` scale-out without exceeding `maxShards`.
 - `daemonAuthGate`: closing refusal, mandatory `hello` handshake, protocol

@@ -38,6 +38,8 @@ export interface DaemonConversationMeta {
   pinnedModel?: string;
   writePolicy?: FabricWritePolicy;
   approvalMode: "allow" | "ask";
+  /** Whether bridged third-party Pi ExtensionAPI extensions are enabled for this conversation (default true). */
+  piExtensionsEnabled?: boolean;
   scope?: Readonly<FabricScope>;
   lineage?: FabricAgentLineage;
   systemPrompt?: string;

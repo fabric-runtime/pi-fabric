@@ -3,12 +3,20 @@ import {
   daemonApprovalStep as approvalMachine,
   daemonAuthGate as authMachine,
   daemonEligibility as eligibilityMachine,
+  daemonExtensionBridge as extensionBridgeMachine,
   daemonIdleStep as idleMachine,
   daemonShardRouting as shardRoutingMachine,
 } from "./generated/daemon.js";
 
 export const VERIFIED_DAEMON_MODES = ["auto", "always", "off"] as const;
 export const VERIFIED_DAEMON_ENV_OVERRIDES = ["none", "auto", "always", "off"] as const;
+export const VERIFIED_EXTENSION_BRIDGE_DISPOSITIONS = [
+  "NativeDurable",
+  "BridgeProviderOnly",
+  "BridgeScoped",
+  "SkipUiOnly",
+  "RequireIsolatedWorker",
+] as const;
 export const VERIFIED_APPROVAL_PHASES = ["None", "Pending", "Approved", "Denied", "Expired"] as const;
 export const VERIFIED_APPROVAL_EVENTS = ["Request", "Approve", "Deny", "Expire"] as const;
 export const VERIFIED_APPROVAL_ACTIONS = ["Noop", "Park", "Allow", "Block"] as const;
@@ -17,6 +25,7 @@ export const VERIFIED_IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunSt
 
 export type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
 export type VerifiedDaemonEnvOverride = (typeof VERIFIED_DAEMON_ENV_OVERRIDES)[number];
+export type VerifiedExtensionBridgeDisposition = (typeof VERIFIED_EXTENSION_BRIDGE_DISPOSITIONS)[number];
 export type VerifiedApprovalPhase = (typeof VERIFIED_APPROVAL_PHASES)[number];
 export type VerifiedApprovalAction = (typeof VERIFIED_APPROVAL_ACTIONS)[number];
 export type VerifiedIdlePhase = (typeof VERIFIED_IDLE_PHASES)[number];
@@ -92,6 +101,48 @@ export function decideSharedDaemonEligibility(
   return {
     effectiveMode: nameOf(VERIFIED_DAEMON_MODES, out["out.effectiveMode"], "daemon mode"),
     useSharedDaemon: flag(out["out.useSharedDaemon"], "useSharedDaemon"),
+  };
+}
+
+export interface VerifiedExtensionBridgeInput {
+  isFabric: boolean;
+  hasDurableExport: boolean;
+  loadFailed: boolean;
+  bridgeEnabled: boolean;
+  isInteractive: boolean;
+  registersProvider: boolean;
+  hasRuntimeHooks: boolean;
+  hasCustomTools: boolean;
+  hasCustomTuiRenderer: boolean;
+}
+
+export interface VerifiedExtensionBridgeDecision {
+  disposition: VerifiedExtensionBridgeDisposition;
+  requiresFallback: boolean;
+}
+
+/** Authoritative compiled per-extension bridge disposition decision. */
+export function decideDaemonExtensionBridge(
+  input: VerifiedExtensionBridgeInput,
+): VerifiedExtensionBridgeDecision {
+  const out = extensionBridgeMachine.step({}, extensionBridgeMachine.init({}), {
+    isFabric: bit(input.isFabric),
+    hasDurableExport: bit(input.hasDurableExport),
+    loadFailed: bit(input.loadFailed),
+    bridgeEnabled: bit(input.bridgeEnabled),
+    isInteractive: bit(input.isInteractive),
+    registersProvider: bit(input.registersProvider),
+    hasRuntimeHooks: bit(input.hasRuntimeHooks),
+    hasCustomTools: bit(input.hasCustomTools),
+    hasCustomTuiRenderer: bit(input.hasCustomTuiRenderer),
+  }).scalars;
+  return {
+    disposition: nameOf(
+      VERIFIED_EXTENSION_BRIDGE_DISPOSITIONS,
+      out["out.disposition"],
+      "extension bridge disposition",
+    ),
+    requiresFallback: flag(out["out.requiresFallback"], "requiresFallback"),
   };
 }
 

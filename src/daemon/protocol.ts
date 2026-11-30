@@ -157,6 +157,8 @@ export interface DaemonCreateConversationParams {
   scope?: Readonly<FabricScope>;
   lineage?: FabricAgentLineage;
   approvalMode?: "allow" | "ask";
+  /** Whether bridged third-party Pi ExtensionAPI extensions (tools/hooks/sections) are enabled for this conversation (default true). */
+  piExtensionsEnabled?: boolean;
   schema?: Record<string, unknown>;
   /** Optional seed messages (e.g. from fork/handoff) to write into the initial transcript. */
   seedMessages?: Array<{ role: "user" | "assistant"; content: unknown; timestamp?: number }>;
@@ -221,6 +223,18 @@ export interface DaemonBashExecParams {
   cwd: string;
   command: string;
   timeoutMs?: number;
+}
+
+export interface DaemonCommandInfo {
+  name: string;
+  description?: string;
+  source: string;
+}
+
+export interface DaemonRunCommandParams {
+  conversationId: string;
+  name: string;
+  args?: string;
 }
 
 export interface DaemonPendingApproval {

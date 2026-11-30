@@ -82,7 +82,9 @@ const lazyEntryPoints = [
   // Shared sharded pi-durable daemon modules; loaded lazily on first daemon/agent use.
   "src/daemon/client.ts",
   "src/daemon/eligibility.ts",
+  "src/daemon/extension-classifier.ts",
   "src/daemon/hosted-runner.ts",
+  "src/daemon/pi-extension-bridge.ts",
   "src/daemon/runner-factory.ts",
   "src/daemon/server.ts",
   "src/daemon/shard.ts",

@@ -20,6 +20,7 @@ import {
   resolveDaemonPaths,
   type DaemonAnswerApprovalParams,
   type DaemonBashExecParams,
+  type DaemonCommandInfo,
   type DaemonConfigureParams,
   type DaemonConversationKind,
   type DaemonConversationSummary,
@@ -32,6 +33,7 @@ import {
   type DaemonPendingApproval,
   type DaemonRpcEvent,
   type DaemonRpcResponse,
+  type DaemonRunCommandParams,
   type DaemonStatusSnapshot,
   type DaemonSubmitParams,
   type DaemonWatchParams,
@@ -357,6 +359,14 @@ export class FabricDaemonClient {
 
   listModels(refresh = false): Promise<{ models: DaemonModelSummary[]; defaultModel?: string }> {
     return this.call("models.list", { refresh });
+  }
+
+  listCommands(): Promise<{ commands: DaemonCommandInfo[] }> {
+    return this.call("commands.list");
+  }
+
+  runCommand(params: DaemonRunCommandParams): Promise<{ handled: boolean; output?: string }> {
+    return this.call("conversation.command", params);
   }
 
   createConversation(params: DaemonCreateConversationParams): Promise<DaemonConversationSummary> {

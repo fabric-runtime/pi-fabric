@@ -1356,6 +1356,7 @@ export class AgentManager {
           durableWorkerSession: this.config.durableWorkerSession === true,
           hasChildSkills: Boolean(request.childSkills),
           hasSessionPins: Boolean(inheritedSessionPins && inheritedSessionPins.length > 0),
+          bridgePiExtensions: daemonCfg.bridgePiExtensions ?? true,
           ...(this.#sharedDaemonOptions?.agentDir ? { agentDir: this.#sharedDaemonOptions.agentDir } : {}),
         });
         if (useDaemon) {
@@ -1630,6 +1631,7 @@ export class AgentManager {
       contextRetentionMs: daemonCfg.contextRetentionMs,
       documentRetentionMs: daemonCfg.documentRetentionMs,
       fullCodeMode: this.#fullCodeMode,
+      piExtensionsEnabled: this.config.extensions,
       maxTurnsPerChild: this.config.maxTurnsPerChild,
       projectRoot: this.#projectRoot,
       ...(this.#meshRoot ? { meshRoot: this.#meshRoot } : {}),

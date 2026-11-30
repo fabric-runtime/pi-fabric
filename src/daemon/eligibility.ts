@@ -1,10 +1,9 @@
-import fs from "node:fs";
-import path from "node:path";
 import { resolveAgentDir } from "../core/agent-dir.js";
 import {
   decideSharedDaemonEligibility,
   type VerifiedDaemonEnvOverride,
 } from "../verified/daemon.js";
+import { discoverAndClassifyPiExtensions } from "./extension-classifier.js";
 import { DAEMON_ENV_SHARED, resolveDaemonPaths } from "./protocol.js";
 import { readLiveDaemonOwner } from "./client.js";
 
@@ -25,58 +24,27 @@ export interface SharedDaemonEligibilityInput {
   durableWorkerSession: boolean;
   hasChildSkills: boolean;
   hasSessionPins: boolean;
+  /** Allow automatic Pi ExtensionAPI bridging in the shared daemon (default true). */
+  bridgePiExtensions?: boolean;
+  /** True for interactive TUI sessions; false for headless/child agents (default false). */
+  isInteractive?: boolean;
   agentDir?: string;
 }
 
-const isFabricExtensionSpec = (entry: unknown): boolean => {
-  if (typeof entry !== "string") return false;
-  const normalized = entry.replaceAll("\\", "/").toLowerCase();
-  return normalized.includes("pi-fabric");
-};
-
-const readConfiguredExtensions = (settingsPath: string): string[] => {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as { extensions?: unknown; packages?: unknown };
-    const out: string[] = [];
-    if (Array.isArray(parsed.extensions)) {
-      for (const item of parsed.extensions) {
-        if (typeof item === "string" && item.trim()) out.push(item.trim());
-      }
-    }
-    if (Array.isArray(parsed.packages)) {
-      for (const item of parsed.packages) {
-        if (typeof item === "string" && item.trim()) out.push(item.trim());
-        else if (item && typeof item === "object" && typeof (item as { source?: unknown }).source === "string") {
-          out.push((item as { source: string }).source.trim());
-        }
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
-};
-
-/** Detect whether Pi settings declare non-Fabric third-party Pi ExtensionAPI extensions. */
-export function hasThirdPartyPiExtensions(cwd: string, agentDir = resolveAgentDir()): boolean {
-  const settingsPaths = [
-    path.join(agentDir, "settings.json"),
-    path.join(cwd, ".pi", "settings.json"),
-  ];
-  for (const file of settingsPaths) {
-    const specs = readConfiguredExtensions(file);
-    if (specs.some((spec) => !isFabricExtensionSpec(spec))) {
-      return true;
-    }
-  }
-  const projectExtDir = path.join(cwd, ".pi", "extensions");
-  try {
-    const entries = fs.readdirSync(projectExtDir);
-    if (entries.some((name) => /\.(?:ts|js|mjs|cjs)$/.test(name))) return true;
-  } catch {
-    // No project extensions directory.
-  }
-  return false;
+/**
+ * Detect whether Pi settings declare non-Fabric third-party Pi extensions that
+ * CANNOT be bridged into the shared daemon (evaluated via the compiled
+ * `daemonExtensionBridge` policy kernel).
+ */
+export function hasThirdPartyPiExtensions(
+  cwd: string,
+  agentDir = resolveAgentDir(),
+  options?: { bridgePiExtensions?: boolean; isInteractive?: boolean },
+): boolean {
+  return discoverAndClassifyPiExtensions(cwd, agentDir, {
+    bridgeEnabled: options?.bridgePiExtensions ?? true,
+    isInteractive: options?.isInteractive ?? false,
+  }).requiresFallback;
 }
 
 const readEnvOverride = (): VerifiedDaemonEnvOverride => {
@@ -119,7 +87,10 @@ export function shouldUseSharedDaemon(input: SharedDaemonEligibilityInput): bool
   // Avoid disk scans unless auto mode actually needs third-party/owner probes.
   const hasThirdParty =
     effective === "auto" && input.extensions
-      ? hasThirdPartyPiExtensions(input.cwd, input.agentDir)
+      ? hasThirdPartyPiExtensions(input.cwd, input.agentDir, {
+          bridgePiExtensions: input.bridgePiExtensions ?? true,
+          isInteractive: input.isInteractive ?? false,
+        })
       : false;
   const liveOwnerPresent =
     effective === "auto" && !input.autoStart

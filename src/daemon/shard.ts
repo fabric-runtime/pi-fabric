@@ -4,6 +4,7 @@ import path from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Models } from "@earendil-works/pi-ai";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
   AssistantEntry,
   createRegistry,
@@ -27,6 +28,7 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { AgentUsage } from "../agents/types.js";
 import { validateAgentResult } from "../agents/result.js";
+import { DecisionStore } from "../decisions/store.js";
 import { createFabricExtension, FabricDurableRefusal, type FabricDurableProvider } from "../durable-extension.js";
 import { MeshStore } from "../mesh/store.js";
 import { StateStore } from "../state/store.js";
@@ -35,6 +37,7 @@ import {
   DEFAULT_DAEMON_DOCUMENT_RETENTION_MS,
   type DaemonAnswerApprovalParams,
   type DaemonBashExecParams,
+  type DaemonCommandInfo,
   type DaemonConfigureParams,
   type DaemonConversationStatus,
   type DaemonConversationSummary,
@@ -46,6 +49,10 @@ import {
   type DaemonSubmitParams,
   type DaemonWatchParams,
 } from "./protocol.js";
+import {
+  type PiExtensionBridge,
+  type PiExtensionFactoryEntry,
+} from "./pi-extension-bridge.js";
 import {
   asJsonObject,
   createDaemonPolicyExtension,
@@ -100,6 +107,16 @@ export interface DaemonShardOptions {
   providers?: Readonly<Record<string, FabricDurableProvider>>;
   /** Optional custom pi-durable `Storage` factory (defaults to `openNodeSqliteStorage(dbPath)`). */
   storageFactory?: (shardId: number, dbPath: string) => Promise<Storage>;
+  /** Automatically bridge compatible Pi ExtensionAPI extensions (providers, tools, hooks) inside this shard (default true). */
+  bridgePiExtensions?: boolean;
+  /** Auto-discover Pi extensions from settings.json / .pi/extensions (defaults to true when using default ModelRuntime, false when `models` is injected). */
+  loadPiExtensions?: boolean;
+  /** Explicit Pi extension file paths to bridge into this shard. */
+  piExtensionPaths?: readonly string[];
+  /** Explicit inline Pi ExtensionFactory instances to bridge into this shard. */
+  piExtensionFactories?: readonly PiExtensionFactoryEntry[];
+  /** Explicit native `pi-durable` extension module paths to load directly. */
+  durableExtensionPaths?: readonly string[];
   bridge: DaemonShardCoordinatorBridge;
 }
 
@@ -170,9 +187,11 @@ function extractAnswerText(entry: { model?: readonly unknown[] } | undefined): s
  */
 async function loadDefaultModelRuntime(agentDir: string): Promise<{
   models: Models;
+  modelRuntime: ModelRuntime;
   listModels: () => DaemonModelSummary[];
   defaultModel: () => ModelRef | undefined;
   refresh: () => Promise<void>;
+  refreshSnapshot: () => Promise<void>;
 }> {
   const sdk = await import("@earendil-works/pi-coding-agent");
   const settings = sdk.SettingsManager.create(process.cwd(), agentDir, { projectTrusted: false });
@@ -220,8 +239,13 @@ async function loadDefaultModelRuntime(agentDir: string): Promise<{
 
   return {
     models: modelRuntime,
+    modelRuntime,
     listModels,
     defaultModel,
+    refreshSnapshot: async () => {
+      await modelRuntime.refresh({ allowNetwork: false }).catch(() => undefined);
+      cachedAvailable = await modelRuntime.getAvailable().catch(() => cachedAvailable);
+    },
     refresh: async () => {
       await modelRuntime.refresh({ allowNetwork: true, signal: AbortSignal.timeout(15_000) }).catch(() => undefined);
       cachedAvailable = await modelRuntime.getAvailable().catch(() => cachedAvailable);
@@ -244,6 +268,8 @@ export class DaemonShard {
   readonly #refreshModels: () => Promise<void>;
   readonly #bridge: DaemonShardCoordinatorBridge;
   readonly #toolsByName = new Map<string, ToolRegistration>();
+  readonly #bridgedCustomTools: readonly string[];
+  readonly #piBridge: PiExtensionBridge | undefined;
   readonly #externalToDurable = new Map<string, ConversationId>();
   readonly #durableToExternal = new Map<ConversationId, string>();
   readonly #watches = new Map<string, { conversationId: string; watch: ConversationWatch }>();
@@ -261,6 +287,7 @@ export class DaemonShard {
     refreshModels: () => Promise<void>,
     bridge: DaemonShardCoordinatorBridge,
     toolsByName: Map<string, ToolRegistration>,
+    piBridge: PiExtensionBridge | undefined,
   ) {
     this.shardId = shardId;
     this.#harness = harness;
@@ -270,6 +297,8 @@ export class DaemonShard {
     this.#defaultModel = defaultModel;
     this.#refreshModels = refreshModels;
     this.#bridge = bridge;
+    this.#piBridge = piBridge;
+    this.#bridgedCustomTools = piBridge?.customToolNames ?? [];
     for (const [name, tool] of toolsByName) this.#toolsByName.set(name, tool);
   }
 
@@ -283,9 +312,11 @@ export class DaemonShard {
     }
 
     let models: Models;
+    let modelRuntime: ModelRuntime | undefined;
     let listModels: () => DaemonModelSummary[];
     let defaultModel: () => ModelRef | undefined;
     let refreshModels: () => Promise<void>;
+    let refreshSnapshot: (() => Promise<void>) | undefined;
 
     if (options.models) {
       models = options.models;
@@ -295,18 +326,33 @@ export class DaemonShard {
     } else {
       const loaded = await loadDefaultModelRuntime(options.agentDir);
       models = loaded.models;
+      modelRuntime = loaded.modelRuntime;
       listModels = loaded.listModels;
       defaultModel = loaded.defaultModel;
       refreshModels = loaded.refresh;
+      refreshSnapshot = loaded.refreshSnapshot;
     }
 
     const meshStores = new Map<string, MeshStore>();
-    const getMesh = (meta: DaemonConversationMeta): MeshStore => {
-      const root = meta.meshRoot ?? path.join(meta.projectRoot ?? meta.cwd, ".pi", "fabric", "mesh");
+    const decisionStores = new Map<string, DecisionStore>();
+    const getMeshForRoot = (root: string): MeshStore => {
       let store = meshStores.get(root);
       if (!store) {
         store = new MeshStore(root, 256 * 1024, 1_000);
         meshStores.set(root, store);
+      }
+      return store;
+    };
+    const getMesh = (meta: DaemonConversationMeta): MeshStore => {
+      const root = meta.meshRoot ?? path.join(meta.projectRoot ?? meta.cwd, ".pi", "fabric", "mesh");
+      return getMeshForRoot(root);
+    };
+    const resolveDecisionStore = (cwd: string, projectRoot?: string): DecisionStore => {
+      const root = path.join(projectRoot ?? cwd, ".pi", "fabric", "mesh");
+      let store = decisionStores.get(root);
+      if (!store) {
+        store = new DecisionStore(getMeshForRoot(root), { id: "daemon", name: "daemon", kind: "main" });
+        decisionStores.set(root, store);
       }
       return store;
     };
@@ -557,10 +603,62 @@ export class DaemonShard {
       },
     });
 
+    const defaultCwd = options.defaultCwd ?? process.cwd();
+    const builtInToolsMap = new Map<string, ToolRegistration>();
+    for (const ext of codingExtensions) {
+      for (const tool of ext.tools ?? []) {
+        builtInToolsMap.set(tool.name, tool);
+      }
+    }
+
+    let harnessRef: Harness | undefined;
+    const shouldInitBridge = Boolean(
+      options.loadPiExtensions === true ||
+        options.piExtensionPaths?.length ||
+        options.piExtensionFactories?.length ||
+        options.durableExtensionPaths?.length ||
+        (!options.models && options.loadPiExtensions !== false),
+    );
+    let piBridge: PiExtensionBridge | undefined;
+    if (shouldInitBridge) {
+      const { createPiExtensionBridge } = await import("./pi-extension-bridge.js");
+      piBridge = await createPiExtensionBridge({
+        agentDir: options.agentDir,
+        defaultCwd,
+        models,
+        ...(modelRuntime ? { modelRuntime } : {}),
+        builtInTools: builtInToolsMap,
+        bridgeEnabled: options.bridgePiExtensions ?? true,
+        discoverFromSettings: options.loadPiExtensions ?? !options.models,
+        ...(options.piExtensionPaths ? { piExtensionPaths: options.piExtensionPaths } : {}),
+        ...(options.piExtensionFactories ? { piExtensionFactories: options.piExtensionFactories } : {}),
+        ...(options.durableExtensionPaths ? { durableExtensionPaths: options.durableExtensionPaths } : {}),
+        resolveDecisionStore,
+        commitTx: async (change, context) => {
+          if (!harnessRef) return;
+          await harnessRef.commit(change, context);
+        },
+        onConversationSubmit: async (conversationId, content, deliverAs) => {
+          if (!harnessRef) return;
+          const conv = await harnessRef.conversation(conversationId, BACKGROUND_CONTEXT);
+          if (!conv) return;
+          await conv.submit(
+            { type: "input", content, whenBusy: deliverAs ?? "followUp" },
+            BACKGROUND_CONTEXT,
+          );
+        },
+      });
+      models = piBridge.wrappedModels;
+      if (refreshSnapshot && piBridge.summary.providersRegistered.length > 0) {
+        await refreshSnapshot();
+      }
+    }
+
     const allExtensions: Extension[] = [
       ...codingExtensions,
       policyExtension,
       fabricExtension,
+      ...(piBridge ? [...piBridge.durableExtensions, piBridge.providerBridgeExtension, piBridge.bridgeExtension] : []),
       ...(options.extensions ?? []),
     ];
     const toolsByName = new Map<string, ToolRegistration>();
@@ -571,7 +669,6 @@ export class DaemonShard {
       }
     }
 
-    const defaultCwd = options.defaultCwd ?? process.cwd();
     const harness = await Harness.open(
       storage,
       {
@@ -589,6 +686,7 @@ export class DaemonShard {
       },
       BACKGROUND_CONTEXT,
     );
+    harnessRef = harness;
 
     const shard = new DaemonShard(
       options.shardId,
@@ -600,6 +698,7 @@ export class DaemonShard {
       refreshModels,
       options.bridge,
       toolsByName,
+      piBridge,
     );
     for (const [k, v] of meshStores) shard.#meshStores.set(k, v);
     await shard.#rehydrateIndex();
@@ -628,10 +727,13 @@ export class DaemonShard {
     excludeTools: readonly string[] | undefined,
     noTools: boolean | undefined,
     fullCodeMode: boolean,
+    piExtensionsEnabled = true,
   ): { tools: ToolRegistration[]; modelTools: ToolRegistration[] | null } {
     if (noTools) return { tools: [], modelTools: [] };
     const excluded = new Set(excludeTools ?? []);
-    const baseNames = requestedTools ? [...requestedTools] : [...DAEMON_CODING_TOOL_NAMES];
+    const baseNames = requestedTools
+      ? [...requestedTools]
+      : [...DAEMON_CODING_TOOL_NAMES, ...(piExtensionsEnabled ? this.#bridgedCustomTools : [])];
     const enabledNames = new Set(baseNames.filter((name) => !excluded.has(name)));
     if (fullCodeMode && !excluded.has("fabric_exec")) enabledNames.add("fabric_exec");
 
@@ -702,9 +804,16 @@ export class DaemonShard {
     const kind = params.kind ?? "session";
     const name = params.name?.trim() || (kind === "session" ? path.basename(cwd) || "session" : externalId.slice(0, 12));
     const fullCodeMode = params.fullCodeMode ?? true;
+    const piExtensionsEnabled = params.piExtensionsEnabled ?? true;
     const modelRef = this.#resolveModelRef(params.model, params.provider);
     const formattedModel = formatModelRef(modelRef);
-    const { tools, modelTools } = this.#resolveTools(params.tools, params.excludeTools, params.noTools, fullCodeMode);
+    const { tools, modelTools } = this.#resolveTools(
+      params.tools,
+      params.excludeTools,
+      params.noTools,
+      fullCodeMode,
+      piExtensionsEnabled,
+    );
     const now = Date.now();
 
     const meta: DaemonConversationMeta = {
@@ -722,6 +831,7 @@ export class DaemonShard {
       ...(formattedModel ? { pinnedModel: formattedModel } : {}),
       ...(params.writePolicy ? { writePolicy: params.writePolicy } : {}),
       approvalMode: params.approvalMode ?? "allow",
+      piExtensionsEnabled,
       ...(params.scope ? { scope: params.scope } : {}),
       ...(params.lineage ? { lineage: params.lineage } : {}),
       ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
@@ -738,6 +848,9 @@ export class DaemonShard {
         agent: {
           ...(modelRef ? { model: modelRef } : {}),
           ...(thinking ? { thinkingLevel: thinking } : {}),
+          ...(!piExtensionsEnabled && this.#piBridge
+            ? { extensions: { remove: [this.#piBridge.bridgeExtension] } }
+            : {}),
           cwd,
           tools,
           modelTools,
@@ -1123,6 +1236,25 @@ export class DaemonShard {
     return formatModelRef(this.#defaultModel());
   }
 
+  listCommands(): DaemonCommandInfo[] {
+    return this.#piBridge?.listCommands() ?? [];
+  }
+
+  async runCommand(
+    externalId: string,
+    name: string,
+    args = "",
+  ): Promise<{ handled: boolean; output?: string }> {
+    if (!this.#piBridge) return { handled: false };
+    const { conversation, meta } = await this.#resolveConversation(externalId);
+    if (meta.piExtensionsEnabled === false) return { handled: false };
+    return this.#piBridge.runCommand(conversation.id, meta, name, args, BACKGROUND_CONTEXT);
+  }
+
+  getExtensionBridgeSummary() {
+    return this.#piBridge?.summary;
+  }
+
   status(): DaemonShardStatus {
     const mem = process.memoryUsage();
     return {
@@ -1142,6 +1274,7 @@ export class DaemonShard {
     this.#closed = true;
     await Promise.all([...this.#watches.values()].map((w) => w.watch.stop().catch(() => undefined)));
     this.#watches.clear();
+    await this.#piBridge?.close().catch(() => undefined);
     try {
       await this.#harness.close(BACKGROUND_CONTEXT);
     } finally {

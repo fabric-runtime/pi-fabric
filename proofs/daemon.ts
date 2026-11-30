@@ -1,5 +1,6 @@
 // Shared sharded pi-durable daemon policy kernels:
 //   - daemonEligibility: Tier-1 shared daemon vs Tier-2 isolated worker routing
+//   - daemonExtensionBridge: per-extension native/provider/scoped/skip/fallback classification
 //   - daemonShardRouting: sharded Harness selection and maxShards bounds
 //   - daemonAuthGate: local IPC handshake, protocol version, and token enforcement
 //   - daemonApprovalStep: durable per-tool-call approval statechart
@@ -12,6 +13,13 @@ import type { Kernel } from "./kernel.js";
 
 export const DAEMON_MODES = ["auto", "always", "off"] as const;
 export const DAEMON_ENV_OVERRIDES = ["none", "auto", "always", "off"] as const;
+export const EXTENSION_BRIDGE_DISPOSITIONS = [
+  "NativeDurable",
+  "BridgeProviderOnly",
+  "BridgeScoped",
+  "SkipUiOnly",
+  "RequireIsolatedWorker",
+] as const;
 export const APPROVAL_PHASES = ["None", "Pending", "Approved", "Denied", "Expired"] as const;
 export const APPROVAL_EVENTS = ["Request", "Approve", "Deny", "Expire"] as const;
 export const APPROVAL_ACTIONS = ["Noop", "Park", "Allow", "Block"] as const;
@@ -20,6 +28,7 @@ export const IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunStart", "Ru
 
 const [MODE_AUTO, MODE_ALWAYS, MODE_OFF] = [0, 1, 2];
 const [ENV_NONE, ENV_AUTO, ENV_ALWAYS, ENV_OFF] = [0, 1, 2, 3];
+const [EXT_NATIVE, EXT_PROVIDER_ONLY, EXT_BRIDGE_SCOPED, EXT_SKIP_UI, EXT_ISOLATED] = [0, 1, 2, 3, 4];
 const [APP_NONE, APP_PENDING, APP_APPROVED, APP_DENIED, APP_EXPIRED] = [0, 1, 2, 3, 4];
 const [ACT_NOOP, ACT_PARK, ACT_ALLOW, ACT_BLOCK] = [0, 1, 2, 3];
 const [IDLE_RUNNING, IDLE_ARMED, IDLE_CLOSING] = [0, 1, 2];
@@ -36,6 +45,15 @@ export type DaemonBug =
   | "legacy recovery flag ignored"
   | "autoStart false without live owner admitted"
   | "auto refuses eligible"
+  // Extension bridge classification
+  | "bridge ignores loadFailed"
+  | "bridge double-loads fabric"
+  | "bridge ignores durableExport"
+  | "bridge allows interactive custom TUI"
+  | "bridge blocks headless UI-only"
+  | "bridge ignores bridgeEnabled false"
+  | "bridge scopes provider-only per conversation"
+  | "bridge drops fallback flag"
   // Shard routing
   | "out-of-range shard accepted"
   | "spawns past maxShards"
@@ -374,6 +392,68 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
   const idleRule = idleC.rule;
   const onIdle = (name: (typeof IDLE_EVENTS)[number]) => ({ event }: any) => event.is(name);
 
+  // 6. Per-extension bridge classification (native durable, provider-only shared, scoped bridge, skip UI-only, or isolated fallback).
+  const extensionBridge = fun("daemon extension bridge")
+    .inputs({
+      isFabric: bool,
+      hasDurableExport: bool,
+      loadFailed: bool,
+      bridgeEnabled: bool,
+      isInteractive: bool,
+      registersProvider: bool,
+      hasRuntimeHooks: bool,
+      hasCustomTools: bool,
+      hasCustomTuiRenderer: bool,
+    })
+    .returns((e) => {
+      const fabricNative = bug === "bridge double-loads fabric" ? e.isFabric.and(e.isFabric.not()) : e.isFabric;
+      const failed = bug === "bridge ignores loadFailed" ? e.loadFailed.and(e.loadFailed.not()) : e.loadFailed;
+      const durableNative =
+        bug === "bridge ignores durableExport" ? e.hasDurableExport.and(e.hasDurableExport.not()) : e.hasDurableExport;
+      const interactiveCustomTui =
+        bug === "bridge allows interactive custom TUI"
+          ? e.isInteractive.and(e.isInteractive.not())
+          : e.isInteractive.and(e.hasCustomTuiRenderer);
+      const hasLegacyBehavior = e.registersProvider.or(e.hasRuntimeHooks).or(e.hasCustomTools);
+      const uiOnly = hasLegacyBehavior.not();
+      const canBridge =
+        bug === "bridge ignores bridgeEnabled false" ? e.bridgeEnabled.or(e.bridgeEnabled.not()) : e.bridgeEnabled;
+      const providerOnly = all(e.registersProvider, e.hasRuntimeHooks.not(), e.hasCustomTools.not());
+
+      const disposition = when(
+        fabricNative,
+        EXT_NATIVE,
+        when(
+          failed,
+          EXT_ISOLATED,
+          when(
+            durableNative,
+            EXT_NATIVE,
+            when(
+              interactiveCustomTui,
+              EXT_ISOLATED,
+              when(
+                uiOnly,
+                bug === "bridge blocks headless UI-only" ? EXT_ISOLATED : EXT_SKIP_UI,
+                when(
+                  canBridge.not(),
+                  EXT_ISOLATED,
+                  when(
+                    providerOnly,
+                    bug === "bridge scopes provider-only per conversation" ? EXT_BRIDGE_SCOPED : EXT_PROVIDER_ONLY,
+                    EXT_BRIDGE_SCOPED,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      const requiresFallback =
+        bug === "bridge drops fallback flag" ? disposition.eq(EXT_ISOLATED).and(disposition.ne(EXT_ISOLATED)) : disposition.eq(EXT_ISOLATED);
+      return { disposition, requiresFallback };
+    });
+
   const hardGuardsSpec = (e: any) =>
     all(e.runnerIsDurable, e.transportEligible, e.hasLaunchWrapper.not(), e.hasCustomWorkerPath.not(), e.hasExternalRunner.not());
   const autoGuardsSpec = (e: any) =>
@@ -705,6 +785,93 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         ),
       ],
     },
+    {
+      id: "daemonExtensionBridge",
+      fun: extensionBridge,
+      decisions: [
+        extensionBridge.law(
+          "ext_bridge_fabric_native: pi-fabric itself is always handled natively and never double-loaded",
+          (e) => e.isFabric,
+          (o) => o.disposition.eq(EXT_NATIVE).and(o.requiresFallback.not()),
+        ),
+        extensionBridge.law(
+          "ext_bridge_load_failure_fails_closed: unreadable or broken third-party extensions always require isolated fallback",
+          (e) => [e.isFabric.not(), e.loadFailed],
+          (o) => o.disposition.eq(EXT_ISOLATED).and(o.requiresFallback),
+        ),
+        extensionBridge.law(
+          "ext_bridge_durable_export_native: healthy extensions exporting native pi-durable modules run natively without shims",
+          (e) => [e.isFabric.not(), e.loadFailed.not(), e.hasDurableExport],
+          (o) => o.disposition.eq(EXT_NATIVE).and(o.requiresFallback.not()),
+        ),
+        extensionBridge.law(
+          "ext_bridge_interactive_tui_isolates: interactive sessions with custom TUI renderers require isolated fallback",
+          (e) => [
+            e.isFabric.not(),
+            e.loadFailed.not(),
+            e.hasDurableExport.not(),
+            e.isInteractive,
+            e.hasCustomTuiRenderer,
+          ],
+          (o) => o.disposition.eq(EXT_ISOLATED).and(o.requiresFallback),
+        ),
+        extensionBridge.law(
+          "ext_bridge_ui_only_skips: UI-only extensions without providers, tools, or runtime hooks never force headless fallback",
+          (e) => [
+            e.isFabric.not(),
+            e.loadFailed.not(),
+            e.hasDurableExport.not(),
+            e.isInteractive.and(e.hasCustomTuiRenderer).not(),
+            e.registersProvider.not(),
+            e.hasRuntimeHooks.not(),
+            e.hasCustomTools.not(),
+          ],
+          (o) => o.disposition.eq(EXT_SKIP_UI).and(o.requiresFallback.not()),
+        ),
+        extensionBridge.law(
+          "ext_bridge_disabled_isolates_legacy: disabling the bridge forces legacy provider, tool, or hook extensions to fall back",
+          (e) => [
+            e.isFabric.not(),
+            e.loadFailed.not(),
+            e.hasDurableExport.not(),
+            e.registersProvider.or(e.hasRuntimeHooks).or(e.hasCustomTools),
+            e.bridgeEnabled.not(),
+          ],
+          (o) => o.disposition.eq(EXT_ISOLATED).and(o.requiresFallback),
+        ),
+        extensionBridge.law(
+          "ext_bridge_provider_only_shared: provider-only legacy extensions share once per shard when bridging is enabled",
+          (e) => [
+            e.isFabric.not(),
+            e.loadFailed.not(),
+            e.hasDurableExport.not(),
+            e.isInteractive.and(e.hasCustomTuiRenderer).not(),
+            e.bridgeEnabled,
+            e.registersProvider,
+            e.hasRuntimeHooks.not(),
+            e.hasCustomTools.not(),
+          ],
+          (o) => o.disposition.eq(EXT_PROVIDER_ONLY).and(o.requiresFallback.not()),
+        ),
+        extensionBridge.law(
+          "ext_bridge_runtime_scoped: legacy runtime-hook or custom-tool extensions use the per-conversation scoped bridge",
+          (e) => [
+            e.isFabric.not(),
+            e.loadFailed.not(),
+            e.hasDurableExport.not(),
+            e.isInteractive.and(e.hasCustomTuiRenderer).not(),
+            e.bridgeEnabled,
+            e.hasRuntimeHooks.or(e.hasCustomTools),
+          ],
+          (o) => o.disposition.eq(EXT_BRIDGE_SCOPED).and(o.requiresFallback.not()),
+        ),
+        extensionBridge.law(
+          "ext_bridge_fallback_exact: requiresFallback holds if and only if disposition is RequireIsolatedWorker",
+          () => [],
+          (o) => condEq(o.requiresFallback, o.disposition.eq(EXT_ISOLATED)),
+        ),
+      ],
+    },
   ];
 };
 
@@ -719,6 +886,14 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "legacy recovery flag ignored",
   "autoStart false without live owner admitted",
   "auto refuses eligible",
+  "bridge ignores loadFailed",
+  "bridge double-loads fabric",
+  "bridge ignores durableExport",
+  "bridge allows interactive custom TUI",
+  "bridge blocks headless UI-only",
+  "bridge ignores bridgeEnabled false",
+  "bridge scopes provider-only per conversation",
+  "bridge drops fallback flag",
   "out-of-range shard accepted",
   "spawns past maxShards",
   "ignores softLimit pressure",

@@ -762,9 +762,17 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
         return;
       }
 
-      default:
+      default: {
+        const res = await client
+          .runCommand({ conversationId: currentSummary.id, name: cmd, args: arg })
+          .catch(() => ({ handled: false, output: undefined }));
+        if (res.handled) {
+          if (res.output) setNotice(res.output);
+          return;
+        }
         setNotice(`Unknown command /${cmd}. Type /help for available commands.`);
         return;
+      }
     }
   };
 

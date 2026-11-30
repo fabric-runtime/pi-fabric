@@ -106,3 +106,18 @@ function step(params, state, input) {
 }
 return { init, step };
 })();
+
+export const daemonExtensionBridge = /* @__PURE__ */ (() => {
+// Generated from the machine daemon extension bridge. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {}, s = {};
+  return {scalars: {"out.disposition": 0, "out.requiresFallback": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"isFabric": $n(input["isFabric"], "input isFabric"), "hasDurableExport": $n(input["hasDurableExport"], "input hasDurableExport"), "loadFailed": $n(input["loadFailed"], "input loadFailed"), "bridgeEnabled": $n(input["bridgeEnabled"], "input bridgeEnabled"), "isInteractive": $n(input["isInteractive"], "input isInteractive"), "registersProvider": $n(input["registersProvider"], "input registersProvider"), "hasRuntimeHooks": $n(input["hasRuntimeHooks"], "input hasRuntimeHooks"), "hasCustomTools": $n(input["hasCustomTools"], "input hasCustomTools"), "hasCustomTuiRenderer": $n(input["hasCustomTuiRenderer"], "input hasCustomTuiRenderer")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  if (!((env["isFabric"] <= 1) && (env["hasDurableExport"] <= 1) && (env["loadFailed"] <= 1) && (env["bridgeEnabled"] <= 1) && (env["isInteractive"] <= 1) && (env["registersProvider"] <= 1) && (env["hasRuntimeHooks"] <= 1) && (env["hasCustomTools"] <= 1) && (env["hasCustomTuiRenderer"] <= 1))) throw new RangeError("daemon extension bridge: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "out.disposition": ((env["isFabric"] === 1) ? 0 : ((env["loadFailed"] === 1) ? 4 : ((env["hasDurableExport"] === 1) ? 0 : (((env["isInteractive"] === 1) && (env["hasCustomTuiRenderer"] === 1)) ? 4 : ((!(((env["registersProvider"] === 1) || (env["hasRuntimeHooks"] === 1)) || (env["hasCustomTools"] === 1))) ? 3 : ((!(env["bridgeEnabled"] === 1)) ? 4 : (((env["registersProvider"] === 1) && (!(env["hasRuntimeHooks"] === 1)) && (!(env["hasCustomTools"] === 1))) ? 1 : 2))))))), "out.requiresFallback": ((((env["isFabric"] === 1) ? 0 : ((env["loadFailed"] === 1) ? 4 : ((env["hasDurableExport"] === 1) ? 0 : (((env["isInteractive"] === 1) && (env["hasCustomTuiRenderer"] === 1)) ? 4 : ((!(((env["registersProvider"] === 1) || (env["hasRuntimeHooks"] === 1)) || (env["hasCustomTools"] === 1))) ? 3 : ((!(env["bridgeEnabled"] === 1)) ? 4 : (((env["registersProvider"] === 1) && (!(env["hasRuntimeHooks"] === 1)) && (!(env["hasCustomTools"] === 1))) ? 1 : 2))))))) === 4) ? 1 : 0)};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();

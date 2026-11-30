@@ -249,6 +249,8 @@ export interface FabricSharedDaemonConfig {
   contextRetentionMs: number;
   /** Unobserved document eviction window in milliseconds. */
   documentRetentionMs: number;
+  /** Automatically bridge compatible Pi ExtensionAPI extensions (providers, tools, hooks) inside the shared daemon. */
+  bridgePiExtensions?: boolean;
 }
 
 export interface FabricAgentConfig {
@@ -641,6 +643,7 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
       idleExitMs: 120_000,
       contextRetentionMs: 60_000,
       documentRetentionMs: 60_000,
+      bridgePiExtensions: true,
     },
     notifyOnComplete: true,
     budgetUsd: 0,
@@ -1382,6 +1385,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
           idleExitMs: boundedInteger(raw.idleExitMs, defaults.idleExitMs, 0, 86_400_000),
           contextRetentionMs: boundedInteger(raw.contextRetentionMs, defaults.contextRetentionMs, 0, 86_400_000),
           documentRetentionMs: boundedInteger(raw.documentRetentionMs, defaults.documentRetentionMs, 0, 86_400_000),
+          bridgePiExtensions: booleanValue(raw.bridgePiExtensions, defaults.bridgePiExtensions ?? true),
         };
       })(),
       notifyOnComplete: booleanValue(

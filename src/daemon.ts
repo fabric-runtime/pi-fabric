@@ -44,6 +44,32 @@ export {
   type SharedDaemonEligibilityInput,
 } from "./daemon/eligibility.js";
 export {
+  clearExtensionClassifierCache,
+  discoverAndClassifyPiExtensions,
+  type ClassifiedPiExtension,
+  type ClassifyPiExtensionsOptions,
+  type ExtensionClassificationSummary,
+  type ExtensionStaticCapabilities,
+} from "./daemon/extension-classifier.js";
+export {
+  createPiExtensionBridge,
+  PI_EXTENSION_BRIDGE_NAME,
+  PI_PROVIDER_BRIDGE_NAME,
+  PiExtensionEntriesDoc,
+  type BridgedCommandInfo,
+  type BridgedCustomEntry,
+  type PiExtensionBridge,
+  type PiExtensionBridgeOptions,
+  type PiExtensionBridgeSummary,
+  type PiExtensionFactoryEntry,
+} from "./daemon/pi-extension-bridge.js";
+export {
+  decideDaemonExtensionBridge,
+  type VerifiedExtensionBridgeDecision,
+  type VerifiedExtensionBridgeDisposition,
+  type VerifiedExtensionBridgeInput,
+} from "./verified/daemon.js";
+export {
   createDaemonPolicyExtension,
   DaemonApprovalSignal,
   FabricMetaDoc,
@@ -78,6 +104,7 @@ export {
   resolveDaemonPaths,
   type DaemonAnswerApprovalParams,
   type DaemonBashExecParams,
+  type DaemonCommandInfo,
   type DaemonConfigureParams,
   type DaemonConversationKind,
   type DaemonConversationStatus,
@@ -92,6 +119,7 @@ export {
   type DaemonRpcEvent,
   type DaemonRpcRequest,
   type DaemonRpcResponse,
+  type DaemonRunCommandParams,
   type DaemonShardStatus,
   type DaemonStatusSnapshot,
   type DaemonSubmitParams,

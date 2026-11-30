@@ -125,6 +125,12 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
         return { result: await shard.answerApproval(params as DaemonAnswerApprovalParams) };
       case "bash.exec":
         return shard.execBash(params as DaemonBashExecParams);
+      case "commands.list":
+        return shard.listCommands();
+      case "conversation.command": {
+        const p = params as { conversationId: string; name: string; args?: string };
+        return shard.runCommand(p.conversationId, p.name, p.args ?? "");
+      }
       case "close":
         await shard.close();
         setImmediate(() => process.exit(0));

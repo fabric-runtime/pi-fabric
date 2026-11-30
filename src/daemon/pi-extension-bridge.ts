@@ -1,0 +1,1722 @@
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
+import type {
+  Api,
+  AssistantMessage,
+  ImageContent,
+  Message,
+  Model,
+  Models,
+  Provider,
+  TextContent,
+} from "@earendil-works/pi-ai";
+import type {
+  Extension as PiExtension,
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionFactory,
+  ExtensionRuntime,
+  ExtensionToolContext,
+  ModelRuntime,
+  ProviderConfig,
+  RegisteredCommand,
+  RegisteredTool,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import {
+  CompactionTask,
+  defineDoc,
+  defineExtension,
+  defineTool,
+  GenerationTask,
+  hook,
+  section,
+  ToolTask,
+  wrapTool,
+  type ConversationId,
+  type Extension,
+  type JsonObject,
+  type ToolExecutionApi,
+  type ToolExecutionResult,
+  type ToolRegistration,
+  type Tx,
+  type Wrap,
+} from "@earendil-works/pi-durable";
+import { DecisionChangeFeed } from "../decisions/changes.js";
+import {
+  answerFabricDecisionAnswerRequest,
+  answerFabricDecisionRequest,
+  answerFabricDecisionsCapability,
+} from "../decisions/events.js";
+import type { DecisionStore } from "../decisions/store.js";
+import {
+  FABRIC_DECISION_ANSWER_EVENT,
+  FABRIC_DECISION_REQUEST_EVENT,
+  FABRIC_DECISIONS_CAPABILITY_EVENT,
+  FABRIC_DECISIONS_CHANGED_EVENT,
+  type FabricDecisionAnswerRequestV1,
+  type FabricDecisionRequestV1,
+  type FabricDecisionsCapabilityRequestV1,
+} from "../protocol.js";
+import {
+  discoverAndClassifyPiExtensions,
+  type ClassifiedPiExtension,
+} from "./extension-classifier.js";
+import {
+  FabricMetaDoc,
+  readFabricMeta,
+  type DaemonConversationMeta,
+} from "./policy-extension.js";
+
+export const PI_EXTENSION_BRIDGE_NAME = "fabric-pi-extension-bridge";
+export const PI_PROVIDER_BRIDGE_NAME = "fabric-pi-provider-bridge";
+
+/** Durable per-conversation store for `pi.appendEntry(customType, data)` calls from bridged Pi extensions. */
+export const PiExtensionEntriesDoc = defineDoc<JsonObject>({
+  kind: "fabric.daemon.pi_ext_entries",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "current",
+  initial: () => ({ entries: [] }),
+  checkpointWhen: () => true,
+});
+
+export interface BridgedCustomEntry {
+  type: "custom";
+  id: string;
+  parentId: string | null;
+  timestamp: string;
+  customType: string;
+  data?: JsonValue;
+}
+
+export interface PiExtensionFactoryEntry {
+  name?: string;
+  /** When true, instantiate once per shard (provider-only) instead of per active conversation. */
+  providerOnly?: boolean;
+  factory: ExtensionFactory;
+}
+
+export interface PiExtensionBridgeOptions {
+  agentDir: string;
+  defaultCwd: string;
+  models: Models;
+  /** Real Pi SDK ModelRuntime when running with default models (enables registerProvider/registerNativeProvider). */
+  modelRuntime?: ModelRuntime;
+  /** Built-in coding tools already installed in the shard (used for `wrapTool` overrides like anchor-aware `read`). */
+  builtInTools: ReadonlyMap<string, ToolRegistration>;
+  /** Enable legacy Pi ExtensionAPI bridging (default true). */
+  bridgeEnabled?: boolean;
+  /** Auto-discover extensions from `~/.pi/agent/settings.json` + `<cwd>/.pi/` (default true). */
+  discoverFromSettings?: boolean;
+  /** Explicit Pi extension file paths to bridge alongside discovered extensions. */
+  piExtensionPaths?: readonly string[];
+  /** Explicit inline Pi ExtensionFactory instances (ideal for embedders and tests). */
+  piExtensionFactories?: readonly PiExtensionFactoryEntry[];
+  /** Explicit native pi-durable extension file paths to load directly. */
+  durableExtensionPaths?: readonly string[];
+  /** LRU cap for per-conversation scoped extension closures (default 256). */
+  maxCachedConversations?: number;
+  /** Route `pi.sendMessage` / `pi.sendUserMessage` into the conversation. */
+  onConversationSubmit?: (
+    conversationId: ConversationId,
+    content: string,
+    deliverAs?: "steer" | "followUp",
+  ) => Promise<void>;
+  /** Resolve the project DecisionStore for `pi.events` decisions hooks (`pi-fabric:decisions:*`). */
+  resolveDecisionStore?: (cwd: string, projectRoot?: string) => DecisionStore | undefined;
+  /** Atomic Session commit hook for persisting `PiExtensionEntriesDoc` from hooks and commands. */
+  commitTx?: (change: (tx: Tx) => Promise<void> | void, context: Context) => Promise<void>;
+}
+
+export interface PiExtensionBridgeSummary {
+  durableLoaded: number;
+  providerOnlyLoaded: number;
+  scopedLoaded: number;
+  providersRegistered: string[];
+  toolsRegistered: string[];
+  toolsOverridden: string[];
+  commandsRegistered: string[];
+  classified: ClassifiedPiExtension[];
+  errors: Array<{ path: string; error: string }>;
+}
+
+export interface BridgedCommandInfo {
+  name: string;
+  description?: string;
+  source: string;
+}
+
+export interface PiExtensionBridge {
+  readonly durableExtensions: readonly Extension[];
+  readonly providerBridgeExtension: Extension;
+  readonly bridgeExtension: Extension;
+  readonly wrappedModels: Models;
+  readonly customToolNames: readonly string[];
+  readonly overriddenToolNames: readonly string[];
+  readonly summary: PiExtensionBridgeSummary;
+  listCommands(): BridgedCommandInfo[];
+  runCommand(
+    conversationId: ConversationId,
+    meta: DaemonConversationMeta,
+    name: string,
+    args: string,
+    context: Context,
+  ): Promise<{ handled: boolean; output?: string }>;
+  evictConversation(conversationId: ConversationId): Promise<void>;
+  close(): Promise<void>;
+}
+
+type HandlerFn = (...args: unknown[]) => unknown;
+
+interface MiniEventBus {
+  emit(channel: string, data: unknown): void;
+  on(channel: string, handler: (data: unknown) => void): () => void;
+  clear(): void;
+  listenerCount(channel: string): number;
+}
+
+function createMiniEventBus(onSubscribe?: (channel: string) => void): MiniEventBus {
+  const listeners = new Map<string, Set<(data: unknown) => void>>();
+  return {
+    emit(channel: string, data: unknown): void {
+      const set = listeners.get(channel);
+      if (!set) return;
+      for (const fn of [...set]) {
+        try {
+          fn(data);
+        } catch {
+          // Match Pi EventBus resilience: failing listener never breaks siblings.
+        }
+      }
+    },
+    on(channel: string, handler: (data: unknown) => void): () => void {
+      let set = listeners.get(channel);
+      if (!set) {
+        set = new Set();
+        listeners.set(channel, set);
+      }
+      set.add(handler);
+      onSubscribe?.(channel);
+      return () => {
+        set?.delete(handler);
+        if (set && set.size === 0) listeners.delete(channel);
+      };
+    },
+    clear(): void {
+      listeners.clear();
+    },
+    listenerCount(channel: string): number {
+      return listeners.get(channel)?.size ?? 0;
+    },
+  };
+}
+
+interface LoadedPiFactory {
+  id: string;
+  sourcePath: string;
+  providerOnly: boolean;
+  factory: ExtensionFactory;
+}
+
+interface ScopedExtensionInstance {
+  sourcePath: string;
+  handlers: Map<string, HandlerFn[]>;
+  tools: Map<string, RegisteredTool>;
+  commands: Map<string, RegisteredCommand>;
+}
+
+interface ConversationBridgeState {
+  conversationId: ConversationId;
+  cwd: string;
+  projectRoot?: string;
+  eventBus: MiniEventBus;
+  instances: ScopedExtensionInstance[];
+  entries: BridgedCustomEntry[];
+  dirtyEntries: boolean;
+  lastSystemPromptOverride?: string;
+  pendingUserMessages: string[];
+  lastAccessedAt: number;
+  abortController: AbortController;
+  decisionFeed?: DecisionChangeFeed;
+  decisionFeedStop?: () => void;
+  sessionStartEmitted: boolean;
+}
+
+function safeJsonValue(value: unknown): JsonValue {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  try {
+    return JSON.parse(JSON.stringify(value)) as JsonValue;
+  } catch {
+    return String(value);
+  }
+}
+
+function normalizeToolContent(content: unknown): Array<TextContent | ImageContent> {
+  if (typeof content === "string") {
+    return content ? [{ type: "text", text: content }] : [];
+  }
+  if (!Array.isArray(content)) return [];
+  const out: Array<TextContent | ImageContent> = [];
+  for (const item of content) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.type === "text" && typeof rec.text === "string") {
+      out.push({ type: "text", text: rec.text });
+    } else if (rec.type === "image" && typeof rec.data === "string" && typeof rec.mimeType === "string") {
+      out.push({ type: "image", data: rec.data, mimeType: rec.mimeType });
+    }
+  }
+  return out;
+}
+
+function readEntriesFromDoc(raw: Readonly<JsonObject> | undefined): BridgedCustomEntry[] {
+  const arr = (raw as { entries?: unknown } | undefined)?.entries;
+  if (!Array.isArray(arr)) return [];
+  return arr.filter(
+    (item): item is BridgedCustomEntry =>
+      typeof item === "object" &&
+      item !== null &&
+      (item as Partial<BridgedCustomEntry>).type === "custom" &&
+      typeof (item as Partial<BridgedCustomEntry>).customType === "string",
+  );
+}
+
+/** Convert a Pi `ProviderConfig` into a lightweight `pi-ai` `Provider` when running against bare `createModels()`. */
+function buildFallbackPiAiProvider(name: string, config: ProviderConfig): Provider | undefined {
+  const rawModels = Array.isArray(config.models) ? config.models : [];
+  if (rawModels.length === 0 && typeof config.streamSimple !== "function") return undefined;
+  const api = (config.api ?? "openai-completions") as Api;
+  const baseUrl = config.baseUrl ?? "";
+  const modelsList: Model<Api>[] = rawModels.map((m) => {
+    const rec = m as unknown as Record<string, unknown>;
+    return {
+      id: m.id,
+      name: m.name ?? m.id,
+      api: (m.api ?? api) as Api,
+      provider: name,
+      baseUrl,
+      reasoning: Boolean(rec.reasoning),
+      input: (Array.isArray(m.input) ? [...m.input] : ["text"]) as ("text" | "image")[],
+      cost: (rec.cost as Model<Api>["cost"]) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: typeof rec.contextWindow === "number" ? rec.contextWindow : 128_000,
+      maxTokens: typeof rec.maxTokens === "number" ? rec.maxTokens : 16_384,
+      ...(config.headers || m.headers ? { headers: { ...(config.headers ?? {}), ...(m.headers ?? {}) } } : {}),
+      ...(rec.compat ? { compat: rec.compat } : {}),
+    } as Model<Api>;
+  });
+  const streamSimple = config.streamSimple;
+  const invokeStream = (model: Model<Api>, context: unknown, options?: Record<string, unknown>) => {
+    if (!streamSimple) throw new Error(`Bridged provider ${name} does not provide streamSimple`);
+    return streamSimple(model, context as never, options as never);
+  };
+  return {
+    id: name,
+    name,
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(config.headers ? { headers: config.headers } : {}),
+    auth: {
+      apiKey: {
+        resolve: async () => config.apiKey ?? "bridged-provider-key",
+      },
+    },
+    getModels: () => modelsList,
+    stream: invokeStream,
+    streamSimple: invokeStream,
+  } as unknown as Provider;
+}
+
+/**
+ * Load a native `pi-durable` extension module (`pi.durableExtensions` entry).
+ * Accepts default export, `extension`, `durableExtension`, or a zero-arg factory.
+ */
+async function loadNativeDurableExtensions(
+  filePath: string,
+): Promise<Extension[]> {
+  const mod = (await import(pathToFileURL(filePath).href)) as Record<string, unknown>;
+  const candidates = [mod.default, mod.extension, mod.durableExtension, mod.createDurableExtension];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const resolved = typeof candidate === "function" ? await (candidate as () => unknown)() : candidate;
+    if (Array.isArray(resolved)) {
+      return resolved.filter((x): x is Extension => Boolean(x && typeof x === "object" && "name" in x));
+    }
+    if (resolved && typeof resolved === "object" && "name" in resolved) {
+      return [resolved as Extension];
+    }
+  }
+  throw new Error(`Module does not export a pi-durable Extension: ${filePath}`);
+}
+
+/**
+ * Load a Pi `ExtensionAPI` module ONCE per shard and return its `ExtensionFactory`
+ * function (cached in memory so per-conversation instantiation costs ~0.02 ms).
+ */
+async function loadPiFactoryFromFile(
+  filePath: string,
+  cwd: string,
+): Promise<ExtensionFactory> {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+    try {
+      const mod = (await import(pathToFileURL(filePath).href)) as Record<string, unknown>;
+      const fn = mod.default ?? mod.extension;
+      if (typeof fn === "function") return fn as ExtensionFactory;
+    } catch {
+      // Fall through to Pi SDK's jiti loader (handles virtual host imports).
+    }
+  }
+  // Use Pi SDK's own extension loader (jiti + virtual host modules) for `.ts`
+  // files and extensions importing virtual host packages.
+  const loaderUrl = new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href;
+  const loader = (await import(loaderUrl)) as {
+    loadExtensionsCached?: (
+      paths: string[],
+      cwd: string,
+      eventBus?: unknown,
+      runtime?: ExtensionRuntime,
+    ) => Promise<{ extensions: PiExtension[]; errors: Array<{ path: string; error: string }>; runtime: ExtensionRuntime }>;
+    loadExtensions: (
+      paths: string[],
+      cwd: string,
+      eventBus?: unknown,
+      runtime?: ExtensionRuntime,
+    ) => Promise<{ extensions: PiExtension[]; errors: Array<{ path: string; error: string }>; runtime: ExtensionRuntime }>;
+  };
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const loadFn = loader.loadExtensionsCached ?? loader.loadExtensions;
+  // Probe once to populate Pi loader's factory cache and verify loadability.
+  const probeRuntime = sdk.createExtensionRuntime();
+  const probeBus = sdk.createEventBus();
+  const probe = await loadFn([filePath], cwd, probeBus, probeRuntime);
+  if (probe.errors.length > 0) {
+    throw new Error(probe.errors.map((e) => e.error).join("; "));
+  }
+  if (probe.extensions.length === 0) {
+    throw new Error(`Extension did not register a factory: ${filePath}`);
+  }
+  // Return a lightweight adapter factory that replays `loadExtensionsCached`
+  // (hitting Pi's cached factory function with zero re-transpilation) into the
+  // caller's scoped ExtensionAPI!
+  return (async (pi: ExtensionAPI) => {
+    const rt = sdk.createExtensionRuntime();
+    const bus = {
+      emit: (ch: string, d: unknown) => pi.events.emit(ch, d),
+      on: (ch: string, h: (d: unknown) => void) => pi.events.on(ch, h),
+    };
+    const res = await loadFn([filePath], cwd, bus, rt);
+    if (res.errors.length > 0) {
+      throw new Error(res.errors.map((e) => e.error).join("; "));
+    }
+    for (const reg of rt.pendingProviderRegistrations) {
+      pi.registerProvider(reg.name, reg.config);
+    }
+    for (const reg of rt.pendingNativeProviderRegistrations) {
+      pi.registerProvider(reg.provider);
+    }
+    for (const loaded of res.extensions) {
+      for (const [event, fns] of loaded.handlers) {
+        for (const fn of fns) {
+          (pi.on as (ev: string, h: HandlerFn) => void)(event, fn);
+        }
+      }
+      for (const [, registeredTool] of loaded.tools) {
+        pi.registerTool(registeredTool.definition);
+      }
+      for (const [cmdName, cmd] of loaded.commands) {
+        pi.registerCommand(cmdName, {
+          ...(cmd.description !== undefined ? { description: cmd.description } : {}),
+          handler: cmd.handler,
+          ...(cmd.getArgumentCompletions !== undefined ? { getArgumentCompletions: cmd.getArgumentCompletions } : {}),
+        });
+      }
+    }
+  }) as ExtensionFactory;
+}
+
+/**
+ * Create a scoped Pi `ExtensionAPI` collector for one factory invocation
+ * (either the shard-level probe/provider instance or a per-conversation
+ * isolated closure).
+ */
+function createScopedExtensionApi(params: {
+  sourcePath: string;
+  eventBus: MiniEventBus;
+  onRegisterProvider: (providerOrName: string | Provider, config?: ProviderConfig) => void;
+  onUnregisterProvider: (name: string) => void;
+  onAppendEntry: (customType: string, data?: unknown) => void;
+  onSendMessage: (content: string, deliverAs?: "steer" | "followUp") => void;
+  getAllToolNames: () => string[];
+}): { api: ExtensionAPI; instance: ScopedExtensionInstance } {
+  const handlers = new Map<string, HandlerFn[]>();
+  const tools = new Map<string, RegisteredTool>();
+  const commands = new Map<string, RegisteredCommand>();
+  const flags = new Map<string, boolean | string | undefined>();
+  let sessionName: string | undefined;
+
+  const instance: ScopedExtensionInstance = {
+    sourcePath: params.sourcePath,
+    handlers,
+    tools,
+    commands,
+  };
+
+  const api = {
+    on(event: string, handler: HandlerFn): () => void {
+      let list = handlers.get(event);
+      if (!list) {
+        list = [];
+        handlers.set(event, list);
+      }
+      list.push(handler);
+      return () => {
+        const idx = list?.indexOf(handler) ?? -1;
+        if (idx >= 0) list!.splice(idx, 1);
+      };
+    },
+    registerTool(tool: ToolDefinition): void {
+      tools.set(tool.name, {
+        definition: tool,
+        extensionPath: params.sourcePath,
+      } as unknown as RegisteredTool);
+    },
+    registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void {
+      commands.set(name, {
+        name,
+        description: options.description,
+        handler: options.handler,
+        getArgumentCompletions: options.getArgumentCompletions,
+        sourceInfo: { path: params.sourcePath, source: "local", scope: "user", origin: "top-level" },
+      } as unknown as RegisteredCommand);
+    },
+    registerShortcut(): void {},
+    registerFlag(name: string, options: { default?: boolean | string }): void {
+      if (!flags.has(name)) flags.set(name, options.default);
+    },
+    getFlag(name: string): boolean | string | undefined {
+      return flags.get(name);
+    },
+    registerMessageRenderer(): void {},
+    registerMarkdownTransformer(): void {},
+    registerEntryRenderer(): void {},
+    registerToolRenderer(): void {},
+    sendMessage(
+      message: { content?: unknown },
+      options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+    ): void {
+      const text =
+        typeof message.content === "string"
+          ? message.content
+          : Array.isArray(message.content)
+            ? message.content
+                .filter((b): b is { type: "text"; text: string } => typeof b === "object" && b !== null && (b as { type?: unknown }).type === "text")
+                .map((b) => b.text)
+                .join("\n")
+            : "";
+      if (text) {
+        params.onSendMessage(text, options?.deliverAs === "steer" ? "steer" : "followUp");
+      }
+    },
+    sendUserMessage(
+      content: string | Array<TextContent | ImageContent>,
+      options?: { deliverAs?: "steer" | "followUp" },
+    ): void {
+      const text =
+        typeof content === "string"
+          ? content
+          : content
+              .filter((b): b is TextContent => b.type === "text")
+              .map((b) => b.text)
+              .join("\n");
+      if (text) params.onSendMessage(text, options?.deliverAs);
+    },
+    appendEntry(customType: string, data?: unknown): void {
+      params.onAppendEntry(customType, data);
+    },
+    setSessionName(name: string): void {
+      sessionName = name;
+    },
+    getSessionName(): string | undefined {
+      return sessionName;
+    },
+    setLabel(): void {},
+    exec: async (command: string, args: string[]) => {
+      const { spawn } = await import("node:child_process");
+      return new Promise((resolve) => {
+        const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (c) => {
+          stdout += String(c);
+        });
+        child.stderr.on("data", (c) => {
+          stderr += String(c);
+        });
+        child.on("close", (code) => resolve({ stdout, stderr, code: code ?? 0, killed: false }));
+        child.on("error", (err) => resolve({ stdout, stderr: err.message, code: 1, killed: false }));
+      });
+    },
+    getActiveTools: () => params.getAllToolNames(),
+    getAllTools: () => params.getAllToolNames().map((name) => ({ name, description: "" })),
+    setActiveTools(): void {},
+    getCommands: () => [...commands.values()],
+    setModel: async () => false,
+    getThinkingLevel: () => "off",
+    setThinkingLevel(): void {},
+    registerProvider(providerOrName: string | Provider, config?: ProviderConfig): void {
+      params.onRegisterProvider(providerOrName, config);
+    },
+    unregisterProvider(name: string): void {
+      params.onUnregisterProvider(name);
+    },
+    events: params.eventBus,
+  } as unknown as ExtensionAPI;
+
+  return { api, instance };
+}
+
+/**
+ * Create the per-shard Automatic Pi-Extension → `pi-durable` Bridge:
+ * - Loads native `pi.durableExtensions` packages directly.
+ * - Loads Pi `ExtensionAPI` providers ONCE per shard into shared `ModelRuntime`
+ *   and bridges `before_provider_request` / `before_provider_headers` / `after_provider_response`.
+ * - Bridges runtime hooks, custom tools, built-in tool overrides (e.g. anchor-aware `read`),
+ *   `appendEntry`, slash commands, and `pi.events` (`pi-fabric:decisions:*`) with
+ *   per-conversation closure isolation and automatic idle eviction.
+ */
+export async function createPiExtensionBridge(
+  options: PiExtensionBridgeOptions,
+): Promise<PiExtensionBridge> {
+  const bridgeEnabled = options.bridgeEnabled ?? true;
+  const discoverFromSettings = options.discoverFromSettings ?? true;
+  const maxCached = Math.max(8, options.maxCachedConversations ?? 256);
+
+  const errors: Array<{ path: string; error: string }> = [];
+  const providersRegistered = new Set<string>();
+  const durableExtensions: Extension[] = [];
+  const classified: ClassifiedPiExtension[] = [];
+
+  const durablePaths = new Set<string>(options.durableExtensionPaths ?? []);
+  const providerOnlyFilePaths = new Set<string>();
+  const scopedFilePaths = new Set<string>();
+
+  if (discoverFromSettings) {
+    const discovery = discoverAndClassifyPiExtensions(options.defaultCwd, options.agentDir, {
+      bridgeEnabled,
+      isInteractive: false,
+    });
+    classified.push(...discovery.extensions);
+    for (const p of discovery.durableExtensionPaths) durablePaths.add(p);
+    if (bridgeEnabled) {
+      for (const p of discovery.providerOnlyPaths) providerOnlyFilePaths.add(p);
+      for (const p of discovery.scopedBridgePaths) scopedFilePaths.add(p);
+    }
+  }
+
+  for (const explicitPath of options.piExtensionPaths ?? []) {
+    if (!explicitPath.trim()) continue;
+    const resolved = path.isAbsolute(explicitPath)
+      ? explicitPath
+      : path.resolve(options.defaultCwd, explicitPath);
+    scopedFilePaths.add(resolved);
+  }
+
+  // 1. Load native `pi-durable` extensions directly (zero shim).
+  for (const filePath of durablePaths) {
+    try {
+      const loaded = await loadNativeDurableExtensions(filePath);
+      durableExtensions.push(...loaded);
+    } catch (err) {
+      errors.push({ path: filePath, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  // 2. Load Pi ExtensionAPI factories ONCE per shard.
+  const loadedFactories: LoadedPiFactory[] = [];
+  if (bridgeEnabled) {
+    for (const entry of options.piExtensionFactories ?? []) {
+      loadedFactories.push({
+        id: entry.name ?? `<inline-${loadedFactories.length + 1}>`,
+        sourcePath: entry.name ?? `<inline-${loadedFactories.length + 1}>`,
+        providerOnly: entry.providerOnly === true,
+        factory: entry.factory,
+      });
+    }
+    for (const filePath of providerOnlyFilePaths) {
+      try {
+        const factory = await loadPiFactoryFromFile(filePath, options.defaultCwd);
+        loadedFactories.push({ id: filePath, sourcePath: filePath, providerOnly: true, factory });
+      } catch (err) {
+        errors.push({ path: filePath, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    for (const filePath of scopedFilePaths) {
+      if (providerOnlyFilePaths.has(filePath)) continue;
+      try {
+        const factory = await loadPiFactoryFromFile(filePath, options.defaultCwd);
+        loadedFactories.push({ id: filePath, sourcePath: filePath, providerOnly: false, factory });
+      } catch (err) {
+        errors.push({ path: filePath, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+
+  // Helper to apply provider registrations to ModelRuntime or bare pi-ai Models.
+  const registerProviderIntoModels = (providerOrName: string | Provider, config?: ProviderConfig): void => {
+    if (typeof providerOrName === "string") {
+      if (!config) return;
+      providersRegistered.add(providerOrName);
+      if (options.modelRuntime) {
+        options.modelRuntime.registerProvider(providerOrName, config);
+      } else {
+        const fallback = buildFallbackPiAiProvider(providerOrName, config);
+        const target = options.models as Models & { setProvider?: (p: Provider) => void };
+        if (fallback && typeof target.setProvider === "function") {
+          target.setProvider(fallback);
+        }
+      }
+    } else if (providerOrName && typeof providerOrName === "object" && "id" in providerOrName) {
+      providersRegistered.add(providerOrName.id);
+      if (options.modelRuntime) {
+        options.modelRuntime.registerNativeProvider(providerOrName);
+      } else {
+        const target = options.models as Models & { setProvider?: (p: Provider) => void };
+        if (typeof target.setProvider === "function") {
+          target.setProvider(providerOrName);
+        }
+      }
+    }
+  };
+
+  const unregisterProviderFromModels = (name: string): void => {
+    providersRegistered.delete(name);
+    if (options.modelRuntime) {
+      options.modelRuntime.unregisterProvider(name);
+    }
+  };
+
+  // 3. Probe each factory ONCE at shard boot to discover:
+  //    - providers (registered immediately onto shared ModelRuntime!)
+  //    - provider-only shard instances (kept shared once per shard, 0 bytes/conv!)
+  //    - custom tools + built-in tool overrides (registered onto pi-durable Registry!)
+  //    - slash commands!
+  const providerShardInstances: ScopedExtensionInstance[] = [];
+  const scopedFactories: LoadedPiFactory[] = [];
+  const discoveredTools = new Map<string, RegisteredTool>();
+  const discoveredCommands = new Map<string, BridgedCommandInfo>();
+  const probeBuses: MiniEventBus[] = [];
+
+  for (const item of loadedFactories) {
+    let subscribedAnyEvent = false;
+    const probeBus = createMiniEventBus(() => {
+      subscribedAnyEvent = true;
+    });
+    probeBuses.push(probeBus);
+    const { api, instance } = createScopedExtensionApi({
+      sourcePath: item.sourcePath,
+      eventBus: probeBus,
+      onRegisterProvider: registerProviderIntoModels,
+      onUnregisterProvider: unregisterProviderFromModels,
+      onAppendEntry: () => {},
+      onSendMessage: () => {},
+      getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
+    });
+    try {
+      await item.factory(api);
+    } catch (err) {
+      errors.push({ path: item.sourcePath, error: err instanceof Error ? err.message : String(err) });
+      continue;
+    }
+
+    const hasPerConvEvents = [
+      "tool_call",
+      "tool_result",
+      "context",
+      "context_with_system",
+      "before_agent_start",
+      "agent_before_settle",
+      "session_before_compact",
+      "agent_start",
+      "agent_end",
+      "agent_settled",
+      "turn_start",
+      "turn_end",
+      "message_end",
+      "tool_execution_start",
+      "tool_execution_end",
+    ].some((ev) => (instance.handlers.get(ev)?.length ?? 0) > 0);
+    const hasToolsOrCommands = instance.tools.size > 0 || instance.commands.size > 0;
+    const hasEventBusListeners = subscribedAnyEvent;
+
+    // Keep provider-request/header/response handlers on the shard instance even if
+    // the extension ALSO gets instantiated per conversation for tools/hooks.
+    if (
+      item.providerOnly ||
+      (!hasPerConvEvents && !hasToolsOrCommands && !hasEventBusListeners) ||
+      (instance.handlers.get("before_provider_headers")?.length ?? 0) > 0 ||
+      (instance.handlers.get("before_provider_request")?.length ?? 0) > 0 ||
+      (instance.handlers.get("after_provider_response")?.length ?? 0) > 0 ||
+      (instance.handlers.get("provider_stream_event")?.length ?? 0) > 0
+    ) {
+      providerShardInstances.push(instance);
+    }
+
+    if (!item.providerOnly && (hasPerConvEvents || hasToolsOrCommands || hasEventBusListeners)) {
+      scopedFactories.push(item);
+    }
+
+    for (const [toolName, tool] of instance.tools) {
+      discoveredTools.set(toolName, tool);
+    }
+    for (const [cmdName, cmd] of instance.commands) {
+      discoveredCommands.set(cmdName, {
+        name: cmdName,
+        ...(cmd.description ? { description: cmd.description } : {}),
+        source: item.sourcePath,
+      });
+    }
+  }
+
+  // Refresh ModelRuntime availability after provider extensions registered!
+  if (options.modelRuntime && providersRegistered.size > 0) {
+    await options.modelRuntime.refresh({ allowNetwork: false }).catch(() => undefined);
+  }
+
+  // 4. Per-conversation scoped extension state (LRU-bounded, isolated closures, durable appendEntry).
+  const convStates = new Map<ConversationId, ConversationBridgeState>();
+
+  const makeExtensionContext = (
+    state: ConversationBridgeState | undefined,
+    meta: DaemonConversationMeta | undefined,
+    signal?: AbortSignal,
+    model?: Model<Api>,
+  ): ExtensionContext => {
+    const cwd = meta?.cwd ?? state?.cwd ?? options.defaultCwd;
+    const entries = state?.entries ?? [];
+    const sessionManager = {
+      getCwd: () => cwd,
+      getSessionId: () => meta?.externalId ?? (state ? String(state.conversationId) : "shard"),
+      getSessionFile: () => undefined,
+      getHeader: () => ({ type: "session", version: 3, id: meta?.externalId ?? "shard", cwd }),
+      getEntries: () => [...entries],
+      getBranch: () => [...entries],
+      getLeafEntry: () => entries.at(-1),
+      getLeafId: () => entries.at(-1)?.id ?? null,
+    };
+    const modelRegistry = {
+      getAll: () => (options.modelRuntime ? options.modelRuntime.getAllModels() : options.models.getModels?.() ?? []),
+      getAvailable: () =>
+        options.modelRuntime ? options.modelRuntime.getAvailableSnapshot() : options.models.getModels?.() ?? [],
+      find: (provider: string, id: string) =>
+        options.modelRuntime ? options.modelRuntime.getModel(provider, id) : options.models.getModel?.(provider, id),
+      getApiKey: async (m: Model<Api>) => {
+        if (!options.modelRuntime) return undefined;
+        const auth = await options.modelRuntime.getAuth(m);
+        return auth && "apiKey" in auth ? (auth as { apiKey?: string }).apiKey : undefined;
+      },
+      registerProvider: registerProviderIntoModels,
+      unregisterProvider: unregisterProviderFromModels,
+    };
+    const ui = {
+      select: async () => undefined,
+      confirm: async () => false,
+      input: async () => undefined,
+      editor: async () => undefined,
+      notify: () => {},
+      setStatus: () => {},
+      setWorkingMessage: () => {},
+      setWidget: () => {},
+      setFooter: () => {},
+      setHeader: () => {},
+      setTitle: () => {},
+      custom: async () => undefined,
+      pasteToEditor: () => {},
+      setEditorText: () => {},
+      getEditorText: () => "",
+      setEditorComponent: () => {},
+      theme: {},
+      getAllThemes: () => [],
+      getTheme: () => undefined,
+      setTheme: () => ({ success: false }),
+      getToolsExpanded: () => false,
+      setToolsExpanded: () => {},
+    };
+    return {
+      ui,
+      hasUI: false,
+      cwd,
+      sessionManager,
+      modelRegistry,
+      model,
+      isIdle: () => true,
+      isProjectTrusted: () => false,
+      signal: signal ?? state?.abortController.signal,
+      abort: () => state?.abortController.abort(),
+      hasPendingMessages: () => (state?.pendingUserMessages.length ?? 0) > 0,
+      shutdown: () => {},
+      getContextUsage: () => undefined,
+      compact: () => {},
+      getSystemPrompt: () => meta?.systemPrompt ?? "",
+    } as unknown as ExtensionContext;
+  };
+
+  const wireDecisionsEventBus = (state: ConversationBridgeState): void => {
+    const resolveStore = async (ctx: ExtensionContext) => {
+      const store = options.resolveDecisionStore?.(ctx.cwd || state.cwd, state.projectRoot);
+      return store ? { store } : { reason: "Decision store is unavailable for this workspace" };
+    };
+    state.eventBus.on(FABRIC_DECISIONS_CAPABILITY_EVENT, (req) => {
+      void answerFabricDecisionsCapability(req as FabricDecisionsCapabilityRequestV1, resolveStore);
+    });
+    state.eventBus.on(FABRIC_DECISION_REQUEST_EVENT, (req) => {
+      void answerFabricDecisionRequest(
+        req as FabricDecisionRequestV1,
+        resolveStore,
+        state.abortController.signal,
+      );
+    });
+    state.eventBus.on(FABRIC_DECISION_ANSWER_EVENT, (req) => {
+      void answerFabricDecisionAnswerRequest(req as FabricDecisionAnswerRequestV1, resolveStore);
+    });
+  };
+
+  const ensureDecisionFeed = (state: ConversationBridgeState): void => {
+    if (state.decisionFeed) return;
+    const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot);
+    if (!store) return;
+    const feed = new DecisionChangeFeed(
+      store.mesh,
+      { actorPollMs: 250, maxReadEvents: 200 },
+      (event) => {
+        state.eventBus.emit(FABRIC_DECISIONS_CHANGED_EVENT, event);
+      },
+    );
+    feed.start();
+    state.decisionFeed = feed;
+    state.decisionFeedStop = () => feed.close();
+  };
+
+  const evictOldestIfNeeded = async (): Promise<void> => {
+    if (convStates.size < maxCached) return;
+    let oldestId: ConversationId | undefined;
+    let oldestTime = Infinity;
+    for (const [id, st] of convStates) {
+      if (st.lastAccessedAt < oldestTime) {
+        oldestTime = st.lastAccessedAt;
+        oldestId = id;
+      }
+    }
+    if (oldestId !== undefined) {
+      await evictConversation(oldestId);
+    }
+  };
+
+  const evictConversation = async (conversationId: ConversationId): Promise<void> => {
+    const state = convStates.get(conversationId);
+    if (!state) return;
+    convStates.delete(conversationId);
+    state.decisionFeedStop?.();
+    const ctx = makeExtensionContext(state, undefined);
+    for (const inst of state.instances) {
+      for (const fn of inst.handlers.get("session_shutdown") ?? []) {
+        try {
+          await fn({ type: "session_shutdown" }, ctx);
+        } catch {
+          // Best-effort cleanup on eviction.
+        }
+      }
+    }
+    state.abortController.abort();
+    state.eventBus.clear();
+  };
+
+  const getOrCreateConversationState = async (
+    conversationId: ConversationId,
+    meta: DaemonConversationMeta | undefined,
+    existingDoc: Readonly<JsonObject> | undefined,
+  ): Promise<ConversationBridgeState> => {
+    const existing = convStates.get(conversationId);
+    if (existing) {
+      existing.lastAccessedAt = Date.now();
+      if (meta?.cwd) existing.cwd = meta.cwd;
+      if (meta?.projectRoot) existing.projectRoot = meta.projectRoot;
+      return existing;
+    }
+
+    await evictOldestIfNeeded();
+
+    const state: ConversationBridgeState = {
+      conversationId,
+      cwd: meta?.cwd ?? options.defaultCwd,
+      ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
+      eventBus: createMiniEventBus((channel) => {
+        if (channel === FABRIC_DECISIONS_CHANGED_EVENT) {
+          ensureDecisionFeed(state);
+        }
+      }),
+      instances: [],
+      entries: readEntriesFromDoc(existingDoc),
+      dirtyEntries: false,
+      pendingUserMessages: [],
+      lastAccessedAt: Date.now(),
+      abortController: new AbortController(),
+      sessionStartEmitted: false,
+    };
+
+    wireDecisionsEventBus(state);
+
+    for (const item of scopedFactories) {
+      const { api, instance } = createScopedExtensionApi({
+        sourcePath: item.sourcePath,
+        eventBus: state.eventBus,
+        onRegisterProvider: registerProviderIntoModels,
+        onUnregisterProvider: unregisterProviderFromModels,
+        onAppendEntry: (customType, data) => {
+          const prev = state.entries.at(-1);
+          state.entries.push({
+            type: "custom",
+            id: `ext-${state.entries.length + 1}`,
+            parentId: prev?.id ?? null,
+            timestamp: new Date().toISOString(),
+            customType,
+            ...(data !== undefined ? { data: safeJsonValue(data) } : {}),
+          });
+          state.dirtyEntries = true;
+        },
+        onSendMessage: (content, deliverAs) => {
+          state.pendingUserMessages.push(content);
+          if (options.onConversationSubmit) {
+            void options.onConversationSubmit(conversationId, content, deliverAs).catch(() => undefined);
+          }
+        },
+        getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
+      });
+      try {
+        await item.factory(api);
+        state.instances.push(instance);
+      } catch (err) {
+        errors.push({ path: item.sourcePath, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    convStates.set(conversationId, state);
+
+    // Emit `session_start` once when the conversation's scoped extensions activate.
+    if (!state.sessionStartEmitted) {
+      state.sessionStartEmitted = true;
+      const ctx = makeExtensionContext(state, meta);
+      for (const inst of state.instances) {
+        for (const fn of inst.handlers.get("session_start") ?? []) {
+          try {
+            await fn({ type: "session_start" }, ctx);
+          } catch {
+            // Isolate faulty extension start hook.
+          }
+        }
+      }
+    }
+    return state;
+  };
+
+  const persistDirtyEntries = async (
+    state: ConversationBridgeState,
+    commit: ((change: (tx: Tx) => Promise<void> | void, context: Context) => Promise<void>) | undefined,
+    context: Context,
+  ): Promise<void> => {
+    if (!state.dirtyEntries) return;
+    const commitFn = commit ?? options.commitTx;
+    if (!commitFn) return;
+    const snapshot = state.entries.slice(-500);
+    state.dirtyEntries = false;
+    await commitFn(async (tx: Tx) => {
+      const doc = await tx.doc(PiExtensionEntriesDoc, state.conversationId);
+      doc.entries = snapshot as unknown as JsonValue;
+    }, context);
+  };
+
+  // 5. Wrap `Models` so `before_provider_headers`, `after_provider_response`,
+  //    and `provider_stream_event` run automatically for every provider call.
+  const hasHeaderHandlers = providerShardInstances.some(
+    (inst) => (inst.handlers.get("before_provider_headers")?.length ?? 0) > 0,
+  );
+  const hasResponseHandlers = providerShardInstances.some(
+    (inst) => (inst.handlers.get("after_provider_response")?.length ?? 0) > 0,
+  );
+  const hasStreamHandlers = providerShardInstances.some(
+    (inst) => (inst.handlers.get("provider_stream_event")?.length ?? 0) > 0,
+  );
+
+  const emitProviderHeaders = async (
+    headers: Record<string, string> | undefined,
+    model: Model<Api>,
+  ): Promise<Record<string, string>> => {
+    let current: Record<string, string> = { ...(headers ?? {}) };
+    const ctx = makeExtensionContext(undefined, undefined, undefined, model);
+    for (const inst of providerShardInstances) {
+      for (const fn of inst.handlers.get("before_provider_headers") ?? []) {
+        try {
+          const res = (await fn({ type: "before_provider_headers", headers: current, model }, ctx)) as
+            | { headers?: Record<string, string> }
+            | Record<string, string>
+            | undefined;
+          if (res && typeof res === "object") {
+            if ("headers" in res && res.headers && typeof res.headers === "object") {
+              current = { ...current, ...res.headers };
+            } else if (!("headers" in res)) {
+              current = { ...current, ...(res as Record<string, string>) };
+            }
+          }
+        } catch {
+          // Non-fatal header hook failure.
+        }
+      }
+    }
+    return current;
+  };
+
+  const emitAfterProviderResponse = async (response: { status?: number; headers?: unknown }, model: Model<Api>): Promise<void> => {
+    const ctx = makeExtensionContext(undefined, undefined, undefined, model);
+    for (const inst of providerShardInstances) {
+      for (const fn of inst.handlers.get("after_provider_response") ?? []) {
+        try {
+          await fn(
+            {
+              type: "after_provider_response",
+              status: response.status ?? 200,
+              headers: response.headers,
+              model,
+            },
+            ctx,
+          );
+        } catch {
+          // Observational hook.
+        }
+      }
+    }
+  };
+
+  const emitProviderStreamEvent = async (data: unknown, model: Model<Api>): Promise<void> => {
+    const ctx = makeExtensionContext(undefined, undefined, undefined, model);
+    for (const inst of providerShardInstances) {
+      for (const fn of inst.handlers.get("provider_stream_event") ?? []) {
+        try {
+          await fn({ type: "provider_stream_event", data, model }, ctx);
+        } catch {
+          // Observational hook.
+        }
+      }
+    }
+  };
+
+  const wrapStreamOptions = <T extends Record<string, unknown> | undefined>(
+    model: Model<Api>,
+    reqOptions: T,
+  ): T => {
+    if (!hasHeaderHandlers && !hasResponseHandlers && !hasStreamHandlers) return reqOptions;
+    const base = (reqOptions ?? {}) as Record<string, unknown>;
+    const prevTransformHeaders = base.transformHeaders as
+      | ((h: Record<string, string>) => Promise<Record<string, string>> | Record<string, string>)
+      | undefined;
+    const prevOnResponse = base.onResponse as ((r: unknown) => Promise<void> | void) | undefined;
+    const prevOnStream = base.onProviderStreamEvent as ((d: unknown, m: Model<Api>) => Promise<void> | void) | undefined;
+    return {
+      ...base,
+      ...(hasHeaderHandlers
+        ? {
+            transformHeaders: async (headers: Record<string, string>) => {
+              const first = prevTransformHeaders ? await prevTransformHeaders(headers) : headers;
+              return emitProviderHeaders(first, model);
+            },
+          }
+        : {}),
+      ...(hasResponseHandlers
+        ? {
+            onResponse: async (response: { status?: number; headers?: unknown }) => {
+              await prevOnResponse?.(response);
+              await emitAfterProviderResponse(response, model);
+            },
+          }
+        : {}),
+      ...(hasStreamHandlers
+        ? {
+            onProviderStreamEvent: async (data: unknown, requestModel: Model<Api>) => {
+              await prevOnStream?.(data, requestModel);
+              await emitProviderStreamEvent(data, requestModel ?? model);
+            },
+          }
+        : {}),
+    } as T;
+  };
+
+  const wrappedModels: Models =
+    hasHeaderHandlers || hasResponseHandlers || hasStreamHandlers
+      ? new Proxy(options.models, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, target);
+            if (typeof val !== "function") return val;
+            if (
+              prop === "streamSimple" ||
+              prop === "stream" ||
+              prop === "completeSimple" ||
+              prop === "complete"
+            ) {
+              return (model: Model<Api>, context: unknown, reqOptions?: Record<string, unknown>) =>
+                (val as (...args: unknown[]) => unknown).call(
+                  target,
+                  model,
+                  context,
+                  wrapStreamOptions(model, reqOptions),
+                );
+            }
+            return val.bind(target);
+          },
+        })
+      : options.models;
+
+  // 6. Build provider-only bridge extension (stays enabled even on `extensions: false`
+  //    conversations so extension-registered providers keep their payload hooks!).
+  const providerBridgeExtension: Extension = defineExtension({
+    name: PI_PROVIDER_BRIDGE_NAME,
+    hooks: [
+      hook(GenerationTask, {
+        beforeProviderRequest: async (request, _api, _context) => {
+          let payload = request.payload;
+          let changed = false;
+          const ctx = makeExtensionContext(undefined, undefined, undefined, request.model);
+          for (const inst of providerShardInstances) {
+            for (const fn of inst.handlers.get("before_provider_request") ?? []) {
+              try {
+                const res = (await fn(
+                  { type: "before_provider_request", payload, model: request.model },
+                  ctx,
+                )) as { payload?: unknown } | unknown;
+                if (res !== undefined) {
+                  if (res && typeof res === "object" && "payload" in res && (res as { payload?: unknown }).payload !== undefined) {
+                    payload = (res as { payload: unknown }).payload;
+                  } else {
+                    payload = res;
+                  }
+                  changed = true;
+                }
+              } catch {
+                // Keep previous payload if hook throws.
+              }
+            }
+          }
+          return changed ? { payload } : undefined;
+        },
+      }),
+    ],
+  });
+
+  // 7. Compile bridged tools (`defineTool` for new tools, `wrapTool` for built-in overrides like anchor-aware `read`).
+  const executeBridgedTool = async (
+    toolName: string,
+    fallbackDef: ToolDefinition,
+    args: JsonObject,
+    api: ToolExecutionApi,
+    context: Context,
+  ): Promise<ToolExecutionResult> => {
+    const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+    const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
+    const state = await getOrCreateConversationState(api.conversationId, meta, doc);
+
+    // Find the latest registered tool implementation on this conversation's scoped instances.
+    let toolDef: ToolDefinition = fallbackDef;
+    for (let i = state.instances.length - 1; i >= 0; i--) {
+      const found = state.instances[i]!.tools.get(toolName);
+      if (found) {
+        toolDef = found.definition;
+        break;
+      }
+    }
+
+    const abortController = new AbortController();
+    const baseCtx = makeExtensionContext(state, meta, abortController.signal);
+    const toolCtx = {
+      ...baseCtx,
+      tools: [],
+      executeTool: async (nestedName: string, nestedArgs: unknown) => {
+        const nested = await api.executeTool(nestedName, (nestedArgs ?? {}) as JsonObject, context);
+        return {
+          content:
+            typeof nested.structuredOutput === "string"
+              ? [{ type: "text", text: nested.structuredOutput }]
+              : Array.isArray(nested.structuredOutput)
+                ? nested.structuredOutput
+                : [],
+          details: nested.details,
+          isError: nested.isError,
+        };
+      },
+    } as unknown as ExtensionToolContext;
+    try {
+      const result = await toolDef.execute(
+        api.callId,
+        args,
+        abortController.signal,
+        (partial) => {
+          if (!partial) return;
+          const text = normalizeToolContent(partial.content)
+            .filter((b): b is TextContent => b.type === "text")
+            .map((b) => b.text)
+            .join("");
+          if (text) api.output(text);
+          if (partial.details !== undefined) {
+            void api.details(safeJsonValue(partial.details), context).catch(() => undefined);
+          }
+        },
+        toolCtx,
+      );
+      await persistDirtyEntries(state, api.commit.bind(api), context);
+      const output = normalizeToolContent(result?.content);
+      return {
+        output,
+        ...(result?.details !== undefined ? { details: safeJsonValue(result.details) } : {}),
+      };
+    } catch (err) {
+      await persistDirtyEntries(state, api.commit.bind(api), context);
+      return {
+        output: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+        isError: true,
+      };
+    }
+  };
+
+  const customTools: ToolRegistration[] = [];
+  const customToolNames: string[] = [];
+  const toolWraps: Wrap[] = [];
+  const overriddenToolNames: string[] = [];
+
+  for (const [toolName, registered] of discoveredTools) {
+    const def = registered.definition;
+    const builtIn = options.builtInTools.get(toolName);
+    if (builtIn) {
+      overriddenToolNames.push(toolName);
+      toolWraps.push(
+        wrapTool(builtIn, (base) => {
+          const { structuredOutputSchema: _omitSchema, ...rest } = base;
+          return {
+            ...rest,
+            description: def.description ?? base.description,
+            parameters: (def.parameters ?? base.parameters) as ToolRegistration["parameters"],
+            execute: async (args, api, context) =>
+              executeBridgedTool(toolName, def, args as JsonObject, api, context),
+          };
+        }),
+      );
+    } else {
+      customToolNames.push(toolName);
+      customTools.push(
+        defineTool({
+          name: toolName,
+          description: def.description ?? `Pi extension tool ${toolName}`,
+          parameters: (def.parameters ?? { type: "object", properties: {} }) as ToolRegistration["parameters"],
+          execute: async (args, api, context) =>
+            executeBridgedTool(toolName, def, args as JsonObject, api, context),
+        }) as unknown as ToolRegistration,
+      );
+    }
+  }
+
+  // 8. Build the main per-conversation bridged Pi-Extension `pi-durable` Extension.
+  const bridgeExtension: Extension = defineExtension({
+    name: PI_EXTENSION_BRIDGE_NAME,
+    tools: customTools,
+    wraps: toolWraps,
+    sections: [
+      section("pi-extension-system", async (input, context) => {
+        if (scopedFactories.length === 0) return undefined;
+        const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
+        const doc = await input.read.snapshot(PiExtensionEntriesDoc, input.conversationId, context);
+        const state = await getOrCreateConversationState(input.conversationId, meta, doc);
+        const ctx = makeExtensionContext(state, meta);
+        let prompt = meta?.systemPrompt ?? "";
+        const additions: string[] = [];
+        for (const inst of state.instances) {
+          for (const fn of inst.handlers.get("before_agent_start") ?? []) {
+            try {
+              const res = (await fn(
+                { type: "before_agent_start", prompt: "", systemPrompt: prompt },
+                ctx,
+              )) as { systemPrompt?: string; message?: { content?: unknown } } | undefined;
+              if (res?.systemPrompt && res.systemPrompt !== prompt) {
+                additions.push(res.systemPrompt);
+                prompt = res.systemPrompt;
+              }
+            } catch {
+              // Isolate failing extension hook.
+            }
+          }
+        }
+        if (additions.length === 0) return undefined;
+        return additions.at(-1);
+      }),
+    ],
+    hooks: [
+      hook(GenerationTask, {
+        beforeRequest: async (request, api, context) => {
+          if (scopedFactories.length === 0) return undefined;
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
+          const state = await getOrCreateConversationState(api.conversationId, meta, doc);
+          const ctx = makeExtensionContext(state, meta);
+          let messages: readonly Message[] = request.messages;
+          let changed = false;
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("context") ?? []) {
+              try {
+                const res = (await fn({ type: "context", messages: [...messages] }, ctx)) as
+                  | { messages?: Message[] }
+                  | undefined;
+                if (res && Array.isArray(res.messages)) {
+                  messages = res.messages;
+                  changed = true;
+                }
+              } catch {
+                // Keep existing messages on extension error.
+              }
+            }
+            for (const fn of inst.handlers.get("context_with_system") ?? []) {
+              try {
+                const res = (await fn(
+                  { type: "context_with_system", messages: [...messages], systemPrompt: meta?.systemPrompt ?? "" },
+                  ctx,
+                )) as { messages?: Message[] } | undefined;
+                if (res && Array.isArray(res.messages)) {
+                  messages = res.messages;
+                  changed = true;
+                }
+              } catch {
+                // Keep existing messages on extension error.
+              }
+            }
+          }
+          await persistDirtyEntries(state, undefined, context);
+          return changed ? { messages } : undefined;
+        },
+
+        afterResponse: async (message: AssistantMessage, api, context) => {
+          if (scopedFactories.length === 0) return;
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
+          const state = await getOrCreateConversationState(api.conversationId, meta, doc);
+          const ctx = makeExtensionContext(state, meta);
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("message_end") ?? []) {
+              try {
+                await fn({ type: "message_end", message }, ctx);
+              } catch {
+                // Observational.
+              }
+            }
+            for (const fn of inst.handlers.get("turn_end") ?? []) {
+              try {
+                await fn({ type: "turn_end", message, toolResults: [] }, ctx);
+              } catch {
+                // Observational.
+              }
+            }
+          }
+          await persistDirtyEntries(state, undefined, context);
+        },
+
+        onYield: async (answer: AssistantMessage, api, context) => {
+          if (scopedFactories.length === 0) return undefined;
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
+          const state = await getOrCreateConversationState(api.conversationId, meta, doc);
+          const ctx = makeExtensionContext(state, meta);
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("agent_before_settle") ?? []) {
+              try {
+                const res = (await fn(
+                  {
+                    type: "agent_before_settle",
+                    messages: [answer],
+                    lastAssistantMessage: answer,
+                  },
+                  ctx,
+                )) as { continue?: boolean; message?: string | { content?: string }; prompt?: string } | undefined;
+                if (res?.continue) {
+                  const text =
+                    typeof res.message === "string"
+                      ? res.message
+                      : typeof res.message?.content === "string"
+                        ? res.message.content
+                        : typeof res.prompt === "string"
+                          ? res.prompt
+                          : "Continue.";
+                  await persistDirtyEntries(state, undefined, context);
+                  return { kind: "continue" as const, continue: text };
+                }
+              } catch {
+                // Ignore failing yield hook.
+              }
+            }
+          }
+          await persistDirtyEntries(state, undefined, context);
+          return undefined;
+        },
+
+        afterRun: async (summary, api, context) => {
+          if (scopedFactories.length === 0) return undefined;
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
+          const state = await getOrCreateConversationState(api.conversationId, meta, doc);
+          const ctx = makeExtensionContext(state, meta);
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("agent_end") ?? []) {
+              try {
+                await fn({ type: "agent_end", messages: [] }, ctx);
+              } catch {
+                // Observational.
+              }
+            }
+            for (const fn of inst.handlers.get("agent_settled") ?? []) {
+              try {
+                await fn({ type: "agent_settled", summary }, ctx);
+              } catch {
+                // Observational.
+              }
+            }
+          }
+          await persistDirtyEntries(state, undefined, context);
+          return undefined;
+        },
+      }),
+
+      hook(ToolTask, {
+        beforeTool: async (call, api, context) => {
+          if (scopedFactories.length === 0) return undefined;
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
+          const state = await getOrCreateConversationState(api.conversationId, meta, doc);
+          const ctx = makeExtensionContext(state, meta);
+          let currentArgs: JsonObject = safeJsonValue(call.arguments) as JsonObject;
+          let argsMutated = false;
+
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("tool_call") ?? []) {
+              try {
+                const res = (await fn(
+                  {
+                    type: "tool_call",
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    input: currentArgs,
+                  },
+                  ctx,
+                )) as { block?: boolean; reason?: string; input?: JsonObject } | undefined;
+                if (res?.block) {
+                  await persistDirtyEntries(state, undefined, context);
+                  return { block: res.reason ?? `Tool ${call.name} blocked by extension` };
+                }
+                if (res?.input && typeof res.input === "object") {
+                  currentArgs = safeJsonValue(res.input) as JsonObject;
+                  argsMutated = true;
+                }
+              } catch (err) {
+                await persistDirtyEntries(state, undefined, context);
+                return { block: err instanceof Error ? err.message : String(err) };
+              }
+            }
+          }
+
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("tool_execution_start") ?? []) {
+              try {
+                await fn(
+                  {
+                    type: "tool_execution_start",
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    args: currentArgs,
+                  },
+                  ctx,
+                );
+              } catch {
+                // Observational.
+              }
+            }
+          }
+
+          await persistDirtyEntries(state, undefined, context);
+          return argsMutated ? { arguments: currentArgs } : undefined;
+        },
+
+        afterTool: async (call, result, api, context) => {
+          if (scopedFactories.length === 0) return undefined;
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
+          const state = await getOrCreateConversationState(api.conversationId, meta, doc);
+          const ctx = makeExtensionContext(state, meta);
+          let currentResult: ToolExecutionResult = result;
+          let changed = false;
+
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("tool_result") ?? []) {
+              try {
+                const res = (await fn(
+                  {
+                    type: "tool_result",
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    input: call.arguments,
+                    content: currentResult.output ?? [],
+                    details: currentResult.details,
+                    isError: Boolean(currentResult.isError),
+                  },
+                  ctx,
+                )) as { content?: unknown; details?: unknown; isError?: boolean } | undefined;
+                if (res && typeof res === "object") {
+                  currentResult = {
+                    ...currentResult,
+                    ...(res.content !== undefined ? { output: normalizeToolContent(res.content) } : {}),
+                    ...(res.details !== undefined ? { details: safeJsonValue(res.details) } : {}),
+                    ...(typeof res.isError === "boolean" ? { isError: res.isError } : {}),
+                  };
+                  changed = true;
+                }
+              } catch {
+                // Keep previous result on hook error.
+              }
+            }
+          }
+
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("tool_execution_end") ?? []) {
+              try {
+                await fn(
+                  {
+                    type: "tool_execution_end",
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    result: { content: currentResult.output ?? [], details: currentResult.details },
+                    isError: Boolean(currentResult.isError),
+                  },
+                  ctx,
+                );
+              } catch {
+                // Observational.
+              }
+            }
+          }
+
+          await persistDirtyEntries(state, undefined, context);
+          return changed ? currentResult : undefined;
+        },
+      }),
+
+      hook(CompactionTask, {
+        beforeCompact: async (compaction, api, context) => {
+          if (scopedFactories.length === 0) return undefined;
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
+          const state = await getOrCreateConversationState(api.conversationId, meta, doc);
+          const ctx = makeExtensionContext(state, meta);
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("session_before_compact") ?? []) {
+              try {
+                const res = (await fn(
+                  {
+                    type: "session_before_compact",
+                    preparation: {
+                      messagesToSummarize: compaction.messages,
+                      firstKeptEntryId: String(compaction.firstKept),
+                    },
+                    branchEntries: state.entries,
+                    customInstructions: compaction.instructions,
+                    signal: state.abortController.signal,
+                  },
+                  ctx,
+                )) as { cancel?: boolean; compaction?: { summary?: string } } | undefined;
+                if (res?.cancel) {
+                  await persistDirtyEntries(state, undefined, context);
+                  return { kind: "decline" as const };
+                }
+                if (typeof res?.compaction?.summary === "string") {
+                  await persistDirtyEntries(state, undefined, context);
+                  return { kind: "summary" as const, summary: res.compaction.summary };
+                }
+              } catch {
+                // Ignore failing compaction hook.
+              }
+            }
+          }
+          await persistDirtyEntries(state, undefined, context);
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const summary: PiExtensionBridgeSummary = {
+    durableLoaded: durableExtensions.length,
+    providerOnlyLoaded: providerShardInstances.length,
+    scopedLoaded: scopedFactories.length,
+    providersRegistered: [...providersRegistered],
+    toolsRegistered: [...customToolNames],
+    toolsOverridden: [...overriddenToolNames],
+    commandsRegistered: [...discoveredCommands.keys()],
+    classified,
+    errors,
+  };
+
+  return {
+    durableExtensions,
+    providerBridgeExtension,
+    bridgeExtension,
+    wrappedModels,
+    customToolNames,
+    overriddenToolNames,
+    summary,
+    listCommands: () => [...discoveredCommands.values()],
+    runCommand: async (conversationId, meta, name, args, _context) => {
+      const state = await getOrCreateConversationState(conversationId, meta, undefined);
+      let command: RegisteredCommand | undefined;
+      for (let i = state.instances.length - 1; i >= 0; i--) {
+        const found = state.instances[i]!.commands.get(name);
+        if (found) {
+          command = found;
+          break;
+        }
+      }
+      if (!command) return { handled: false };
+      const notifications: string[] = [];
+      const baseCtx = makeExtensionContext(state, meta);
+      const cmdCtx = {
+        ...baseCtx,
+        ui: {
+          ...baseCtx.ui,
+          notify: (msg: string) => {
+            notifications.push(String(msg));
+          },
+        },
+        waitForIdle: async () => {},
+        newSession: async () => ({ cancelled: true }),
+        fork: async () => ({ cancelled: true }),
+        navigateTree: async () => ({ cancelled: true }),
+        switchSession: async () => ({ cancelled: true }),
+        reload: async () => {},
+      };
+      await command.handler(args, cmdCtx as never);
+      return {
+        handled: true,
+        ...(notifications.length > 0 ? { output: notifications.join("\n") } : {}),
+      };
+    },
+    evictConversation,
+    close: async () => {
+      for (const id of [...convStates.keys()]) {
+        await evictConversation(id);
+      }
+      for (const bus of probeBuses) bus.clear();
+    },
+  };
+}
