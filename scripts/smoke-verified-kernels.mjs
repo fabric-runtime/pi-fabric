@@ -13,13 +13,14 @@ import { meshGrantTake } from "../dist/verified/generated/grants.js";
 import { budgetAdmission } from "../dist/verified/generated/budget.js";
 import { outputCeiling, humanWaitAdmission } from "../dist/verified/generated/execution.js";
 import { promptGuidance } from "../dist/verified/generated/prompt-guidance.js";
+import { daemonApprovalStep, daemonAuthGate, daemonEligibility, daemonIdleStep, daemonShardRouting } from "../dist/verified/generated/daemon.js";
 import { speculationAdmission, speculationCheck, speculationAccounting } from "../dist/verified/generated/speculation.js";
 
 // The retired PoC must not remain reachable through package exports.
 await assert.rejects(import("pi-fabric/verified/cell-provider"), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
 await assert.rejects(import("pi-fabric/verified/goal-provider"), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
 const root = new URL("../", import.meta.url);
-const stems = ["policy", "compaction", "context", "resources", "lifecycle", "storage", "provider", "authority", "grants", "speculation", "budget", "execution", "prompt-guidance"];
+const stems = ["policy", "compaction", "context", "resources", "lifecycle", "storage", "provider", "authority", "grants", "speculation", "budget", "execution", "prompt-guidance", "daemon"];
 for (const file of [...stems.flatMap((stem) => [`${stem}.js`, `${stem}.d.ts`]), "manifest.json"]) {
   assert.equal(readFileSync(new URL(`src/verified/generated/${file}`, root), "utf8"), readFileSync(new URL(`dist/verified/generated/${file}`, root), "utf8"));
 }
@@ -44,6 +45,19 @@ assert.equal(call(meshGrantTake, { ...grant, requestedTopic: 4 })["out.plan"], 3
 assert.equal(call(speculationAdmission, { ended: 0, duplicate: 0, entries: 2, inFlight: 1, maxEntries: 3, maxConcurrent: 2 })["out.plan"], 0);
 assert.equal(call(speculationCheck, { settled: 1, aborted: 1, now: 110, createdAt: 100, ttl: 1, birthEpoch: 2, epoch: 2, fresh: 1, failed: 0 })["out.outcome"], 2);
 assert.equal(call(speculationAccounting, { event: 7 }).epoch, 1);
+assert.equal(call(daemonEligibility, {
+  configuredMode: 1, envOverride: 2, runnerIsDurable: 1, transportEligible: 1, hasLaunchWrapper: 1,
+  hasCustomWorkerPath: 0, hasExternalRunner: 0, durableWorkerRecovery: 0, durableWorkerSession: 0,
+  hasChildSkills: 0, hasSessionPins: 0, extensionsEnabled: 0, hasThirdPartyExtensions: 0, autoStart: 1, liveOwnerPresent: 1,
+})["out.useSharedDaemon"], 0);
+assert.deepEqual(call(daemonShardRouting, {
+  maxShards: 8, openShards: 1, softLimit: 250, requestedValid: 0, requestedShard: 0, leastLoadedShard: 0, leastLoadedCount: 250,
+}), { "out.valid": 1, "out.selectedShard": 1, "out.openNewShard": 1 });
+assert.deepEqual(call(daemonAuthGate, { authenticated: 0, isHello: 1, protocolMatches: 1, tokenMatches: 0, closing: 0 }), {
+  "out.allowed": 0, "out.nextAuthenticated": 0, "out.closeConnection": 1,
+});
+assert.equal(daemonApprovalStep.step({}, daemonApprovalStep.init({}), { event: 0, writeDenied: 1, requiresApproval: 1, isNested: 0 }).scalars.action, 3);
+assert.equal(daemonIdleStep.step({ idleExitMs: 5000 }, { scalars: { phase: 0, clients: 1, activeRuns: 0, idleSince: 0, shouldClose: 0 }, maps: {} }, { event: 4, now: 10000 }).scalars.shouldClose, 0);
 
 const set = (ids) => new Map(ids.map((id) => [id, 1]));
 const empty = new Map();

@@ -16,6 +16,7 @@ import {
 import { writePolicyDenial, type FabricWritePolicy } from "../agents/write-guard.js";
 import type { FabricAgentLineage } from "../agents/child-env.js";
 import type { FabricScope } from "../protocol.js";
+import { stepDaemonApproval } from "../verified/daemon.js";
 import type { DaemonConversationKind, DaemonPendingApproval } from "./protocol.js";
 
 const APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -173,14 +174,20 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
           if (!meta) return undefined;
 
-          // 1. Write confinement enforcement (same exact rules as src/agents/write-guard.ts).
-          if (meta.writePolicy) {
-            const denial = writePolicyDenial(meta.writePolicy, call.name, call.arguments, meta.cwd || process.cwd());
-            if (denial) return { block: denial };
+          // 1. Evaluate write confinement + approval gate via compiled gdp-wired `daemonApprovalStep`.
+          const denial = meta.writePolicy
+            ? writePolicyDenial(meta.writePolicy, call.name, call.arguments, meta.cwd || process.cwd())
+            : undefined;
+          const initial = stepDaemonApproval("None", {
+            type: "Request",
+            writeDenied: denial !== undefined,
+            requiresApproval: meta.approvalMode === "ask" && MUTATING_TOOLS.has(call.name),
+            isNested: Boolean(call.parent),
+          });
+          if (initial.action === "Block") {
+            return { block: denial ?? `Blocked ${call.name} by conversation policy` };
           }
-
-          // 2. Durable interactive approval gate (parks the task on DaemonApprovalSignal).
-          if (meta.approvalMode === "ask" && MUTATING_TOOLS.has(call.name) && !call.parent) {
+          if (initial.action === "Park") {
             const key = createHash("sha256")
               .update(`${api.taskId}:${call.id}:${call.name}:${JSON.stringify(call.arguments)}`)
               .digest("hex")
@@ -199,11 +206,21 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
               });
               return { sleep: { signals: [DaemonApprovalSignal.key(key)], until } };
             }
-            if (state.kind === "expired") {
-              return { block: `Approval for ${call.name} timed out` };
-            }
-            if (!state.value.allow) {
-              return { block: state.value.reason ?? `User denied ${call.name}` };
+            const resolved = stepDaemonApproval(
+              "Pending",
+              state.kind === "expired"
+                ? { type: "Expire" }
+                : state.value.allow
+                  ? { type: "Approve" }
+                  : { type: "Deny" },
+            );
+            if (resolved.action === "Block") {
+              return {
+                block:
+                  state.kind === "expired"
+                    ? `Approval for ${call.name} timed out`
+                    : (state.value.reason ?? `User denied ${call.name}`),
+              };
             }
           }
           return undefined;

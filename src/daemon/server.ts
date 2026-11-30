@@ -5,7 +5,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Models } from "@earendil-works/pi-ai";
-import type { ModelRef } from "@earendil-works/pi-durable";
+import type { Extension, ModelRef, Storage } from "@earendil-works/pi-durable";
 import {
   ownerHeartbeatFields,
   recordOwnerLiveness,
@@ -13,6 +13,13 @@ import {
   writeJsonAtomic,
 } from "../core/atomic-write.js";
 import type { AgentUsage } from "../agents/types.js";
+import type { FabricDurableProvider } from "../durable-extension.js";
+import {
+  decideDaemonAuth,
+  decideDaemonShardRoute,
+  stepDaemonIdle,
+  type VerifiedIdleState,
+} from "../verified/daemon.js";
 import { DaemonIndexDb } from "./index-db.js";
 import {
   DAEMON_OWNER_FORMAT,
@@ -58,12 +65,20 @@ export interface DaemonServerOptions {
   idleExitMs?: number;
   contextRetentionMs?: number;
   documentRetentionMs?: number;
-  /** Run all shards in-process instead of forking child processes (used with injected models in tests). */
+  /** Run all shards in-process instead of forking child processes (auto-enabled when custom JS models/extensions/providers/storageFactory are supplied). */
   inProcessShards?: boolean;
-  /** Optional injected Models factory for offline tests/benchmarks. */
+  /** Optional injected Models factory for offline tests/benchmarks/embedders. */
   models?: Models;
   listModels?: () => DaemonModelSummary[];
   defaultModel?: () => ModelRef | undefined;
+  /** Additional pi-durable extensions (e.g. anchor-aware read, custom tools, hooks, sections) installed on every shard. */
+  extensions?: readonly Extension[];
+  /** When true, omit built-in coding tools so embedded `extensions` can replace them cleanly. */
+  replaceCodingTools?: boolean;
+  /** Extra or overridden `fabric_exec` guest providers merged on top of built-in `pi`, `mesh`, `state`, `agents`. */
+  providers?: Readonly<Record<string, FabricDurableProvider>>;
+  /** Optional custom pi-durable `Storage` factory for embedded hosts (defaults to `openNodeSqliteStorage`). */
+  storageFactory?: (shardId: number, dbPath: string) => Promise<Storage>;
 }
 
 interface ShardHandle {
@@ -361,7 +376,7 @@ export class FabricDaemonServer {
   readonly #pendingApprovals = new Map<string, DaemonPendingApproval>();
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
-  #idleSince: number | undefined;
+  #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 };
   #closing = false;
   #closedPromise: Promise<void> | undefined;
 
@@ -512,6 +527,7 @@ export class FabricDaemonServer {
         this.#broadcastConversationEvent(approval.conversationId, { kind: "approval_request", approval });
       },
       onSubmissionSettled: (settled) => {
+        this.#stepIdle({ type: "RunEnd" });
         this.#lastSettlement.set(settled.conversationId, settled);
         const waiters = this.#waiters.get(settled.conversationId);
         if (waiters) {
@@ -538,7 +554,14 @@ export class FabricDaemonServer {
     const bridge = this.#createBridge();
 
     const opening = (async (): Promise<ShardHandle> => {
-      const runInProcess = shardId === 0 || this.#options.inProcessShards === true || Boolean(this.#options.models);
+      const hasEmbeddedHooks = Boolean(
+        this.#options.models ||
+          this.#options.extensions?.length ||
+          this.#options.replaceCodingTools ||
+          this.#options.providers ||
+          this.#options.storageFactory,
+      );
+      const runInProcess = shardId === 0 || this.#options.inProcessShards === true || hasEmbeddedHooks;
       const handle = runInProcess
         ? wrapLocalShard(
             await DaemonShard.open({
@@ -550,6 +573,10 @@ export class FabricDaemonServer {
               ...(this.#options.models ? { models: this.#options.models } : {}),
               ...(this.#options.listModels ? { listModels: this.#options.listModels } : {}),
               ...(this.#options.defaultModel ? { defaultModel: this.#options.defaultModel } : {}),
+              ...(this.#options.extensions ? { extensions: this.#options.extensions } : {}),
+              ...(this.#options.replaceCodingTools ? { replaceCodingTools: true } : {}),
+              ...(this.#options.providers ? { providers: this.#options.providers } : {}),
+              ...(this.#options.storageFactory ? { storageFactory: this.#options.storageFactory } : {}),
               bridge,
             }),
           )
@@ -572,25 +599,33 @@ export class FabricDaemonServer {
   }
 
   #chooseShardForNew(explicitShardId?: number): number {
-    if (explicitShardId !== undefined && Number.isSafeInteger(explicitShardId) && explicitShardId >= 0) {
-      return explicitShardId % this.maxShards;
-    }
     const counts = this.#indexDb.countByShard();
-    const shard0Count = counts.get(0) ?? 0;
-    // Stay single-process while small; spill across shards as load grows.
-    if (this.maxShards === 1 || (shard0Count < this.shardSoftLimit && this.#shards.size <= 1)) {
-      return 0;
-    }
-    let bestShard = 0;
-    let bestCount = counts.get(0) ?? 0;
-    for (let id = 1; id < this.maxShards; id++) {
+    const openShards = Math.max(1, Math.min(this.maxShards, this.#shards.size));
+    let leastLoadedShard = 0;
+    let leastLoadedCount = counts.get(0) ?? 0;
+    for (let id = 1; id < openShards; id++) {
       const count = counts.get(id) ?? 0;
-      if (count < bestCount) {
-        bestCount = count;
-        bestShard = id;
+      if (count < leastLoadedCount) {
+        leastLoadedCount = count;
+        leastLoadedShard = id;
       }
     }
-    return bestShard;
+    const normalizedExplicit =
+      explicitShardId !== undefined && Number.isSafeInteger(explicitShardId) && explicitShardId >= 0
+        ? explicitShardId % this.maxShards
+        : undefined;
+    const route = decideDaemonShardRoute({
+      maxShards: this.maxShards,
+      openShards,
+      softLimit: this.shardSoftLimit,
+      ...(normalizedExplicit !== undefined ? { requestedShard: normalizedExplicit } : {}),
+      leastLoadedShard,
+      leastLoadedCount,
+    });
+    if (!route.valid) {
+      throw new Error(`Invalid shard route configuration (maxShards=${this.maxShards}, openShards=${openShards})`);
+    }
+    return route.selectedShard;
   }
 
   async #shardForConversation(idOrPrefix: string): Promise<{ shard: ShardHandle; summary: DaemonConversationSummary }> {
@@ -618,7 +653,13 @@ export class FabricDaemonServer {
   async submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string }> {
     const { shard, summary } = await this.#shardForConversation(params.conversationId);
     this.#lastSettlement.delete(summary.id);
-    return shard.submit({ ...params, conversationId: summary.id });
+    this.#stepIdle({ type: "RunStart" });
+    try {
+      return await shard.submit({ ...params, conversationId: summary.id });
+    } catch (error) {
+      this.#stepIdle({ type: "RunEnd" });
+      throw error;
+    }
   }
 
   async abort(id: string): Promise<void> {
@@ -700,6 +741,12 @@ export class FabricDaemonServer {
     }
   }
 
+  #stepIdle(event: Parameters<typeof stepDaemonIdle>[2]): boolean {
+    const outcome = stepDaemonIdle(this.idleExitMs, this.#idleState, event);
+    this.#idleState = outcome.next;
+    return outcome.shouldClose;
+  }
+
   #handleConnection(socket: net.Socket): void {
     const client: ClientConnection = {
       id: randomUUID().slice(0, 12),
@@ -708,7 +755,7 @@ export class FabricDaemonServer {
       subscriptions: new Map(),
     };
     this.#clients.add(client);
-    this.#idleSince = undefined;
+    this.#stepIdle({ type: "ClientConnect" });
 
     const decoder = new NdjsonDecoder();
     socket.on("data", (chunk: Buffer) => {
@@ -726,8 +773,12 @@ export class FabricDaemonServer {
       }
     });
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       this.#clients.delete(client);
+      this.#stepIdle({ type: "ClientDisconnect" });
       for (const [subId, sub] of client.subscriptions) {
         const shard = this.#shards.get(sub.shardId);
         void shard?.unwatch(subId).catch(() => undefined);
@@ -750,33 +801,47 @@ export class FabricDaemonServer {
       });
 
     try {
-      if (req.method === "hello") {
-        const p = (req.params ?? {}) as { token?: string; protocolVersion?: number };
-        if (p.token !== this.token) {
+      const isHello = req.method === "hello";
+      const helloParams = isHello ? ((req.params ?? {}) as { token?: string; protocolVersion?: number }) : undefined;
+      const protocolMatches =
+        !isHello ||
+        helloParams?.protocolVersion === undefined ||
+        helloParams.protocolVersion === DAEMON_PROTOCOL_VERSION;
+      const tokenMatches = isHello ? helloParams?.token === this.token : client.authenticated;
+
+      const gate = decideDaemonAuth({
+        authenticated: client.authenticated,
+        isHello,
+        protocolMatches,
+        tokenMatches,
+        closing: this.#closing,
+      });
+      client.authenticated = gate.nextAuthenticated;
+
+      if (!gate.allowed) {
+        if (this.#closing) {
+          replyErr(new Error("Fabric daemon is shutting down"), "SHUTTING_DOWN");
+        } else if (isHello && !tokenMatches) {
           replyErr(new Error("Invalid daemon authentication token"), "UNAUTHORIZED");
-          client.socket.end();
-          return;
-        }
-        if (p.protocolVersion !== undefined && p.protocolVersion !== DAEMON_PROTOCOL_VERSION) {
+        } else if (isHello && !protocolMatches) {
           replyErr(
-            new Error(`Daemon protocol mismatch: client=${p.protocolVersion}, daemon=${DAEMON_PROTOCOL_VERSION}`),
+            new Error(`Daemon protocol mismatch: client=${helloParams?.protocolVersion}, daemon=${DAEMON_PROTOCOL_VERSION}`),
             "PROTOCOL_MISMATCH",
           );
-          client.socket.end();
-          return;
+        } else {
+          replyErr(new Error("Daemon connection must authenticate with hello first"), "UNAUTHORIZED");
         }
-        client.authenticated = true;
+        if (gate.closeConnection) client.socket.end();
+        return;
+      }
+
+      if (isHello) {
         replyOk({
           protocolVersion: DAEMON_PROTOCOL_VERSION,
           buildHash: this.paths.buildHash,
           pid: process.pid,
           clientId: client.id,
         });
-        return;
-      }
-
-      if (!client.authenticated) {
-        replyErr(new Error("Daemon connection must authenticate with hello first"), "UNAUTHORIZED");
         return;
       }
 
@@ -942,21 +1007,15 @@ export class FabricDaemonServer {
 
   async #checkIdle(): Promise<void> {
     if (this.#closing || this.idleExitMs <= 0) return;
-    if (this.#clients.size > 0) {
-      this.#idleSince = undefined;
-      return;
-    }
     const snap = await this.status().catch(() => undefined);
-    if (!snap || snap.activeConversations > 0) {
-      this.#idleSince = undefined;
-      return;
-    }
-    const now = Date.now();
-    if (this.#idleSince === undefined) {
-      this.#idleSince = now;
-      return;
-    }
-    if (now - this.#idleSince >= this.idleExitMs) {
+    // Reconcile verified idle state against live shard activity counts before ticking.
+    this.#idleState = {
+      ...this.#idleState,
+      clients: this.#clients.size,
+      activeRuns: snap ? snap.activeConversations : Math.max(1, this.#idleState.activeRuns),
+    };
+    const shouldClose = this.#stepIdle({ type: "Tick", now: Date.now() });
+    if (shouldClose) {
       await this.close();
     }
   }
@@ -964,6 +1023,7 @@ export class FabricDaemonServer {
   close(): Promise<void> {
     if (this.#closedPromise) return this.#closedPromise;
     this.#closing = true;
+    this.#stepIdle({ type: "Shutdown" });
     this.#closedPromise = (async () => {
       if (this.#idleTimer) {
         clearInterval(this.#idleTimer);

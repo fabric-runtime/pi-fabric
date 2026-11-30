@@ -133,27 +133,85 @@ pi-fabric --compat-pi
   parked approval signal lives in SQLite WAL. Restarting the daemon rehydrates
   `index.sqlite` and all shard mappings automatically.
 
-## 2,000-agent scale benchmark
+## Embedding & replacing components (`pi-fabric/daemon`)
 
-Run the offline multi-shard scale benchmark:
+Hosts that embed Pi + `pi-fabric` (alongside `pi-fabric/durable-host`,
+`pi-fabric/durable-extension`, or `pi-fabric/runners`) can drop into or replace
+any layer of the shared daemon architecture without forking:
 
-```sh
-node --expose-gc scripts/benchmark-shared-daemon.mjs --agents 2000 --shards 8 --concurrency 64
+```ts
+import {
+  FabricDaemonServer,
+  setSharedDaemonRunnerFactory,
+} from "pi-fabric/daemon";
+import { MemoryStorage } from "@earendil-works/pi-durable";
+
+// 1. Embed a customized daemon in-process with your own models, extensions,
+//    coding-tool overrides (e.g. anchor-aware `read`), providers, or storage:
+const server = await FabricDaemonServer.start({
+  models: hostModels,
+  extensions: [anchorAwareReadExtension, customHooksExtension],
+  replaceCodingTools: false, // true to omit default coding tools completely
+  providers: { custom: myDomainProvider },
+  storageFactory: async (_shardId, _dbPath) => new MemoryStorage(),
+});
+
+// 2. Or replace the shared daemon runner process-wide for every AgentManager:
+const restore = setSharedDaemonRunnerFactory((options) => myCustomHostedRunner(options));
 ```
 
-Measured on an 8 vCPU Linux x64 host (Node v24.22.3, 2,000 durable
-conversations across 8 SQLite WAL shards, 64-way concurrency, 1.5 s idle
-eviction window):
+- **Custom runner precedence**: Registering an external runner via
+  `registerAgentRunner("my-runner", adapter)` (`pi-fabric/runners`) **always**
+  takes precedence over the built-in shared daemon (proven by
+  `eligibility_external_runner_dominates` in `proofs/daemon.ts`). To replace the
+  built-in `pi-durable` shared daemon path globally across all `AgentManager`
+  instances without renaming the runner, call `setSharedDaemonRunnerFactory(...)`
+  from `pi-fabric/daemon`.
+- **Launch wrapper safety**: Configuring `agents.launchWrapper` (including via
+  live `/fabric reload`) **always** keeps launches on the wrapped worker path
+  even if `agents.sharedDaemon.mode` is `"always"` (proven by
+  `eligibility_wrapper_never_bypassed` in `proofs/daemon.ts`).
+- **Decisions & child questions**: Routed tool approvals (`approvalMode: "ask"`)
+  flow through `AgentManager`'s `onChildQuestion` into `DecisionStore` and the
+  `pi-fabric:decisions:changed:v1` / `pi-fabric:decisions:answer:v1` extension
+  hooks automatically.
 
-| Metric | Measured Result |
-| --- | --- |
-| Cold daemon + shard boot | **31.8 ms** |
-| Create 2,000 durable conversations | **1.91 s** (1,048.6 convs/s, p50 51.0 ms, p95 111.6 ms) |
-| Complete 2,000 durable turns (1 per agent) | **7.55 s** (264.9 turns/s, p50 55.0 ms) |
-| Peak total RSS (all 2,000 agents) | **346 MiB** (**128.4 KiB / agent**, baseline 95.1 MiB) |
-| JS heap used at peak → after 1.5 s eviction | **120.8 MiB → 52.0 MiB** |
-| SQLite WAL disk footprint (8 shards + index) | **60.6 MiB** (**31.0 KiB / agent**) |
+## Verified policy kernels
 
-Compared to 2,000 separate Pi SDK worker processes (~213 MiB RSS each, ~426 GiB
-total), the shared sharded daemon cuts memory overhead by **>1,200×** while
-keeping every conversation durably persisted across crashes and restarts.
+Five safety-critical daemon decisions and statecharts are formally proven with
+`gdp-wired` in [`proofs/daemon.ts`](../proofs/daemon.ts) and executed directly
+from their compiled machines in [`src/verified/daemon.ts`](../src/verified/daemon.ts):
+
+- `daemonEligibility`: Tier-1 vs Tier-2 routing, env precedence, `launchWrapper`
+  non-bypass, external runner precedence, and third-party extension fallback.
+- `daemonShardRouting`: `maxShards` bounds, explicit shard validation, and
+  `softLimit` scale-out without exceeding `maxShards`.
+- `daemonAuthGate`: closing refusal, mandatory `hello` handshake, protocol
+  version, and token enforcement.
+- `daemonApprovalStep`: write-policy dominance over approval prompts, top-level
+  parking, nested pass-through, and terminal finality (`Approved`/`Denied`/`Expired`).
+- `daemonIdleStep`: busy protection (`clients > 0 || activeRuns > 0`), `idleExitMs == 0`
+  disablement, deadline enforcement, underflow-free accounting, and terminal `Closing`.
+
+## 2,000-agent scale benchmark
+
+Run the offline multi-shard scale benchmark alongside the real isolated
+`pi` + `pi-fabric` worker baseline (`dist/worker.js` -> `dist/durable/worker.js`)
+on the same host:
+
+```sh
+node --expose-gc scripts/benchmark-shared-daemon.mjs --agents 2000 --shards 8 --concurrency 64 --baseline 8
+```
+
+Measured on the same 8 vCPU / 15.6 GiB Linux x64 host (Node `v24.22.3`, offline
+faux provider, `supercomputer` batch `20261130-210034-icpr8l`):
+
+| Metric | `pi` + `pi-fabric` Today (isolated worker / agent) | Shared Sharded `pi-durable` Daemon (8 shards) | Improvement |
+| --- | --- | --- | --- |
+| **OS processes (2,000 agents)** | **4,000** (`2` / agent: `worker.js` + `durable/worker.js`) | **1–8** (Shard 0 in-process + up to 7 forked shards) | **500× – 4,000× fewer** |
+| **Max concurrent agents on 15.6 GiB host** | **~60** before OOM (and hard-capped at `32` by old `maxConcurrent`) | **2,000+** (`maxConcurrent` raised to `4,096`) | **33× – 62×+ higher** |
+| **Peak RSS (2,000 concurrent agents)** | **~437.9 GiB** (projected from **1,793.8 MiB** for 8 concurrent, **224.2 MiB / agent**; single agent **255.0 MiB**) | **377.4 MiB** (**138.7 KiB / agent**, baseline 106.5 MiB) | **~1,650× less RAM/agent** |
+| **Idle heap after 1.5 s eviction** | N/A (each live worker keeps ~224 MiB RSS) | **52.4 MiB** JS heap (all 2,000 durable in SQLite) | Bounded & evicted |
+| **Startup / spawn latency** | **1,145.6 ms** per cold isolated agent | **33.5 ms** daemon boot; **61.8 ms** p50 conv create | **~18× – 34× faster** |
+| **Throughput (2,000 turns)** | **5.74 turns/s** (8-way wave: 1.39 s, p50 1,280.9 ms -> **~348.4 s** / ~5.8 min for 2,000) | **249.6 turns/s** (2,000 turns in **8.01 s**, p50 118.3 ms) | **~43× faster** |
+| **Disk footprint (2,000 agents)** | **~67.0 MiB** (**34.3 KiB / agent** across 2,000 `runs/` dirs) | **60.7 MiB** (**31.1 KiB / agent** across 8 SQLite WAL DBs + index) | Smaller & indexed |

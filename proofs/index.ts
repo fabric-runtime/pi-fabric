@@ -6,6 +6,7 @@ import { actorNameKernels, ACTOR_NAME_BUGS } from "./actor-name.js";
 import { authorityKernels, AUTHORITY_BUGS } from "./authority.js";
 import { compactionKernels, CUT_BUGS } from "./compaction.js";
 import { contextKernels, CONTEXT_BUGS } from "./context.js";
+import { daemonKernels, DAEMON_BUGS } from "./daemon.js";
 import { budgetKernels, BUDGET_BUGS } from "./budget.js";
 import { executionKernels, EXECUTION_BUGS } from "./execution.js";
 import { grantKernels, GRANT_BUGS } from "./grants.js";
@@ -43,4 +44,5 @@ export const modules: readonly KernelModule[] = [
   { stem: "budget", source: "proofs/budget.ts", kernels: budgetKernels as any, bugs: BUDGET_BUGS },
   { stem: "execution", source: "proofs/execution.ts", kernels: executionKernels as any, bugs: EXECUTION_BUGS },
   { stem: "prompt-guidance", source: "proofs/prompt-guidance.ts", kernels: promptGuidanceKernels as any, bugs: PROMPT_GUIDANCE_BUGS },
+  { stem: "daemon", source: "proofs/daemon.ts", kernels: daemonKernels as any, bugs: DAEMON_BUGS },
 ];

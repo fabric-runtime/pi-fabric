@@ -1351,6 +1351,7 @@ export class AgentManager {
           cwd: agentCwd,
           hasLaunchWrapper: Boolean(this.config.launchWrapper),
           hasCustomWorkerPath: this.#hasCustomWorkerPath,
+          hasExternalRunner: Boolean(hostedAdapter),
           durableWorkerRecovery: this.config.durableWorkerRecovery === true,
           durableWorkerSession: this.config.durableWorkerSession === true,
           hasChildSkills: Boolean(request.childSkills),
@@ -1618,8 +1619,12 @@ export class AgentManager {
   async #ensureSharedDaemonRunner(): Promise<import("../daemon/hosted-runner.js").SharedDaemonHostedRunner> {
     if (this.#sharedDaemonRunner) return this.#sharedDaemonRunner;
     const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
-    const { createSharedDaemonHostedRunner } = await import("../daemon/hosted-runner.js");
-    this.#sharedDaemonRunner = createSharedDaemonHostedRunner({
+    const [{ createSharedDaemonHostedRunner }, { getSharedDaemonRunnerFactory }] = await Promise.all([
+      import("../daemon/hosted-runner.js"),
+      import("../daemon/runner-factory.js"),
+    ]);
+    const factory = getSharedDaemonRunnerFactory() ?? createSharedDaemonHostedRunner;
+    this.#sharedDaemonRunner = factory({
       maxShards: daemonCfg.maxShards,
       idleExitMs: daemonCfg.idleExitMs,
       contextRetentionMs: daemonCfg.contextRetentionMs,

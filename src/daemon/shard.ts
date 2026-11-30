@@ -18,6 +18,7 @@ import {
   type Extension,
   type JsonObject,
   type ModelRef,
+  type Storage,
   type Submission,
   type ToolRegistration,
   type UsageState,
@@ -85,12 +86,20 @@ export interface DaemonShardOptions {
   defaultCwd?: string;
   contextRetentionMs?: number;
   documentRetentionMs?: number;
-  /** Optional injected Models instance (tests/benchmarks); defaults to Pi ModelRuntime. */
+  /** Optional injected Models instance (tests/benchmarks/embedders); defaults to Pi ModelRuntime. */
   models?: Models;
   /** Optional model listing override when using injected Models. */
   listModels?: () => DaemonModelSummary[];
   /** Optional default model resolver override. */
   defaultModel?: () => ModelRef | undefined;
+  /** Additional pi-durable extensions (e.g. custom tools, anchor-aware read, hooks, sections) installed on this shard. */
+  extensions?: readonly Extension[];
+  /** When true, omit default coding tools so `extensions` can supply replacements. */
+  replaceCodingTools?: boolean;
+  /** Extra or overridden `fabric_exec` guest providers merged on top of built-in `pi`, `mesh`, `state`, `agents`. */
+  providers?: Readonly<Record<string, FabricDurableProvider>>;
+  /** Optional custom pi-durable `Storage` factory (defaults to `openNodeSqliteStorage(dbPath)`). */
+  storageFactory?: (shardId: number, dbPath: string) => Promise<Storage>;
   bridge: DaemonShardCoordinatorBridge;
 }
 
@@ -228,7 +237,7 @@ async function loadDefaultModelRuntime(agentDir: string): Promise<{
 export class DaemonShard {
   readonly shardId: number;
   readonly #harness: Harness;
-  readonly #storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>;
+  readonly #storage: Storage;
   readonly #models: Models;
   readonly #listModels: () => DaemonModelSummary[];
   readonly #defaultModel: () => ModelRef | undefined;
@@ -245,7 +254,7 @@ export class DaemonShard {
   private constructor(
     shardId: number,
     harness: Harness,
-    storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>,
+    storage: Storage,
     models: Models,
     listModels: () => DaemonModelSummary[],
     defaultModel: () => ModelRef | undefined,
@@ -265,8 +274,13 @@ export class DaemonShard {
   }
 
   static async open(options: DaemonShardOptions): Promise<DaemonShard> {
-    fs.mkdirSync(path.dirname(options.dbPath), { recursive: true, mode: 0o700 });
-    const storage = await openNodeSqliteStorage(options.dbPath);
+    let storage: Storage;
+    if (options.storageFactory) {
+      storage = await options.storageFactory(options.shardId, options.dbPath);
+    } else {
+      fs.mkdirSync(path.dirname(options.dbPath), { recursive: true, mode: 0o700 });
+      storage = await openNodeSqliteStorage(options.dbPath);
+    }
 
     let models: Models;
     let listModels: () => DaemonModelSummary[];
@@ -526,7 +540,7 @@ export class DaemonShard {
     };
 
     const registry = createRegistry();
-    const codingExtensions = createDaemonCodingExtensions();
+    const codingExtensions = options.replaceCodingTools ? [] : createDaemonCodingExtensions();
     const policyExtension = createDaemonPolicyExtension({
       onApprovalRequested: (approval) => options.bridge.onApprovalRequested(approval),
     });
@@ -536,13 +550,19 @@ export class DaemonShard {
         mesh: meshProvider,
         state: stateProvider,
         agents: agentsProvider,
+        ...(options.providers ?? {}),
       },
       onError: (error, info) => {
         process.stderr.write(`[pi-fabricd shard ${options.shardId}] fabric_exec error (${info.conversationId}/${info.callId}): ${String(error)}\n`);
       },
     });
 
-    const allExtensions: Extension[] = [...codingExtensions, policyExtension, fabricExtension];
+    const allExtensions: Extension[] = [
+      ...codingExtensions,
+      policyExtension,
+      fabricExtension,
+      ...(options.extensions ?? []),
+    ];
     const toolsByName = new Map<string, ToolRegistration>();
     for (const ext of allExtensions) {
       registry.install(ext);

@@ -20,6 +20,8 @@ const primaryEntryPoints = [
   "src/runners.ts",
   // Opt-in durable Pi adapter; never reachable from the extension entry.
   "src/durable.ts",
+  // Public `pi-fabric/daemon`: shared sharded pi-durable daemon server, client, and pluggable hooks.
+  "src/daemon.ts",
   // Public `pi-fabric/durable-host`: embeds a durable AgentSession in a host process.
   // Imports the Pi SDK by name (the host's peer); never reachable from the extension entry.
   "src/durable-host.ts",
@@ -81,6 +83,7 @@ const lazyEntryPoints = [
   "src/daemon/client.ts",
   "src/daemon/eligibility.ts",
   "src/daemon/hosted-runner.ts",
+  "src/daemon/runner-factory.ts",
   "src/daemon/server.ts",
   "src/daemon/shard.ts",
   "src/daemon/shard-worker.ts",
