@@ -1,0 +1,353 @@
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { applyImmutable, type Op } from "@earendil-works/chord/delta";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import type { ConversationView } from "@earendil-works/pi-durable";
+import { FabricDaemonClient } from "../src/daemon/client.js";
+import { encodeWireMessage, NdjsonDecoder, type DaemonPendingApproval } from "../src/daemon/protocol.js";
+import { FabricDaemonServer } from "../src/daemon/server.js";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop()!;
+    await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createOfflineModels(handler: (context: { messages: Array<{ role?: string; content?: unknown }> }) => ReturnType<typeof fauxAssistantMessage>) {
+  const models = createModels();
+  const faux = fauxProvider({
+    provider: "offline",
+    models: [
+      { id: "fast", reasoning: true, input: ["text", "image"] },
+      { id: "alt", reasoning: false, input: ["text"] },
+    ],
+    tokensPerSecond: 100_000,
+  });
+  models.setProvider(faux.provider);
+  faux.setResponses(Array.from({ length: 200 }, () => handler));
+  return {
+    models,
+    faux,
+    listModels: () => [
+      {
+        provider: "offline",
+        id: "fast",
+        name: "Offline Fast",
+        key: "offline/fast",
+        reasoning: true,
+        contextWindow: 128_000,
+        maxTokens: 8_192,
+        input: ["text", "image"],
+      },
+      {
+        provider: "offline",
+        id: "alt",
+        name: "Offline Alt",
+        key: "offline/alt",
+        reasoning: false,
+        contextWindow: 64_000,
+        maxTokens: 4_096,
+        input: ["text"],
+      },
+    ],
+    defaultModel: () => ({ provider: "offline", modelId: "fast" }),
+  };
+}
+
+function lastMessageText(messages: Array<{ role?: string; content?: unknown }>): string {
+  const last = messages.at(-1);
+  if (!last) return "";
+  if (typeof last.content === "string") return last.content;
+  if (Array.isArray(last.content)) {
+    return last.content
+      .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as { type?: unknown }).type === "text")
+      .map((b) => b.text)
+      .join("");
+  }
+  return "";
+}
+
+async function startTestDaemon(
+  offline: ReturnType<typeof createOfflineModels>,
+  overrides: Partial<Parameters<typeof FabricDaemonServer.start>[0]> = {},
+) {
+  const root = makeTempDir("pf-daemon-test-");
+  const agentDir = path.join(root, "agent");
+  const runtimeDir = path.join(root, "run");
+  const stateDir = path.join(root, "state");
+  const server = await FabricDaemonServer.start({
+    agentDir,
+    runtimeDir,
+    stateDir,
+    buildHash: "testbuild01",
+    maxShards: 4,
+    shardSoftLimit: 2,
+    idleExitMs: 0,
+    inProcessShards: true,
+    models: offline.models,
+    listModels: offline.listModels,
+    defaultModel: offline.defaultModel,
+    ...overrides,
+  });
+  cleanups.push(async () => {
+    await server.close();
+  });
+  const client = await FabricDaemonClient.connectExisting({
+    agentDir,
+    runtimeDir,
+    stateDir,
+    buildHash: "testbuild01",
+  });
+  expect(client).toBeDefined();
+  cleanups.push(() => client!.close());
+  return { root, agentDir, runtimeDir, stateDir, server, client: client! };
+}
+
+describe("Shared sharded pi-durable daemon", () => {
+  it("authenticates clients, spreads conversations across shards, streams Chord deltas, and survives restart", async () => {
+    const offline = createOfflineModels((ctx) => {
+      const prompt = lastMessageText(ctx.messages);
+      return fauxAssistantMessage(`echo:${prompt}`);
+    });
+    const { agentDir, runtimeDir, stateDir, server, client } = await startTestDaemon(offline);
+    const workDir = makeTempDir("pf-work-");
+
+    // 1. Reject bad auth token on raw socket.
+    const badAuthErr = await new Promise<string>((resolve, reject) => {
+      const sock = net.createConnection(server.paths.socketPath);
+      const dec = new NdjsonDecoder();
+      sock.on("connect", () => {
+        sock.write(encodeWireMessage({ type: "req", id: 1, method: "hello", params: { token: "wrong", protocolVersion: 1 } }));
+      });
+      sock.on("data", (chunk) => {
+        for (const msg of dec.push(chunk)) {
+          if (msg.type === "res") {
+            sock.destroy();
+            resolve(msg.ok ? "ok" : (msg.error?.message ?? "err"));
+          }
+        }
+      });
+      sock.on("error", reject);
+    });
+    expect(badAuthErr).toContain("Invalid daemon authentication token");
+
+    // 2. Create 5 conversations across shards (shardSoftLimit = 2, maxShards = 4).
+    const createdIds: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const conv = await client.createConversation({
+        cwd: workDir,
+        name: `agent-${i}`,
+        kind: i === 0 ? "session" : "agent",
+      });
+      createdIds.push(conv.id);
+    }
+
+    const status = await client.status();
+    expect(status.totalConversations).toBe(5);
+    expect(status.shards.length).toBeGreaterThanOrEqual(2);
+
+    // 3. Watch conversation 0 and verify view_init + view_delta + submission_settled.
+    let view: ConversationView | undefined;
+    let deltaCount = 0;
+    const watch = await client.watch(
+      { conversationId: createdIds[0]!, window: { min: 20, max: 50 } },
+      {
+        onSnapshot: (v) => {
+          view = v as ConversationView;
+        },
+        onDelta: (ops) => {
+          deltaCount++;
+          if (view) view = applyImmutable(view, ops as Op[]);
+        },
+      },
+    );
+
+    await client.submit({ conversationId: createdIds[0]!, content: "hello shared world" });
+    const settled = await client.wait(createdIds[0]!, 10_000);
+    expect(settled.status).toBe("done");
+    expect(settled.text).toBe("echo:hello shared world");
+    expect(deltaCount).toBeGreaterThan(0);
+    expect(view?.entries.length).toBeGreaterThanOrEqual(2);
+    await watch.stop();
+
+    // 4. Fork conversation 0 and verify independent branch.
+    const firstEntryId = Number(view!.entries[0]!.id);
+    const forked = await client.fork(createdIds[0]!, firstEntryId, undefined, "forked-branch");
+    expect(forked.name).toBe("forked-branch");
+    await client.submit({ conversationId: forked.id, content: "branch question" });
+    const forkSettled = await client.wait(forked.id, 10_000);
+    expect(forkSettled.text).toBe("echo:branch question");
+
+    // 5. Prefix lookup + entries paging + bash execution.
+    const byPrefix = await client.getConversation(createdIds[0]!.slice(0, 8));
+    expect(byPrefix.id).toBe(createdIds[0]);
+    const page = await client.entries({ conversationId: createdIds[0]!, limit: 10, order: "ascending" });
+    expect(page.items.length).toBeGreaterThanOrEqual(2);
+    const bash = await client.execBash({ cwd: workDir, command: "echo daemon-bash-ok" });
+    expect(bash.exitCode).toBe(0);
+    expect(bash.output).toContain("daemon-bash-ok");
+
+    // 6. Restart daemon on the SAME SQLite stateDir and verify durability!
+    client.close();
+    await server.close();
+
+    const restarted = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testbuild01",
+      maxShards: 4,
+      shardSoftLimit: 2,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(async () => {
+      await restarted.close();
+    });
+    const client2 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testbuild01",
+    });
+    expect(client2).toBeDefined();
+    cleanups.push(() => client2!.close());
+
+    const afterRestart = await client2!.listConversations({ limit: 20 });
+    expect(afterRestart.conversations.length).toBe(6); // 5 original + 1 fork
+    const entriesAfter = await client2!.entries({ conversationId: createdIds[0]!, limit: 20, order: "ascending" });
+    expect(entriesAfter.items.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(entriesAfter.items)).toContain("echo:hello shared world");
+  });
+
+  it("enforces writePolicy confinement and durable approval signals", async () => {
+    const workDir = makeTempDir("pf-policy-work-");
+    const targetFile = path.join(workDir, "note.txt");
+    fs.writeFileSync(targetFile, "original", "utf8");
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`tool_done:${lastMessageText(ctx.messages)}`);
+      }
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt.includes("try-write")) {
+        return fauxAssistantMessage([fauxToolCall("write", { path: targetFile, content: "mutated" })], {
+          stopReason: "toolUse",
+        });
+      }
+      return fauxAssistantMessage("ok");
+    });
+
+    const { client } = await startTestDaemon(offline);
+
+    // 1. Read-only conversation blocks write tool via writePolicyDenial.
+    const readOnlyConv = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      writePolicy: { readOnly: true, writableRoots: [], shell: "deny" },
+    });
+    await client.submit({ conversationId: readOnlyConv.id, content: "try-write" });
+    const roResult = await client.wait(readOnlyConv.id, 10_000);
+    expect(roResult.status).toBe("done");
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("original");
+    expect(roResult.text).toMatch(/read-only|denied|blocked/i);
+
+    // 2. Interactive approvalMode: "ask" parks on DaemonApprovalSignal and wakes on answerApproval.
+    const askConv = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      approvalMode: "ask",
+    });
+
+    const approvals: DaemonPendingApproval[] = [];
+    const watch = await client.watch(
+      { conversationId: askConv.id },
+      {
+        onApprovalRequest: (approval) => {
+          approvals.push(approval);
+          void client.answerApproval({
+            conversationId: approval.conversationId,
+            taskId: approval.taskId,
+            key: approval.key,
+            allow: true,
+          });
+        },
+      },
+    );
+
+    await client.submit({ conversationId: askConv.id, content: "try-write" });
+    const askResult = await client.wait(askConv.id, 10_000);
+    await watch.stop();
+    expect(askResult.status).toBe("done");
+    expect(approvals.length).toBe(1);
+    expect(approvals[0]!.toolName).toBe("write");
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("mutated");
+  });
+
+  it("runs fabric_exec with pi.read, mesh.put, and recursive agents.run across shards", async () => {
+    const workDir = makeTempDir("pf-fabric-exec-");
+    const sampleFile = path.join(workDir, "hello.txt");
+    fs.writeFileSync(sampleFile, "hello from disk", "utf8");
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`final:${lastMessageText(ctx.messages)}`);
+      }
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt === "run-fabric-program") {
+        const code = [
+          `const text = await pi.read({ path: ${JSON.stringify(sampleFile)} });`,
+          `await mesh.put({ key: "daemon/check", value: { ok: true, saw: String(text).trim() } });`,
+          `const child = await agents.run({ name: "helper", task: "child-ping" });`,
+          `return { file: String(text).trim(), childText: child.text };`,
+        ].join("\n");
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      if (prompt === "child-ping") {
+        return fauxAssistantMessage("child-pong");
+      }
+      return fauxAssistantMessage(`other:${prompt}`);
+    });
+
+    const { client } = await startTestDaemon(offline);
+    const parent = await client.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+    });
+
+    await client.submit({ conversationId: parent.id, content: "run-fabric-program" });
+    const settled = await client.wait(parent.id, 15_000);
+    expect(settled.status).toBe("done");
+    expect(settled.text).toContain("hello from disk");
+    expect(settled.text).toContain("child-pong");
+
+    // Verify child conversation was registered in the daemon index.
+    const { conversations } = await client.listConversations({ parentId: parent.id });
+    expect(conversations.length).toBe(1);
+    expect(conversations[0]!.name).toBe("helper");
+  });
+});

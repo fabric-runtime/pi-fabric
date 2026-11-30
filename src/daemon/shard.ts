@@ -1,0 +1,1133 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
+import type { Models } from "@earendil-works/pi-ai";
+import {
+  AssistantEntry,
+  createRegistry,
+  Harness,
+  LiveDoc,
+  UsageDoc,
+  type Conversation,
+  type ConversationId,
+  type ConversationView,
+  type ConversationWatch,
+  type EntryId,
+  type Extension,
+  type JsonObject,
+  type ModelRef,
+  type Submission,
+  type ToolRegistration,
+  type UsageState,
+} from "@earendil-works/pi-durable";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import type { AgentUsage } from "../agents/types.js";
+import { validateAgentResult } from "../agents/result.js";
+import { createFabricExtension, FabricDurableRefusal, type FabricDurableProvider } from "../durable-extension.js";
+import { MeshStore } from "../mesh/store.js";
+import { StateStore } from "../state/store.js";
+import {
+  DEFAULT_DAEMON_CONTEXT_RETENTION_MS,
+  DEFAULT_DAEMON_DOCUMENT_RETENTION_MS,
+  type DaemonAnswerApprovalParams,
+  type DaemonBashExecParams,
+  type DaemonConfigureParams,
+  type DaemonConversationStatus,
+  type DaemonConversationSummary,
+  type DaemonCreateConversationParams,
+  type DaemonEntriesParams,
+  type DaemonModelSummary,
+  type DaemonPendingApproval,
+  type DaemonShardStatus,
+  type DaemonSubmitParams,
+  type DaemonWatchParams,
+} from "./protocol.js";
+import {
+  asJsonObject,
+  createDaemonPolicyExtension,
+  DaemonApprovalSignal,
+  FabricMetaDoc,
+  readFabricMeta,
+  toFabricMetaJson,
+  type DaemonConversationMeta,
+} from "./policy-extension.js";
+import { createDaemonCodingExtensions, DAEMON_CODING_TOOL_NAMES } from "./tools.js";
+
+export interface DaemonShardCoordinatorBridge {
+  spawnAgent(parentMeta: DaemonConversationMeta, request: Record<string, unknown>): Promise<DaemonConversationSummary>;
+  waitAgent(id: string, timeoutMs?: number): Promise<{ status: string; text: string; structured?: unknown; error?: string; usage?: AgentUsage }>;
+  listAgents(parentId?: string): Promise<DaemonConversationSummary[]>;
+  steerAgent(id: string, message: string): Promise<void>;
+  followUpAgent(id: string, message: string): Promise<void>;
+  stopAgent(id: string): Promise<void>;
+  onConversationUpdated(summary: DaemonConversationSummary): void;
+  onApprovalRequested(approval: DaemonPendingApproval): void;
+  onSubmissionSettled(event: {
+    conversationId: string;
+    submissionId: number;
+    status: "done" | "unanswered";
+    reason?: string;
+    answerEntryId?: number;
+    text?: string;
+    structured?: unknown;
+    error?: string;
+    usage?: AgentUsage;
+  }): void;
+}
+
+export interface DaemonShardOptions {
+  shardId: number;
+  dbPath: string;
+  agentDir: string;
+  defaultCwd?: string;
+  contextRetentionMs?: number;
+  documentRetentionMs?: number;
+  /** Optional injected Models instance (tests/benchmarks); defaults to Pi ModelRuntime. */
+  models?: Models;
+  /** Optional model listing override when using injected Models. */
+  listModels?: () => DaemonModelSummary[];
+  /** Optional default model resolver override. */
+  defaultModel?: () => ModelRef | undefined;
+  bridge: DaemonShardCoordinatorBridge;
+}
+
+export interface DaemonWatchCallbacks {
+  onSnapshot(view: ConversationView): void;
+  onDelta(ops: unknown[], retired?: boolean): void;
+  onEnd(reason: string, error?: string): void;
+}
+
+const EMPTY_USAGE: AgentUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+
+function summarizeUsage(usage: UsageState | undefined): AgentUsage {
+  if (!usage) return { ...EMPTY_USAGE };
+  const total: AgentUsage = { ...EMPTY_USAGE };
+  for (const bucket of [usage.models, usage.tools]) {
+    if (!bucket) continue;
+    for (const item of Object.values(bucket)) {
+      total.input += item.input ?? 0;
+      total.output += item.output ?? 0;
+      total.cacheRead += item.cacheRead ?? 0;
+      total.cacheWrite += item.cacheWrite ?? 0;
+      total.cost += item.cost?.total ?? 0;
+    }
+  }
+  return total;
+}
+
+function parseModelRef(value: string | undefined, providerHint?: string): ModelRef | undefined {
+  if (!value?.trim()) return undefined;
+  const trimmed = value.trim();
+  const slash = trimmed.indexOf("/");
+  if (slash > 0) {
+    return { provider: trimmed.slice(0, slash), modelId: trimmed.slice(slash + 1) };
+  }
+  if (providerHint?.trim()) {
+    return { provider: providerHint.trim(), modelId: trimmed };
+  }
+  return undefined;
+}
+
+function formatModelRef(ref: ModelRef | undefined): string | undefined {
+  return ref ? `${ref.provider}/${ref.modelId}` : undefined;
+}
+
+function extractAnswerText(entry: { model?: readonly unknown[] } | undefined): string {
+  if (!entry?.model) return "";
+  const parts: string[] = [];
+  for (const msg of entry.model) {
+    if (!msg || typeof msg !== "object") continue;
+    const record = msg as { role?: unknown; content?: unknown };
+    if (record.role !== "assistant") continue;
+    if (typeof record.content === "string") {
+      parts.push(record.content);
+    } else if (Array.isArray(record.content)) {
+      for (const block of record.content) {
+        if (block && typeof block === "object" && (block as { type?: unknown }).type === "text" && typeof (block as { text?: unknown }).text === "string") {
+          parts.push((block as { text: string }).text);
+        }
+      }
+    }
+  }
+  return parts.join("");
+}
+
+/**
+ * Load Pi's ModelRuntime via the pinned worker SDK hook (in standalone daemon
+ * processes) or host peer. Configures HTTP proxy/dispatcher settings once.
+ */
+async function loadDefaultModelRuntime(agentDir: string): Promise<{
+  models: Models;
+  listModels: () => DaemonModelSummary[];
+  defaultModel: () => ModelRef | undefined;
+  refresh: () => Promise<void>;
+}> {
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const settings = sdk.SettingsManager.create(process.cwd(), agentDir, { projectTrusted: false });
+  try {
+    const { configureDurableHttp } = await import("../durable/worker-host.js");
+    await configureDurableHttp(settings);
+  } catch {
+    // Non-fatal if http-dispatcher helper cannot load in custom test layouts.
+  }
+  const modelRuntime = await sdk.ModelRuntime.create({
+    authPath: path.join(agentDir, "auth.json"),
+    modelsPath: path.join(agentDir, "models.json"),
+    signal: AbortSignal.timeout(15_000),
+  });
+  await modelRuntime.refresh({ allowNetwork: false }).catch(() => undefined);
+
+  type RuntimeModel = Awaited<ReturnType<typeof modelRuntime.getAvailable>>[number];
+  let cachedAvailable: readonly RuntimeModel[] = await modelRuntime.getAvailable().catch(() => []);
+
+  const listModels = (): DaemonModelSummary[] =>
+    cachedAvailable.map((m) => ({
+      provider: m.provider,
+      id: m.id,
+      name: m.name ?? m.id,
+      key: `${m.provider}/${m.id}`,
+      reasoning: Boolean(m.reasoning),
+      contextWindow: m.contextWindow ?? 0,
+      maxTokens: m.maxTokens ?? 0,
+      input: Array.isArray(m.input) ? [...m.input] : ["text"],
+      ...(m.cost ? { cost: { ...m.cost } } : {}),
+    }));
+
+  const defaultModel = (): ModelRef | undefined => {
+    const provider = settings.getDefaultProvider();
+    const modelId = settings.getDefaultModel();
+    if (provider || modelId) {
+      const found = cachedAvailable.find(
+        (m) => (!provider || m.provider === provider) && (!modelId || m.id === modelId),
+      );
+      if (found) return { provider: found.provider, modelId: found.id };
+    }
+    const first = cachedAvailable[0];
+    return first ? { provider: first.provider, modelId: first.id } : undefined;
+  };
+
+  return {
+    models: modelRuntime,
+    listModels,
+    defaultModel,
+    refresh: async () => {
+      await modelRuntime.refresh({ allowNetwork: true, signal: AbortSignal.timeout(15_000) }).catch(() => undefined);
+      cachedAvailable = await modelRuntime.getAvailable().catch(() => cachedAvailable);
+    },
+  };
+}
+
+/**
+ * One sharded pi-durable Harness runtime holding up to hundreds of conversations
+ * in a single SQLite WAL database with shared ModelRuntime, QuickJS WASM, and
+ * idle context/document eviction.
+ */
+export class DaemonShard {
+  readonly shardId: number;
+  readonly #harness: Harness;
+  readonly #storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>;
+  readonly #models: Models;
+  readonly #listModels: () => DaemonModelSummary[];
+  readonly #defaultModel: () => ModelRef | undefined;
+  readonly #refreshModels: () => Promise<void>;
+  readonly #bridge: DaemonShardCoordinatorBridge;
+  readonly #toolsByName = new Map<string, ToolRegistration>();
+  readonly #externalToDurable = new Map<string, ConversationId>();
+  readonly #durableToExternal = new Map<ConversationId, string>();
+  readonly #watches = new Map<string, { conversationId: string; watch: ConversationWatch }>();
+  readonly #activeRuns = new Set<string>();
+  readonly #meshStores = new Map<string, MeshStore>();
+  #closed = false;
+
+  private constructor(
+    shardId: number,
+    harness: Harness,
+    storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>,
+    models: Models,
+    listModels: () => DaemonModelSummary[],
+    defaultModel: () => ModelRef | undefined,
+    refreshModels: () => Promise<void>,
+    bridge: DaemonShardCoordinatorBridge,
+    toolsByName: Map<string, ToolRegistration>,
+  ) {
+    this.shardId = shardId;
+    this.#harness = harness;
+    this.#storage = storage;
+    this.#models = models;
+    this.#listModels = listModels;
+    this.#defaultModel = defaultModel;
+    this.#refreshModels = refreshModels;
+    this.#bridge = bridge;
+    for (const [name, tool] of toolsByName) this.#toolsByName.set(name, tool);
+  }
+
+  static async open(options: DaemonShardOptions): Promise<DaemonShard> {
+    fs.mkdirSync(path.dirname(options.dbPath), { recursive: true, mode: 0o700 });
+    const storage = await openNodeSqliteStorage(options.dbPath);
+
+    let models: Models;
+    let listModels: () => DaemonModelSummary[];
+    let defaultModel: () => ModelRef | undefined;
+    let refreshModels: () => Promise<void>;
+
+    if (options.models) {
+      models = options.models;
+      listModels = options.listModels ?? (() => []);
+      defaultModel = options.defaultModel ?? (() => undefined);
+      refreshModels = async () => {};
+    } else {
+      const loaded = await loadDefaultModelRuntime(options.agentDir);
+      models = loaded.models;
+      listModels = loaded.listModels;
+      defaultModel = loaded.defaultModel;
+      refreshModels = loaded.refresh;
+    }
+
+    const meshStores = new Map<string, MeshStore>();
+    const getMesh = (meta: DaemonConversationMeta): MeshStore => {
+      const root = meta.meshRoot ?? path.join(meta.projectRoot ?? meta.cwd, ".pi", "fabric", "mesh");
+      let store = meshStores.get(root);
+      if (!store) {
+        store = new MeshStore(root, 256 * 1024, 1_000);
+        meshStores.set(root, store);
+      }
+      return store;
+    };
+
+    const meshIdentity = (meta: DaemonConversationMeta) => ({
+      id: meta.externalId,
+      name: meta.name,
+      kind: (meta.kind === "actor" ? "actor" : meta.kind === "agent" ? "agent" : "main") as "main" | "actor" | "agent",
+    });
+
+    // Build shared pi-durable providers granted to `fabric_exec` programs.
+    const piProvider: FabricDurableProvider = {
+      description: "Core file and shell tools (read, write, edit, bash, grep, find, ls)",
+      actions: Object.fromEntries(
+        DAEMON_CODING_TOOL_NAMES.map((toolName) => [
+          toolName,
+          {
+            repeatable: toolName === "read" || toolName === "grep" || toolName === "find" || toolName === "ls",
+            run: async (args, { api, context }) => {
+              const res = await api.executeTool(toolName, asJsonObject(args), context);
+              if (res.isError) {
+                const msg =
+                  typeof res.structuredOutput === "string" && res.structuredOutput
+                    ? res.structuredOutput
+                    : res.diagnostics.map((d) => d.message).join("\n") || `${toolName} failed`;
+                throw new FabricDurableRefusal(msg);
+              }
+              return res.structuredOutput ?? "";
+            },
+          },
+        ]),
+      ),
+    };
+
+    const meshProvider: FabricDurableProvider = {
+      description: "Durable project mesh events and shared state",
+      actions: {
+        self: {
+          repeatable: true,
+          run: async (_args, { api, context }) => {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            return meta ? meshIdentity(meta) : { id: String(api.conversationId), name: "agent", kind: "agent" };
+          },
+        },
+        publish: async (args, { api, context }) => {
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+          const topic = typeof args.topic === "string" ? args.topic : "";
+          if (!topic) throw new FabricDurableRefusal("mesh.publish requires topic");
+          return getMesh(meta).publish({
+            topic,
+            kind: typeof args.kind === "string" ? args.kind : "event",
+            from: meshIdentity(meta),
+            ...(typeof args.to === "string" ? { to: args.to } : {}),
+            ...(typeof args.text === "string" ? { text: args.text } : {}),
+            ...(args.data !== undefined ? { data: args.data } : {}),
+          });
+        },
+        read: {
+          repeatable: true,
+          run: async (args, { api, context }) => {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+            const readOptions: { topic?: string; after?: number; to?: string; limit?: number } = {};
+            if (typeof args.topic === "string") readOptions.topic = args.topic;
+            if (typeof args.after === "number") readOptions.after = args.after;
+            else if (typeof args.since === "number") readOptions.after = args.since;
+            if (typeof args.to === "string") readOptions.to = args.to;
+            if (typeof args.limit === "number") readOptions.limit = args.limit;
+            return getMesh(meta).read(readOptions);
+          },
+        },
+        get: {
+          repeatable: true,
+          run: async (args, { api, context }) => {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+            const key = typeof args.key === "string" ? args.key : "";
+            if (!key) throw new FabricDurableRefusal("mesh.get requires key");
+            return getMesh(meta).get(key) ?? null;
+          },
+        },
+        list: {
+          repeatable: true,
+          run: async (args, { api, context }) => {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+            return getMesh(meta).list(
+              typeof args.prefix === "string" ? args.prefix : "",
+              typeof args.limit === "number" ? args.limit : 100,
+            );
+          },
+        },
+        put: async (args, { api, context }) => {
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+          const key = typeof args.key === "string" ? args.key : "";
+          if (!key) throw new FabricDurableRefusal("mesh.put requires key");
+          const ifVersion =
+            typeof args.ifVersion === "number"
+              ? args.ifVersion
+              : typeof args.expectedVersion === "number"
+                ? args.expectedVersion
+                : undefined;
+          return getMesh(meta).put({
+            key,
+            value: args.value,
+            identity: meshIdentity(meta),
+            ...(ifVersion !== undefined ? { ifVersion } : {}),
+          });
+        },
+      },
+    };
+
+    const stateProvider: FabricDurableProvider = {
+      description: "Typed shared state store over the mesh",
+      actions: {
+        get: {
+          repeatable: true,
+          run: async (_args, { api, context }) => {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+            return new StateStore(getMesh(meta)).get();
+          },
+        },
+        transition: async (args, { api, context }) => {
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+          const label = typeof args.label === "string" ? args.label : "";
+          const to = typeof args.to === "string" ? args.to : "";
+          const summary = typeof args.summary === "string" ? args.summary : "";
+          if (!label || !to || !summary) {
+            throw new FabricDurableRefusal("state.transition requires label, to, and summary");
+          }
+          return new StateStore(getMesh(meta)).transition(
+            {
+              label,
+              to,
+              summary,
+              ...(typeof args.from === "string" ? { from: args.from } : {}),
+              ...(Array.isArray(args.tags) ? { tags: args.tags.filter((t): t is string => typeof t === "string") } : {}),
+              ...(args.force === true ? { force: true } : {}),
+            },
+            meshIdentity(meta),
+            meta.cwd,
+          );
+        },
+        history: {
+          repeatable: true,
+          run: async (args, { api, context }) => {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+            return new StateStore(getMesh(meta)).history({
+              ...(typeof args.label === "string" ? { label: args.label } : {}),
+              ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+              ...(args.includeArchived === true ? { includeArchived: true } : {}),
+            });
+          },
+        },
+      },
+    };
+
+    const agentsProvider: FabricDurableProvider = {
+      description: "Spawn, inspect, steer, and wait on durable participant agents in the shared daemon",
+      actions: {
+        self: {
+          repeatable: true,
+          run: async (_args, { api, context }) => {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            return meta
+              ? { id: meta.externalId, name: meta.name, kind: meta.kind, parentId: meta.parentId ?? null, rootId: meta.rootId ?? null }
+              : null;
+          },
+        },
+        spawn: async (args, { api, context }) => {
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+          if (meta.kind !== "session" && !meta.recursive) {
+            throw new FabricDurableRefusal("This participant does not have recursive agent spawning permission");
+          }
+          return options.bridge.spawnAgent(meta, args as Record<string, unknown>);
+        },
+        run: async (args, { api, context }) => {
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
+          if (meta.kind !== "session" && !meta.recursive) {
+            throw new FabricDurableRefusal("This participant does not have recursive agent spawning permission");
+          }
+          const created = await options.bridge.spawnAgent(meta, args as Record<string, unknown>);
+          const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : undefined;
+          const settled = await options.bridge.waitAgent(created.id, timeoutMs);
+          return { id: created.id, name: created.name, ...settled };
+        },
+        wait: {
+          repeatable: true,
+          run: async (args) => {
+            const id = typeof args.id === "string" ? args.id : "";
+            if (!id) throw new FabricDurableRefusal("agents.wait requires id");
+            const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : undefined;
+            return options.bridge.waitAgent(id, timeoutMs);
+          },
+        },
+        list: {
+          repeatable: true,
+          run: async (_args, { api, context }) => {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            return options.bridge.listAgents(meta?.externalId);
+          },
+        },
+        steer: async (args) => {
+          const id = typeof args.id === "string" ? args.id : "";
+          const message = typeof args.message === "string" ? args.message : "";
+          if (!id || !message) throw new FabricDurableRefusal("agents.steer requires id and message");
+          await options.bridge.steerAgent(id, message);
+          return { ok: true };
+        },
+        followUp: async (args) => {
+          const id = typeof args.id === "string" ? args.id : "";
+          const message = typeof args.message === "string" ? args.message : "";
+          if (!id || !message) throw new FabricDurableRefusal("agents.followUp requires id and message");
+          await options.bridge.followUpAgent(id, message);
+          return { ok: true };
+        },
+        stop: async (args) => {
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("agents.stop requires id");
+          await options.bridge.stopAgent(id);
+          return { ok: true };
+        },
+      },
+    };
+
+    const registry = createRegistry();
+    const codingExtensions = createDaemonCodingExtensions();
+    const policyExtension = createDaemonPolicyExtension({
+      onApprovalRequested: (approval) => options.bridge.onApprovalRequested(approval),
+    });
+    const fabricExtension = createFabricExtension({
+      providers: {
+        pi: piProvider,
+        mesh: meshProvider,
+        state: stateProvider,
+        agents: agentsProvider,
+      },
+      onError: (error, info) => {
+        process.stderr.write(`[pi-fabricd shard ${options.shardId}] fabric_exec error (${info.conversationId}/${info.callId}): ${String(error)}\n`);
+      },
+    });
+
+    const allExtensions: Extension[] = [...codingExtensions, policyExtension, fabricExtension];
+    const toolsByName = new Map<string, ToolRegistration>();
+    for (const ext of allExtensions) {
+      registry.install(ext);
+      for (const tool of ext.tools ?? []) {
+        toolsByName.set(tool.name, tool);
+      }
+    }
+
+    const defaultCwd = options.defaultCwd ?? process.cwd();
+    const harness = await Harness.open(
+      storage,
+      {
+        models,
+        registry,
+        env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? defaultCwd }),
+        settings: {
+          toolExecution: "parallel",
+          contextRetentionMs: options.contextRetentionMs ?? DEFAULT_DAEMON_CONTEXT_RETENTION_MS,
+          documentRetentionMs: options.documentRetentionMs ?? DEFAULT_DAEMON_DOCUMENT_RETENTION_MS,
+          progress: { partialIntervalMs: 80, outputIntervalMs: 100, persistWithinMs: 1_000 },
+          compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000, backgroundTokens: 32_768 },
+          retry: { enabled: true, maxRetries: 2, baseDelayMs: 1_000 },
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    const shard = new DaemonShard(
+      options.shardId,
+      harness,
+      storage,
+      models,
+      listModels,
+      defaultModel,
+      refreshModels,
+      options.bridge,
+      toolsByName,
+    );
+    for (const [k, v] of meshStores) shard.#meshStores.set(k, v);
+    await shard.#rehydrateIndex();
+    harness.resume();
+    return shard;
+  }
+
+  async #rehydrateIndex(): Promise<void> {
+    let cursor = undefined;
+    for (;;) {
+      const page = await this.#storage.scanConversations({}, 256, cursor, BACKGROUND_CONTEXT);
+      for (const record of page.items) {
+        const meta = readFabricMeta(await this.#harness.snapshot(FabricMetaDoc, record.id, BACKGROUND_CONTEXT));
+        if (meta?.externalId) {
+          this.#externalToDurable.set(meta.externalId, record.id);
+          this.#durableToExternal.set(record.id, meta.externalId);
+        }
+      }
+      if (!page.next) break;
+      cursor = page.next;
+    }
+  }
+
+  #resolveTools(
+    requestedTools: readonly string[] | undefined,
+    excludeTools: readonly string[] | undefined,
+    noTools: boolean | undefined,
+    fullCodeMode: boolean,
+  ): { tools: ToolRegistration[]; modelTools: ToolRegistration[] | null } {
+    if (noTools) return { tools: [], modelTools: [] };
+    const excluded = new Set(excludeTools ?? []);
+    const baseNames = requestedTools ? [...requestedTools] : [...DAEMON_CODING_TOOL_NAMES];
+    const enabledNames = new Set(baseNames.filter((name) => !excluded.has(name)));
+    if (fullCodeMode && !excluded.has("fabric_exec")) enabledNames.add("fabric_exec");
+
+    const tools: ToolRegistration[] = [];
+    for (const name of enabledNames) {
+      const tool = this.#toolsByName.get(name);
+      if (tool) tools.push(tool);
+    }
+
+    if (fullCodeMode) {
+      const fabricExec = this.#toolsByName.get("fabric_exec");
+      return { tools, modelTools: fabricExec ? [fabricExec] : tools };
+    }
+    return { tools, modelTools: null };
+  }
+
+  #resolveModelRef(model?: string, provider?: string): ModelRef | undefined {
+    const parsed = parseModelRef(model, provider);
+    if (parsed) return parsed;
+    if (model?.trim()) {
+      const lower = model.trim().toLowerCase();
+      const hit = this.#listModels().find(
+        (m) => m.id.toLowerCase() === lower || m.key.toLowerCase() === lower || m.name.toLowerCase() === lower,
+      );
+      if (hit) return { provider: hit.provider, modelId: hit.id };
+    }
+    return this.#defaultModel();
+  }
+
+  async #resolveConversation(externalId: string): Promise<{ conversation: Conversation; meta: DaemonConversationMeta }> {
+    let durableId = this.#externalToDurable.get(externalId);
+    if (durableId === undefined) {
+      // Allow lookup by numeric durable ID fallback too.
+      const numeric = Number(externalId);
+      if (Number.isSafeInteger(numeric) && numeric >= 0) {
+        const maybe = await this.#harness.conversation(numeric as ConversationId, BACKGROUND_CONTEXT);
+        if (maybe) durableId = maybe.id;
+      }
+    }
+    if (durableId === undefined) {
+      throw new Error(`Conversation not found on shard ${this.shardId}: ${externalId}`);
+    }
+    const conversation = await this.#harness.conversation(durableId, BACKGROUND_CONTEXT);
+    if (!conversation) {
+      throw new Error(`Durable conversation missing on shard ${this.shardId}: ${externalId}`);
+    }
+    const meta = readFabricMeta(await this.#harness.snapshot(FabricMetaDoc, conversation.id, BACKGROUND_CONTEXT)) ?? {
+      externalId,
+      kind: "session" as const,
+      name: externalId,
+      cwd: process.cwd(),
+      fullCodeMode: true,
+      recursive: false,
+      approvalMode: "allow" as const,
+      createdAt: Date.now(),
+    };
+    return { conversation, meta };
+  }
+
+  async createConversation(params: DaemonCreateConversationParams): Promise<DaemonConversationSummary> {
+    const externalId = params.id?.trim() || randomUUID().replaceAll("-", "");
+    const existingDurable = this.#externalToDurable.get(externalId);
+    if (existingDurable !== undefined) {
+      return this.getConversationSummary(externalId);
+    }
+
+    const cwd = path.resolve(params.cwd);
+    const kind = params.kind ?? "session";
+    const name = params.name?.trim() || (kind === "session" ? path.basename(cwd) || "session" : externalId.slice(0, 12));
+    const fullCodeMode = params.fullCodeMode ?? true;
+    const modelRef = this.#resolveModelRef(params.model, params.provider);
+    const formattedModel = formatModelRef(modelRef);
+    const { tools, modelTools } = this.#resolveTools(params.tools, params.excludeTools, params.noTools, fullCodeMode);
+    const now = Date.now();
+
+    const meta: DaemonConversationMeta = {
+      externalId,
+      kind,
+      name,
+      cwd,
+      ...(params.projectRoot ? { projectRoot: path.resolve(params.projectRoot) } : {}),
+      ...(params.meshRoot ? { meshRoot: path.resolve(params.meshRoot) } : {}),
+      ...(params.parentId ? { parentId: params.parentId } : {}),
+      ...(params.rootId ? { rootId: params.rootId } : {}),
+      fullCodeMode,
+      recursive: params.recursive === true,
+      ...(params.modelMatch ? { modelMatch: params.modelMatch } : {}),
+      ...(formattedModel ? { pinnedModel: formattedModel } : {}),
+      ...(params.writePolicy ? { writePolicy: params.writePolicy } : {}),
+      approvalMode: params.approvalMode ?? "allow",
+      ...(params.scope ? { scope: params.scope } : {}),
+      ...(params.lineage ? { lineage: params.lineage } : {}),
+      ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
+      ...(params.appendSystemPrompt ? { appendSystemPrompt: params.appendSystemPrompt } : {}),
+      ...(params.schema ? { schema: params.schema } : {}),
+      createdAt: now,
+    };
+
+    const thinking = params.thinking && params.thinking !== "off" ? params.thinking : params.thinking;
+
+    const conversation = await this.#harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: {
+          ...(modelRef ? { model: modelRef } : {}),
+          ...(thinking ? { thinkingLevel: thinking } : {}),
+          cwd,
+          tools,
+          modelTools,
+          ...(typeof params.maxTurns === "number" && params.maxTurns > 0 ? { maxTurns: params.maxTurns } : {}),
+          ...(params.compaction ? { compaction: params.compaction } : {}),
+        },
+        init: async (tx, id) => {
+          const doc = await tx.doc(FabricMetaDoc, id);
+          Object.assign(doc, toFabricMetaJson(meta));
+          if (params.seedMessages?.length) {
+            for (const msg of params.seedMessages) {
+              await tx.appendEntry(id, {
+                kind: msg.role === "assistant" ? "fabric.seed.assistant" : "fabric.seed.user",
+                model: [{ role: msg.role, content: msg.content as any, timestamp: msg.timestamp ?? now } as any],
+              });
+            }
+          }
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    this.#externalToDurable.set(externalId, conversation.id);
+    this.#durableToExternal.set(conversation.id, externalId);
+
+    const summary: DaemonConversationSummary = {
+      id: externalId,
+      shardId: this.shardId,
+      durableId: String(conversation.id),
+      kind,
+      name,
+      cwd,
+      ...(meta.projectRoot ? { projectRoot: meta.projectRoot } : {}),
+      ...(meta.meshRoot ? { meshRoot: meta.meshRoot } : {}),
+      ...(meta.parentId ? { parentId: meta.parentId } : {}),
+      ...(meta.rootId ? { rootId: meta.rootId } : {}),
+      status: "idle",
+      ...(formattedModel ? { model: formattedModel } : {}),
+      ...(thinking ? { thinking } : {}),
+      fullCodeMode,
+      turns: 0,
+      toolCalls: 0,
+      usage: { ...EMPTY_USAGE },
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.#bridge.onConversationUpdated(summary);
+    return summary;
+  }
+
+  async getConversationSummary(externalId: string): Promise<DaemonConversationSummary> {
+    const { conversation, meta } = await this.#resolveConversation(externalId);
+    const [agent, live, usage] = await Promise.all([
+      conversation.agent(BACKGROUND_CONTEXT),
+      this.#harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT),
+      this.#harness.snapshot(UsageDoc, conversation.id, BACKGROUND_CONTEXT),
+    ]);
+    let status: DaemonConversationStatus = "idle";
+    if (live?.run) {
+      const sleeping = live.tools?.some((t) => t.status === "sleeping");
+      status = sleeping ? "sleeping" : "running";
+    } else if (live?.runFailure) {
+      status = live.runFailure.reason === "aborted" ? "stopped" : "failed";
+    }
+    const formattedAgentModel = formatModelRef(agent.model);
+    return {
+      id: externalId,
+      shardId: this.shardId,
+      durableId: String(conversation.id),
+      kind: meta.kind,
+      name: meta.name,
+      cwd: agent.cwd ?? meta.cwd,
+      ...(meta.projectRoot ? { projectRoot: meta.projectRoot } : {}),
+      ...(meta.meshRoot ? { meshRoot: meta.meshRoot } : {}),
+      ...(meta.parentId ? { parentId: meta.parentId } : {}),
+      ...(meta.rootId ? { rootId: meta.rootId } : {}),
+      status,
+      ...(formattedAgentModel ? { model: formattedAgentModel } : {}),
+      ...(agent.thinkingLevel ? { thinking: agent.thinkingLevel } : {}),
+      fullCodeMode: meta.fullCodeMode,
+      turns: live?.run?.turns ?? 0,
+      toolCalls: live?.tools?.length ?? 0,
+      usage: summarizeUsage(usage),
+      ...(live?.runFailure ? { lastError: live.runFailure.detail ?? live.runFailure.reason } : {}),
+      createdAt: meta.createdAt,
+      updatedAt: Date.now(),
+    };
+  }
+
+  async submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string }> {
+    const { conversation, meta } = await this.#resolveConversation(params.conversationId);
+    const submission = await conversation.submit(
+      {
+        type: "input",
+        content: params.content as any,
+        ...(params.requestId ? { requestId: params.requestId } : {}),
+        ...(params.whenBusy ? { whenBusy: params.whenBusy } : {}),
+        ...(params.whenIdle ? { whenIdle: params.whenIdle } : {}),
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    this.#trackSubmission(params.conversationId, conversation, submission, params.schema ?? meta.schema);
+    return { submissionId: Number(submission.id), conversationId: params.conversationId };
+  }
+
+  async continueConversation(externalId: string): Promise<{ submissionId: number; conversationId: string }> {
+    const { conversation, meta } = await this.#resolveConversation(externalId);
+    const submission = await conversation.submit({ type: "continue" }, BACKGROUND_CONTEXT);
+    this.#trackSubmission(externalId, conversation, submission, meta.schema);
+    return { submissionId: Number(submission.id), conversationId: externalId };
+  }
+
+  #trackSubmission(
+    externalId: string,
+    conversation: Conversation,
+    submission: Submission,
+    schema?: Record<string, unknown>,
+  ): void {
+    this.#activeRuns.add(externalId);
+    void this.getConversationSummary(externalId)
+      .then((summary) => this.#bridge.onConversationUpdated({ ...summary, status: "running" }))
+      .catch(() => undefined);
+
+    void submission
+      .wait(BACKGROUND_CONTEXT)
+      .then(async (settled) => {
+        this.#activeRuns.delete(externalId);
+        const usageState = await this.#harness.snapshot(UsageDoc, conversation.id, BACKGROUND_CONTEXT);
+        const usage = summarizeUsage(usageState);
+        let text = "";
+        let structured: unknown;
+        let error: string | undefined;
+        let status: "done" | "unanswered" = settled.status;
+        let answerEntryId: number | undefined;
+
+        if (settled.status === "done" && settled.type === "input" && settled.answer !== undefined) {
+          answerEntryId = Number(settled.answer);
+          const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer), BACKGROUND_CONTEXT);
+          text = extractAnswerText(entry);
+          if (schema) {
+            const completion: { status: "completed" | "failed" | "stopped"; text: string; value?: unknown; error?: string } = {
+              status: "completed",
+              text,
+            };
+            validateAgentResult(completion, schema);
+            if (completion.error) {
+              error = completion.error;
+            } else {
+              structured = completion.value;
+            }
+          }
+        } else if (settled.status === "done" && settled.type === "continue" && settled.answer !== undefined) {
+          answerEntryId = Number(settled.answer);
+          const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer), BACKGROUND_CONTEXT);
+          text = extractAnswerText(entry);
+        } else if (settled.status === "unanswered") {
+          error = `Run unanswered: ${settled.reason}`;
+        }
+
+        const summary = await this.getConversationSummary(externalId);
+        const terminalStatus: DaemonConversationStatus =
+          error
+            ? settled.status === "unanswered" && settled.reason === "aborted"
+              ? "stopped"
+              : "failed"
+            : summary.kind === "session" || summary.kind === "actor"
+              ? "idle"
+              : "completed";
+        this.#bridge.onConversationUpdated({
+          ...summary,
+          status: terminalStatus,
+          usage,
+          ...(error ? { lastError: error } : {}),
+        });
+        this.#bridge.onSubmissionSettled({
+          conversationId: externalId,
+          submissionId: Number(submission.id),
+          status,
+          ...(settled.status === "unanswered" ? { reason: settled.reason } : {}),
+          ...(answerEntryId !== undefined ? { answerEntryId } : {}),
+          text,
+          ...(structured !== undefined ? { structured } : {}),
+          ...(error ? { error } : {}),
+          usage,
+        });
+      })
+      .catch((caught) => {
+        this.#activeRuns.delete(externalId);
+        const error = caught instanceof Error ? caught.message : String(caught);
+        this.#bridge.onSubmissionSettled({
+          conversationId: externalId,
+          submissionId: Number(submission.id),
+          status: "unanswered",
+          reason: "error",
+          error,
+        });
+      });
+  }
+
+  async abort(externalId: string): Promise<void> {
+    const { conversation } = await this.#resolveConversation(externalId);
+    await conversation.abort(BACKGROUND_CONTEXT);
+    this.#activeRuns.delete(externalId);
+    const summary = await this.getConversationSummary(externalId);
+    this.#bridge.onConversationUpdated({ ...summary, status: "stopped" });
+  }
+
+  async configure(params: DaemonConfigureParams): Promise<DaemonConversationSummary> {
+    const { conversation, meta } = await this.#resolveConversation(params.conversationId);
+    const nextFullCode = params.fullCodeMode ?? meta.fullCodeMode;
+    const modelRef =
+      params.model === null
+        ? null
+        : params.model !== undefined
+          ? this.#resolveModelRef(params.model) ?? null
+          : undefined;
+
+    let toolChange: { tools?: ToolRegistration[]; modelTools?: ToolRegistration[] | null } = {};
+    if (params.tools !== undefined || params.fullCodeMode !== undefined) {
+      const resolved = this.#resolveTools(
+        params.tools === null ? undefined : params.tools,
+        undefined,
+        false,
+        nextFullCode,
+      );
+      toolChange = { tools: resolved.tools, modelTools: resolved.modelTools };
+    }
+
+    await conversation.configure(
+      {
+        ...(modelRef !== undefined ? { model: modelRef } : {}),
+        ...(params.thinking !== undefined ? { thinkingLevel: params.thinking } : {}),
+        ...(params.cwd !== undefined ? { cwd: path.resolve(params.cwd) } : {}),
+        ...(params.maxTurns !== undefined ? { maxTurns: params.maxTurns } : {}),
+        ...(params.compaction !== undefined ? { compaction: params.compaction } : {}),
+        ...toolChange,
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    if (params.name !== undefined || params.cwd !== undefined || params.fullCodeMode !== undefined || modelRef !== undefined) {
+      const formattedRef = formatModelRef(modelRef ?? undefined);
+      await conversation.commit(async (tx) => {
+        const doc = await tx.doc(FabricMetaDoc, conversation.id);
+        if (params.name !== undefined) doc.name = params.name;
+        if (params.cwd !== undefined) doc.cwd = path.resolve(params.cwd);
+        if (params.fullCodeMode !== undefined) doc.fullCodeMode = params.fullCodeMode;
+        if (formattedRef) doc.pinnedModel = formattedRef;
+      }, BACKGROUND_CONTEXT);
+    }
+
+    const summary = await this.getConversationSummary(params.conversationId);
+    this.#bridge.onConversationUpdated(summary);
+    return summary;
+  }
+
+  async compact(externalId: string, instructions?: string): Promise<{ taskId: number }> {
+    const { conversation } = await this.#resolveConversation(externalId);
+    const taskId = await conversation.compact(instructions, BACKGROUND_CONTEXT);
+    return { taskId: Number(taskId) };
+  }
+
+  async fork(externalId: string, entryId: number, newId?: string, name?: string): Promise<DaemonConversationSummary> {
+    const { conversation, meta } = await this.#resolveConversation(externalId);
+    const forkedExternalId = newId?.trim() || randomUUID().replaceAll("-", "");
+    const now = Date.now();
+    const forked = await conversation.fork(
+      entryId as EntryId,
+      {
+        ownership: { kind: "ownerless" },
+        init: async (tx, id) => {
+          const doc = await tx.doc(FabricMetaDoc, id);
+          doc.externalId = forkedExternalId;
+          doc.name = name?.trim() || `${meta.name} (fork)`;
+          doc.createdAt = now;
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    this.#externalToDurable.set(forkedExternalId, forked.id);
+    this.#durableToExternal.set(forked.id, forkedExternalId);
+    const summary = await this.getConversationSummary(forkedExternalId);
+    this.#bridge.onConversationUpdated(summary);
+    return summary;
+  }
+
+  async entries(params: DaemonEntriesParams): Promise<{ items: unknown[]; next?: unknown }> {
+    const { conversation } = await this.#resolveConversation(params.conversationId);
+    const query: { maxEntryId?: EntryId; minEntryId?: EntryId; order?: "ascending" | "descending" } = {
+      order: params.order ?? "descending",
+    };
+    if (typeof params.before === "number") query.maxEntryId = (params.before - 1) as EntryId;
+    if (typeof params.after === "number") query.minEntryId = (params.after + 1) as EntryId;
+    const limit = Math.max(1, Math.min(params.limit ?? 100, 1_000));
+    const page = await conversation.entries(query, limit, undefined, BACKGROUND_CONTEXT);
+    return { items: [...page.items], ...(page.next !== undefined ? { next: page.next } : {}) };
+  }
+
+  async watch(
+    subscriptionId: string,
+    params: DaemonWatchParams,
+    callbacks: DaemonWatchCallbacks,
+  ): Promise<void> {
+    const { conversation } = await this.#resolveConversation(params.conversationId);
+    const watch = await conversation.watch(
+      BACKGROUND_CONTEXT,
+      params.window
+        ? {
+            ...(params.window.from !== undefined ? { from: params.window.from as EntryId } : {}),
+            ...(params.window.min !== undefined ? { min: params.window.min } : {}),
+            ...(params.window.max !== undefined ? { max: params.window.max } : {}),
+          }
+        : undefined,
+    );
+    this.#watches.set(subscriptionId, { conversationId: params.conversationId, watch });
+    callbacks.onSnapshot(watch.value);
+    watch.start(async (call) => {
+      if (call.kind === "value") {
+        callbacks.onDelta(call.ops as unknown[], call.retired);
+      }
+    });
+    void watch.closed.then((end) => {
+      this.#watches.delete(subscriptionId);
+      callbacks.onEnd(end.kind, "error" in end ? String(end.error) : undefined);
+    });
+  }
+
+  async unwatch(subscriptionId: string): Promise<void> {
+    const entry = this.#watches.get(subscriptionId);
+    if (!entry) return;
+    this.#watches.delete(subscriptionId);
+    await entry.watch.stop().catch(() => undefined);
+  }
+
+  async answerApproval(params: DaemonAnswerApprovalParams): Promise<string> {
+    const result = await this.#harness.signal(
+      params.taskId as any,
+      DaemonApprovalSignal,
+      params.key,
+      { allow: params.allow, ...(params.reason ? { reason: params.reason } : {}) },
+      BACKGROUND_CONTEXT,
+    );
+    return result;
+  }
+
+  async execBash(
+    params: DaemonBashExecParams,
+    onOutput?: (stream: "stdout" | "stderr", chunk: string) => void,
+  ): Promise<{ exitCode: number; output: string }> {
+    const env = new NodeExecutionEnv({ cwd: path.resolve(params.cwd) });
+    const controller = new AbortController();
+    const timer = params.timeoutMs
+      ? setTimeout(() => controller.abort(new Error(`Command timed out after ${params.timeoutMs}ms`)), params.timeoutMs)
+      : undefined;
+    let combined = "";
+    try {
+      const res = await env.exec(
+        process.platform === "win32" ? ["cmd", "/c", params.command] : ["sh", "-c", params.command],
+        {
+          cwd: path.resolve(params.cwd),
+          onOutput: (chunk, _ctx, info) => {
+            combined += chunk;
+            onOutput?.(info.stream === "stderr" ? "stderr" : "stdout", chunk);
+          },
+        },
+        withAbortSignal(controller.signal, BACKGROUND_CONTEXT),
+      );
+      if (!res.ok) throw res.error;
+      return { exitCode: res.value.exitCode, output: combined };
+    } finally {
+      if (timer) clearTimeout(timer);
+      await env.cleanup(BACKGROUND_CONTEXT).catch(() => undefined);
+    }
+  }
+
+  listModels(refresh = false): Promise<DaemonModelSummary[]> | DaemonModelSummary[] {
+    if (!refresh) return this.#listModels();
+    return this.#refreshModels().then(() => this.#listModels());
+  }
+
+  defaultModelRef(): string | undefined {
+    return formatModelRef(this.#defaultModel());
+  }
+
+  status(): DaemonShardStatus {
+    const mem = process.memoryUsage();
+    return {
+      shardId: this.shardId,
+      pid: process.pid,
+      inProcess: false,
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      activeConversations: this.#activeRuns.size,
+      totalConversations: this.#externalToDurable.size,
+      watchedConversations: this.#watches.size,
+    };
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    await Promise.all([...this.#watches.values()].map((w) => w.watch.stop().catch(() => undefined)));
+    this.#watches.clear();
+    try {
+      await this.#harness.close(BACKGROUND_CONTEXT);
+    } finally {
+      await this.#storage.close(BACKGROUND_CONTEXT).catch(() => undefined);
+    }
+  }
+}
+
+export type { JsonValue };

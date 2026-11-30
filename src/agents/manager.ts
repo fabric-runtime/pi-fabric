@@ -610,6 +610,9 @@ export class AgentManager {
   readonly #parentOwnedRunRoot: boolean;
   readonly #retention: FabricRetentionConfig;
   readonly #workerPath: string;
+  readonly #hasCustomWorkerPath: boolean;
+  readonly #sharedDaemonOptions: import("../daemon/client.js").DaemonClientOptions | undefined;
+  #sharedDaemonRunner: import("../daemon/hosted-runner.js").SharedDaemonHostedRunner | undefined;
   readonly #fabricExtensionPath: string;
   readonly #piBinary: string;
   readonly #claudeBinary: string;
@@ -707,6 +710,8 @@ export class AgentManager {
       resolveChildTraceContext?: (launch: FabricChildTraceContextLaunch) => FabricTraceContextV1 | undefined;
       /** Caller TypeScript executor runtime; native runtimes escape write confinement. */
       executorRuntime?: () => string | undefined;
+      /** Optional shared pi-durable daemon client override (paths/client for CLI & tests). */
+      sharedDaemon?: import("../daemon/client.js").DaemonClientOptions & { client?: import("../daemon/client.js").FabricDaemonClient };
     } = {},
   ) {
     this.#semaphore = new AgentAdmission(config.maxConcurrent, Infinity, config.maxDepth);
@@ -720,6 +725,8 @@ export class AgentManager {
       path.basename(this.#runRoot) === "nested" &&
       path.basename(path.dirname(this.#runRoot)) === this.#parentLineage.runId;
     this.#retention = options.retention ?? DEFAULT_FABRIC_CONFIG.retention;
+    this.#hasCustomWorkerPath = options.workerPath !== undefined;
+    this.#sharedDaemonOptions = options.sharedDaemon;
     this.#workerPath =
       options.workerPath ?? fileURLToPath(new URL("../worker.js", import.meta.url));
     this.#fabricExtensionPath =
@@ -1331,8 +1338,31 @@ export class AgentManager {
         ...(request.actorName ? { actorName: request.actorName } : {}),
         ...(scope ? { scope } : {}),
       };
-      if (hostedAdapter) {
-        return await this.#startHosted(hostedAdapter, launchContext, {
+      let activeHostedAdapter = hostedAdapter;
+      if (!activeHostedAdapter && runner === "pi-durable") {
+        const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
+        const { shouldUseSharedDaemon } = await import("../daemon/eligibility.js");
+        const useDaemon = shouldUseSharedDaemon({
+          mode: daemonCfg.mode,
+          autoStart: daemonCfg.autoStart,
+          runner,
+          transport: request.transport ?? this.config.transport,
+          extensions,
+          cwd: agentCwd,
+          hasLaunchWrapper: Boolean(this.config.launchWrapper),
+          hasCustomWorkerPath: this.#hasCustomWorkerPath,
+          durableWorkerRecovery: this.config.durableWorkerRecovery === true,
+          durableWorkerSession: this.config.durableWorkerSession === true,
+          hasChildSkills: Boolean(request.childSkills),
+          hasSessionPins: Boolean(inheritedSessionPins && inheritedSessionPins.length > 0),
+          ...(this.#sharedDaemonOptions?.agentDir ? { agentDir: this.#sharedDaemonOptions.agentDir } : {}),
+        });
+        if (useDaemon) {
+          activeHostedAdapter = await this.#ensureSharedDaemonRunner();
+        }
+      }
+      if (activeHostedAdapter) {
+        return await this.#startHosted(activeHostedAdapter, launchContext, {
           request,
           release,
           signal: callerSignal,
@@ -1585,6 +1615,24 @@ export class AgentManager {
   }
 
   /** prepare (locator persisted) → register → start; Fabric never re-submits. */
+  async #ensureSharedDaemonRunner(): Promise<import("../daemon/hosted-runner.js").SharedDaemonHostedRunner> {
+    if (this.#sharedDaemonRunner) return this.#sharedDaemonRunner;
+    const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
+    const { createSharedDaemonHostedRunner } = await import("../daemon/hosted-runner.js");
+    this.#sharedDaemonRunner = createSharedDaemonHostedRunner({
+      maxShards: daemonCfg.maxShards,
+      idleExitMs: daemonCfg.idleExitMs,
+      contextRetentionMs: daemonCfg.contextRetentionMs,
+      documentRetentionMs: daemonCfg.documentRetentionMs,
+      fullCodeMode: this.#fullCodeMode,
+      maxTurnsPerChild: this.config.maxTurnsPerChild,
+      projectRoot: this.#projectRoot,
+      ...(this.#meshRoot ? { meshRoot: this.#meshRoot } : {}),
+      ...(this.#sharedDaemonOptions ?? {}),
+    });
+    return this.#sharedDaemonRunner;
+  }
+
   async #startHosted(
     adapter: FabricHostedRunner,
     context: FabricRunnerLaunchContext,
@@ -1747,7 +1795,14 @@ export class AgentManager {
       ) {
         continue;
       }
-      const adapter = getAgentRunner(state.runner);
+      const isSharedDaemon =
+        state.runner === "pi-durable" &&
+        typeof state.locator === "object" &&
+        state.locator !== null &&
+        (state.locator as { backend?: unknown }).backend === "pi-fabric-daemon";
+      const adapter = isSharedDaemon
+        ? await this.#ensureSharedDaemonRunner()
+        : getAgentRunner(state.runner);
       let refusal = adapter?.kind !== "hosted"
         ? `Hosted runner ${state.runner} is not registered in this process; the run outcome is indeterminate`
         : undefined;
@@ -2473,6 +2528,8 @@ export class AgentManager {
       }
     }
     if (this.#budgetOwned) clearOwnedBudgetEnv();
+    this.#sharedDaemonRunner?.close();
+    this.#sharedDaemonRunner = undefined;
     if (this.#managedTempRoot) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       try {
