@@ -1031,8 +1031,14 @@ export class FabricDaemonServer {
           return;
         }
         case "bash.exec": {
+          const p = params as unknown as DaemonBashExecParams;
+          if (p.conversationId) {
+            const { shard, summary } = await this.#shardForConversation(p.conversationId);
+            replyOk(await shard.execBash({ ...p, conversationId: summary.id }));
+            return;
+          }
           const shard0 = await this.#ensureShard(0);
-          replyOk(await shard0.execBash(params as unknown as DaemonBashExecParams));
+          replyOk(await shard0.execBash(p));
           return;
         }
         case "commands.list": {

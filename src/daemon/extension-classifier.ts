@@ -62,7 +62,7 @@ const IGNORED_DIRS = new Set(["node_modules", ".git", "tests", "test", "__tests_
 
 const PROVIDER_RE = /\b(?:registerProvider|registerNativeProvider|registerVirtualModel)\s*\(/;
 const RUNTIME_HOOK_RE =
-  /["'](?:tool_call|tool_result|context|context_with_system|before_agent_start|agent_before_settle|session_before_compact|input)["']|\bpi\.events\b|\bappendEntry\s*\(|\bsendMessage\s*\(|\bsendUserMessage\s*\(/;
+  /["'](?:tool_call|tool_result|context|context_with_system|before_agent_start|agent_start|agent_end|agent_before_settle|agent_settled|session_before_compact|session_before_fork|user_bash|input)["']|\bpi\.events\b|\bappendEntry\s*\(|\bsendMessage\s*\(|\bsendUserMessage\s*\(/;
 const CUSTOM_TOOL_RE = /\bregisterTool\s*\(/;
 const CUSTOM_TUI_RE =
   /\bctx\.ui\.custom\s*\(|\bregisterToolRenderer\s*\(|\bregisterMarkdownTransformer\s*\(|\bregisterMessageRenderer\s*\(|\bregisterEntryRenderer\s*\(/;

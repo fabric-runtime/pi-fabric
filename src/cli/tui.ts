@@ -792,7 +792,11 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       const command = trimmed.slice(1).trim();
       if (!command) return;
       setNotice(`$ ${command} (running...)`);
-      const res = await client.execBash({ cwd: currentSummary.cwd, command });
+      const res = await client.execBash({
+        cwd: currentSummary.cwd,
+        command,
+        conversationId: currentSummary.id,
+      });
       const clipped = clipLines(res.output || "(no output)", 25);
       setNotice(`$ ${command} [exit ${res.exitCode}]\n${clipped.shown}`);
       return;

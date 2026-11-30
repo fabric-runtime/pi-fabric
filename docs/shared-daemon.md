@@ -196,16 +196,20 @@ verified `daemonExtensionBridge` policy kernel:
    available even for `extensions: false` child runs.
 3. **Runtime, tool, & decisions extensions (`BridgeScoped`)**: Legacy Pi
    extensions registering custom tools or overriding built-in coding tools (e.g.
-   anchor-aware `read`), hooking `tool_call`, `tool_result`, `context`,
-   `before_agent_start`, `agent_before_settle`, `session_before_compact`,
-   `pi.appendEntry` (persisted in SQLite WAL via `PiExtensionEntriesDoc`),
-   `pi.registerCommand` (forwarded over daemon RPC from the `pi-fabric` TUI), or
-   `pi.events` (`pi-fabric:decisions:capability:v1` / `request:v1` / `changed:v1`
-   / `answer:v1`) load their module **once per shard** and instantiate an
-   isolated, LRU-evicted closure per active conversation — so concurrent agents
-   never corrupt each other's closure state. Conversations created with
-   `piExtensionsEnabled: false` automatically exclude bridged tools/hooks/wraps
-   via `pi-durable` extension selection.
+   anchor-aware `read`), hooking `agent_start`/`agent_end`/`agent_settled`,
+   `turn_start`/`turn_end`, `message_start`/`message_update`/`message_end`,
+   `tool_call`, `tool_result`, `tool_execution_start`/`end`, `context`,
+   `before_agent_start`, `agent_before_settle`, `input`, `user_bash`,
+   `model_select`, `thinking_level_select`, `session_before_compact` /
+   `session_compact` / `session_compact_failed`, `session_before_fork` /
+   `session_tree`, `pi.appendEntry` (persisted in SQLite WAL via
+   `PiExtensionEntriesDoc`), `pi.registerCommand` (forwarded over daemon RPC
+   from the `pi-fabric` TUI), or `pi.events` (`pi-fabric:decisions:capability:v1`
+   / `request:v1` / `changed:v1` / `answer:v1`) load their module **once per
+   shard** and instantiate an isolated, LRU-evicted closure per active
+   conversation — so concurrent agents never corrupt each other's closure state.
+   Conversations created with `piExtensionsEnabled: false` automatically exclude
+   bridged tools/hooks/wraps via `pi-durable` extension selection.
 4. **UI-only & fail-closed fallback (`SkipUiOnly` / `RequireIsolatedWorker`)**:
    TUI-chrome-only extensions (`ctx.ui.custom`, shortcuts, renderers) skip
    cleanly on headless child runs without blocking the shared daemon, while

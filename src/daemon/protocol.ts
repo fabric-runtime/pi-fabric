@@ -223,6 +223,7 @@ export interface DaemonBashExecParams {
   cwd: string;
   command: string;
   timeoutMs?: number;
+  conversationId?: string;
 }
 
 export interface DaemonCommandInfo {

@@ -848,4 +848,144 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     expect(latest?.status).toBe("answered");
     expect(latest?.answer?.text).toBe("approved-via-bridge");
   });
+
+  it("bridges full lifecycle events: agent_start, turn_start, message_start/update, input transform/handled, model_select, thinking_level_select, session_before_fork, session_tree, and user_bash", async () => {
+    const root = makeTempDir("pf-bridge-full-");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [
+        { id: "m1", reasoning: true },
+        { id: "m2", reasoning: true },
+      ],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      (ctx) => {
+        const last = ctx.messages.at(-1);
+        const text = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
+        return fauxAssistantMessage(`ECHO:${text}`);
+      },
+    ]);
+
+    const observed: string[] = [];
+    let allowFork = false;
+
+    const fullLifecycleExt = (pi: any) => {
+      pi.on("agent_start", () => observed.push("agent_start"));
+      pi.on("turn_start", (ev: any) => observed.push(`turn_start:${ev.turnIndex}`));
+      pi.on("message_start", () => observed.push("message_start"));
+      pi.on("message_update", () => observed.push("message_update"));
+      pi.on("message_end", () => observed.push("message_end"));
+      pi.on("turn_end", (ev: any) => observed.push(`turn_end:${ev.turnIndex}`));
+      pi.on("agent_end", () => observed.push("agent_end"));
+      pi.on("agent_settled", () => observed.push("agent_settled"));
+      pi.on("model_select", (ev: any) => observed.push(`model_select:${ev.model?.id ?? "none"}`));
+      pi.on("thinking_level_select", (ev: any) => observed.push(`thinking:${ev.thinkingLevel}`));
+      pi.on("input", (ev: any) => {
+        if (ev.text === "CONSUME_ME") {
+          observed.push("input:handled");
+          return { action: "handled" };
+        }
+        if (ev.text === "RAW_PROMPT") {
+          observed.push("input:transform");
+          return { action: "transform", text: "TRANSFORMED_PROMPT" };
+        }
+        return { action: "continue" };
+      });
+      pi.on("session_before_fork", () => {
+        observed.push(`before_fork:${allowFork ? "allow" : "cancel"}`);
+        return allowFork ? undefined : { cancel: true };
+      });
+      pi.on("session_tree", () => observed.push("session_tree"));
+      pi.on("user_bash", (ev: any) => {
+        if (ev.command === "intercept-me") {
+          observed.push("user_bash:handled");
+          return { result: { exitCode: 0, output: "intercepted-bash-output" } };
+        }
+        return undefined;
+      });
+    };
+
+    const server = await FabricDaemonServer.start({
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgefull1",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      defaultModel: () => ({ provider: "offline", modelId: "m1" }),
+      piExtensionFactories: [{ name: "full-lifecycle", factory: fullLifecycleExt }],
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgefull1",
+    });
+    cleanups.push(() => client!.close());
+
+    // 1. Initial model_select + thinking_level_select on createConversation
+    const conv = await client!.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      model: "offline/m1",
+      thinking: "low",
+    });
+    expect(observed).toContain("model_select:m1");
+    expect(observed).toContain("thinking:low");
+
+    // 2. configure() fires model_select + thinking_level_select
+    await client!.configure({ conversationId: conv.id, model: "offline/m2", thinking: "high" });
+    expect(observed).toContain("model_select:m2");
+    expect(observed).toContain("thinking:high");
+
+    // 3. input `{ action: "handled" }` short-circuits without calling the model!
+    const consumed = await client!.submit({ conversationId: conv.id, content: "CONSUME_ME" });
+    expect(consumed.submissionId).toBe(0);
+    expect(observed).toContain("input:handled");
+
+    // 4. input `{ action: "transform" }` rewrites the prompt + fires full agent/turn/message lifecycle!
+    await client!.submit({ conversationId: conv.id, content: "RAW_PROMPT" });
+    const settled = await client!.wait(conv.id, 15_000);
+    expect(settled.status).toBe("done");
+    expect(settled.text).toContain("TRANSFORMED_PROMPT");
+    expect(observed).toContain("input:transform");
+    expect(observed).toContain("agent_start");
+    expect(observed).toContain("turn_start:0");
+    expect(observed).toContain("message_start");
+    expect(observed).toContain("message_update");
+    expect(observed).toContain("message_end");
+    expect(observed).toContain("turn_end:0");
+    expect(observed).toContain("agent_end");
+    expect(observed).toContain("agent_settled");
+
+    // 5. user_bash intercepts `!intercept-me` cleanly!
+    const bashRes = await client!.execBash({
+      cwd: workDir,
+      command: "intercept-me",
+      conversationId: conv.id,
+    });
+    expect(bashRes).toEqual({ exitCode: 0, output: "intercepted-bash-output" });
+    expect(observed).toContain("user_bash:handled");
+
+    // 6. session_before_fork cancels when requested, then allows & emits session_tree!
+    const entries = await client!.entries({ conversationId: conv.id, limit: 10 });
+    const entryId = Number((entries.items[0] as { id: number }).id);
+    await expect(client!.fork(conv.id, entryId)).rejects.toThrow(/Fork cancelled by extension/);
+    allowFork = true;
+    const forked = await client!.fork(conv.id, entryId);
+    expect(forked.id).toBeTruthy();
+    expect(observed).toContain("before_fork:cancel");
+    expect(observed).toContain("before_fork:allow");
+    expect(observed).toContain("session_tree");
+  });
 });

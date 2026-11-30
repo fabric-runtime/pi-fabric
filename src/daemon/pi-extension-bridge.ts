@@ -127,10 +127,19 @@ export interface PiExtensionBridgeOptions {
     content: string,
     deliverAs?: "steer" | "followUp",
   ) => Promise<void>;
+  /** Route `pi.setModel` / `pi.setThinkingLevel` / `pi.setActiveTools` into the conversation. */
+  onConfigureConversation?: (
+    conversationId: ConversationId,
+    patch: { model?: { provider: string; modelId: string }; thinkingLevel?: string; tools?: string[] },
+  ) => Promise<void>;
+  /** Route `ctx.compact(...)` into the conversation. */
+  onCompactConversation?: (conversationId: ConversationId, instructions?: string) => Promise<void>;
   /** Resolve the project DecisionStore for `pi.events` decisions hooks (`pi-fabric:decisions:*`). */
   resolveDecisionStore?: (cwd: string, projectRoot?: string) => DecisionStore | undefined;
   /** Atomic Session commit hook for persisting `PiExtensionEntriesDoc` from hooks and commands. */
   commitTx?: (change: (tx: Tx) => Promise<void> | void, context: Context) => Promise<void>;
+  /** Snapshot `PiExtensionEntriesDoc` on cold conversation rehydration (e.g. `emitInput` / `runCommand` after daemon restart). */
+  snapshotEntriesDoc?: (conversationId: ConversationId, context: Context) => Promise<Readonly<JsonObject> | undefined>;
 }
 
 export interface PiExtensionBridgeSummary {
@@ -151,6 +160,18 @@ export interface BridgedCommandInfo {
   source: string;
 }
 
+export type BridgedInputResult =
+  | { action: "handled" }
+  | { action: "continue" }
+  | {
+      action: "transform";
+      content: string | Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
+    };
+
+export type BridgedUserBashResult =
+  | { handled: true; exitCode: number; output: string }
+  | { handled: false; command: string };
+
 export interface PiExtensionBridge {
   readonly durableExtensions: readonly Extension[];
   readonly providerBridgeExtension: Extension;
@@ -167,6 +188,53 @@ export interface PiExtensionBridge {
     args: string,
     context: Context,
   ): Promise<{ handled: boolean; output?: string }>;
+  emitInput(
+    conversationId: ConversationId,
+    meta: DaemonConversationMeta,
+    content: string | Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>,
+    context: Context,
+  ): Promise<BridgedInputResult>;
+  emitModelSelect(
+    conversationId: ConversationId,
+    meta: DaemonConversationMeta,
+    model: Model<Api> | undefined,
+    previousModel: Model<Api> | undefined,
+    source: "set" | "cycle" | "restore",
+    context: Context,
+  ): Promise<void>;
+  emitThinkingSelect(
+    conversationId: ConversationId,
+    meta: DaemonConversationMeta,
+    thinkingLevel: string,
+    previousThinkingLevel: string | undefined,
+    context: Context,
+  ): Promise<void>;
+  emitSessionCompact(
+    conversationId: ConversationId,
+    meta: DaemonConversationMeta,
+    outcome: { ok: true; summary?: string } | { ok: false; error: string },
+    context: Context,
+  ): Promise<void>;
+  emitSessionBeforeFork(
+    conversationId: ConversationId,
+    meta: DaemonConversationMeta,
+    entryId: number,
+    context: Context,
+  ): Promise<{ cancel: boolean }>;
+  emitSessionTree(
+    conversationId: ConversationId,
+    meta: DaemonConversationMeta,
+    entryId: number,
+    context: Context,
+  ): Promise<void>;
+  emitUserBash(
+    conversationId: ConversationId | undefined,
+    meta: DaemonConversationMeta | undefined,
+    command: string,
+    cwd: string,
+    context: Context,
+  ): Promise<BridgedUserBashResult>;
+  notifyRunAborted(conversationId: ConversationId, meta: DaemonConversationMeta, context: Context): Promise<void>;
   evictConversation(conversationId: ConversationId): Promise<void>;
   close(): Promise<void>;
 }
@@ -240,6 +308,10 @@ interface ConversationBridgeState {
   dirtyEntries: boolean;
   lastSystemPromptOverride?: string;
   pendingUserMessages: string[];
+  runActive: boolean;
+  turnIndex: number;
+  currentModel?: Model<Api>;
+  currentThinking: string;
   lastAccessedAt: number;
   abortController: AbortController;
   decisionFeed?: DecisionChangeFeed;
@@ -419,6 +491,9 @@ async function loadPiFactoryFromFile(
     for (const reg of rt.pendingNativeProviderRegistrations) {
       pi.registerProvider(reg.provider);
     }
+    for (const reg of rt.pendingVirtualModelRegistrations) {
+      (pi as unknown as { registerVirtualModel?: (def: unknown) => void }).registerVirtualModel?.(reg.definition);
+    }
     for (const loaded of res.extensions) {
       for (const [event, fns] of loaded.handlers) {
         for (const fn of fns) {
@@ -449,8 +524,14 @@ function createScopedExtensionApi(params: {
   eventBus: MiniEventBus;
   onRegisterProvider: (providerOrName: string | Provider, config?: ProviderConfig) => void;
   onUnregisterProvider: (name: string) => void;
+  onRegisterVirtualModel?: (definition: unknown) => void;
+  onUnregisterVirtualModel?: (provider: string, id: string) => void;
   onAppendEntry: (customType: string, data?: unknown) => void;
   onSendMessage: (content: string, deliverAs?: "steer" | "followUp") => void;
+  onSetActiveTools?: (tools: string[]) => void;
+  onSetModel?: (model: Model<Api>) => Promise<boolean>;
+  onGetThinkingLevel?: () => string;
+  onSetThinkingLevel?: (level: string) => void;
   getAllToolNames: () => string[];
 }): { api: ExtensionAPI; instance: ScopedExtensionInstance } {
   const handlers = new Map<string, HandlerFn[]>();
@@ -563,16 +644,26 @@ function createScopedExtensionApi(params: {
     },
     getActiveTools: () => params.getAllToolNames(),
     getAllTools: () => params.getAllToolNames().map((name) => ({ name, description: "" })),
-    setActiveTools(): void {},
+    setActiveTools(toolNames: string[]): void {
+      params.onSetActiveTools?.(toolNames);
+    },
     getCommands: () => [...commands.values()],
-    setModel: async () => false,
-    getThinkingLevel: () => "off",
-    setThinkingLevel(): void {},
+    setModel: async (model: Model<Api>) => (params.onSetModel ? params.onSetModel(model) : false),
+    getThinkingLevel: () => params.onGetThinkingLevel?.() ?? "off",
+    setThinkingLevel(level: string): void {
+      params.onSetThinkingLevel?.(level);
+    },
     registerProvider(providerOrName: string | Provider, config?: ProviderConfig): void {
       params.onRegisterProvider(providerOrName, config);
     },
     unregisterProvider(name: string): void {
       params.onUnregisterProvider(name);
+    },
+    registerVirtualModel(definition: unknown): void {
+      params.onRegisterVirtualModel?.(definition);
+    },
+    unregisterVirtualModel(provider: string, id: string): void {
+      params.onUnregisterVirtualModel?.(provider, id);
     },
     events: params.eventBus,
   } as unknown as ExtensionAPI;
@@ -700,6 +791,25 @@ export async function createPiExtensionBridge(
     }
   };
 
+  const registerVirtualModelIntoModels = (definition: unknown): void => {
+    if (!definition || typeof definition !== "object") return;
+    if (options.modelRuntime && typeof options.modelRuntime.registerVirtualModel === "function") {
+      try {
+        options.modelRuntime.registerVirtualModel(definition as never);
+        const provider = (definition as { provider?: unknown }).provider;
+        if (typeof provider === "string") providersRegistered.add(provider);
+      } catch {
+        // Non-fatal virtual model conflict.
+      }
+    }
+  };
+
+  const unregisterVirtualModelFromModels = (provider: string, id: string): void => {
+    if (options.modelRuntime && typeof options.modelRuntime.unregisterVirtualModel === "function") {
+      options.modelRuntime.unregisterVirtualModel(provider, id);
+    }
+  };
+
   // 3. Probe each factory ONCE at shard boot to discover:
   //    - providers (registered immediately onto shared ModelRuntime!)
   //    - provider-only shard instances (kept shared once per shard, 0 bytes/conv!)
@@ -722,6 +832,8 @@ export async function createPiExtensionBridge(
       eventBus: probeBus,
       onRegisterProvider: registerProviderIntoModels,
       onUnregisterProvider: unregisterProviderFromModels,
+      onRegisterVirtualModel: registerVirtualModelIntoModels,
+      onUnregisterVirtualModel: unregisterVirtualModelFromModels,
       onAppendEntry: () => {},
       onSendMessage: () => {},
       getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
@@ -741,11 +853,21 @@ export async function createPiExtensionBridge(
       "before_agent_start",
       "agent_before_settle",
       "session_before_compact",
+      "session_compact",
+      "session_compact_failed",
+      "session_before_fork",
+      "session_tree",
+      "input",
+      "user_bash",
+      "model_select",
+      "thinking_level_select",
       "agent_start",
       "agent_end",
       "agent_settled",
       "turn_start",
       "turn_end",
+      "message_start",
+      "message_update",
       "message_end",
       "tool_execution_start",
       "tool_execution_end",
@@ -852,15 +974,19 @@ export async function createPiExtensionBridge(
       cwd,
       sessionManager,
       modelRegistry,
-      model,
-      isIdle: () => true,
+      model: model ?? state?.currentModel,
+      isIdle: () => !(state?.runActive ?? false),
       isProjectTrusted: () => false,
       signal: signal ?? state?.abortController.signal,
       abort: () => state?.abortController.abort(),
       hasPendingMessages: () => (state?.pendingUserMessages.length ?? 0) > 0,
       shutdown: () => {},
       getContextUsage: () => undefined,
-      compact: () => {},
+      compact: (compactOpts?: { customInstructions?: string }) => {
+        if (state && options.onCompactConversation) {
+          void options.onCompactConversation(state.conversationId, compactOpts?.customInstructions).catch(() => undefined);
+        }
+      },
       getSystemPrompt: () => meta?.systemPrompt ?? "",
     } as unknown as ExtensionContext;
   };
@@ -939,6 +1065,7 @@ export async function createPiExtensionBridge(
     conversationId: ConversationId,
     meta: DaemonConversationMeta | undefined,
     existingDoc: Readonly<JsonObject> | undefined,
+    context?: Context,
   ): Promise<ConversationBridgeState> => {
     const existing = convStates.get(conversationId);
     if (existing) {
@@ -950,6 +1077,12 @@ export async function createPiExtensionBridge(
 
     await evictOldestIfNeeded();
 
+    const hydratedDoc =
+      existingDoc ??
+      (context && options.snapshotEntriesDoc
+        ? await options.snapshotEntriesDoc(conversationId, context).catch(() => undefined)
+        : undefined);
+
     const state: ConversationBridgeState = {
       conversationId,
       cwd: meta?.cwd ?? options.defaultCwd,
@@ -960,9 +1093,12 @@ export async function createPiExtensionBridge(
         }
       }),
       instances: [],
-      entries: readEntriesFromDoc(existingDoc),
+      entries: readEntriesFromDoc(hydratedDoc),
       dirtyEntries: false,
       pendingUserMessages: [],
+      runActive: false,
+      turnIndex: 0,
+      currentThinking: "off",
       lastAccessedAt: Date.now(),
       abortController: new AbortController(),
       sessionStartEmitted: false,
@@ -976,6 +1112,8 @@ export async function createPiExtensionBridge(
         eventBus: state.eventBus,
         onRegisterProvider: registerProviderIntoModels,
         onUnregisterProvider: unregisterProviderFromModels,
+        onRegisterVirtualModel: registerVirtualModelIntoModels,
+        onUnregisterVirtualModel: unregisterVirtualModelFromModels,
         onAppendEntry: (customType, data) => {
           const prev = state.entries.at(-1);
           state.entries.push({
@@ -992,6 +1130,26 @@ export async function createPiExtensionBridge(
           state.pendingUserMessages.push(content);
           if (options.onConversationSubmit) {
             void options.onConversationSubmit(conversationId, content, deliverAs).catch(() => undefined);
+          }
+        },
+        onSetActiveTools: (toolNames) => {
+          if (options.onConfigureConversation) {
+            void options.onConfigureConversation(conversationId, { tools: toolNames }).catch(() => undefined);
+          }
+        },
+        onSetModel: async (nextModel) => {
+          if (!options.onConfigureConversation || !nextModel?.provider || !nextModel?.id) return false;
+          state.currentModel = nextModel;
+          await options.onConfigureConversation(conversationId, {
+            model: { provider: nextModel.provider, modelId: nextModel.id },
+          });
+          return true;
+        },
+        onGetThinkingLevel: () => state.currentThinking,
+        onSetThinkingLevel: (level) => {
+          state.currentThinking = level;
+          if (options.onConfigureConversation) {
+            void options.onConfigureConversation(conversationId, { thinkingLevel: level }).catch(() => undefined);
           }
         },
         getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
@@ -1366,6 +1524,32 @@ export async function createPiExtensionBridge(
           const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
           const state = await getOrCreateConversationState(api.conversationId, meta, doc);
           const ctx = makeExtensionContext(state, meta);
+
+          if (!state.runActive) {
+            state.runActive = true;
+            state.turnIndex = 0;
+            for (const inst of state.instances) {
+              for (const fn of inst.handlers.get("agent_start") ?? []) {
+                try {
+                  await fn({ type: "agent_start" }, ctx);
+                } catch {
+                  // Observational lifecycle hook.
+                }
+              }
+            }
+          }
+          const currentTurnIndex = state.turnIndex++;
+          const turnTimestamp = Date.now();
+          for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("turn_start") ?? []) {
+              try {
+                await fn({ type: "turn_start", turnIndex: currentTurnIndex, timestamp: turnTimestamp }, ctx);
+              } catch {
+                // Observational lifecycle hook.
+              }
+            }
+          }
+
           let messages: readonly Message[] = request.messages;
           let changed = false;
           for (const inst of state.instances) {
@@ -1408,6 +1592,20 @@ export async function createPiExtensionBridge(
           const state = await getOrCreateConversationState(api.conversationId, meta, doc);
           const ctx = makeExtensionContext(state, meta);
           for (const inst of state.instances) {
+            for (const fn of inst.handlers.get("message_start") ?? []) {
+              try {
+                await fn({ type: "message_start", message }, ctx);
+              } catch {
+                // Observational.
+              }
+            }
+            for (const fn of inst.handlers.get("message_update") ?? []) {
+              try {
+                await fn({ type: "message_update", message, assistantMessageEvent: { type: "done", reason: message.stopReason, message } }, ctx);
+              } catch {
+                // Observational.
+              }
+            }
             for (const fn of inst.handlers.get("message_end") ?? []) {
               try {
                 await fn({ type: "message_end", message }, ctx);
@@ -1417,7 +1615,7 @@ export async function createPiExtensionBridge(
             }
             for (const fn of inst.handlers.get("turn_end") ?? []) {
               try {
-                await fn({ type: "turn_end", message, toolResults: [] }, ctx);
+                await fn({ type: "turn_end", turnIndex: Math.max(0, state.turnIndex - 1), message, toolResults: [] }, ctx);
               } catch {
                 // Observational.
               }
@@ -1469,6 +1667,7 @@ export async function createPiExtensionBridge(
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
           const doc = await api.snapshot(PiExtensionEntriesDoc, api.conversationId, context);
           const state = await getOrCreateConversationState(api.conversationId, meta, doc);
+          state.runActive = false;
           const ctx = makeExtensionContext(state, meta);
           for (const inst of state.instances) {
             for (const fn of inst.handlers.get("agent_end") ?? []) {
@@ -1677,8 +1876,8 @@ export async function createPiExtensionBridge(
     overriddenToolNames,
     summary,
     listCommands: () => [...discoveredCommands.values()],
-    runCommand: async (conversationId, meta, name, args, _context) => {
-      const state = await getOrCreateConversationState(conversationId, meta, undefined);
+    runCommand: async (conversationId, meta, name, args, context) => {
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
       let command: RegisteredCommand | undefined;
       for (let i = state.instances.length - 1; i >= 0; i--) {
         const found = state.instances[i]!.commands.get(name);
@@ -1706,10 +1905,217 @@ export async function createPiExtensionBridge(
         reload: async () => {},
       };
       await command.handler(args, cmdCtx as never);
+      await persistDirtyEntries(state, undefined, context);
       return {
         handled: true,
         ...(notifications.length > 0 ? { output: notifications.join("\n") } : {}),
       };
+    },
+    emitInput: async (conversationId, meta, content, context) => {
+      if (scopedFactories.length === 0 || meta.piExtensionsEnabled === false) {
+        return { action: "continue" };
+      }
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      const ctx = makeExtensionContext(state, meta);
+      let text =
+        typeof content === "string"
+          ? content
+          : content
+              .filter((b): b is { type: "text"; text: string } => b.type === "text")
+              .map((b) => b.text)
+              .join("\n");
+      let images =
+        typeof content === "string"
+          ? undefined
+          : content.filter((b): b is { type: "image"; data: string; mimeType: string } => b.type === "image");
+      let transformed = false;
+
+      for (const inst of state.instances) {
+        for (const fn of inst.handlers.get("input") ?? []) {
+          try {
+            const res = (await fn(
+              {
+                type: "input",
+                text,
+                ...(images?.length ? { images } : {}),
+                source: "interactive",
+              },
+              ctx,
+            )) as
+              | {
+                  action?: "continue" | "transform" | "handled";
+                  text?: string;
+                  images?: Array<{ type: "image"; data: string; mimeType: string }>;
+                }
+              | undefined;
+            if (!res) continue;
+            if (res.action === "handled") {
+              await persistDirtyEntries(state, undefined, context);
+              return { action: "handled" };
+            }
+            if (res.action === "transform") {
+              if (typeof res.text === "string") text = res.text;
+              if (Array.isArray(res.images)) images = res.images;
+              transformed = true;
+            }
+          } catch {
+            // Keep existing content if extension input hook throws.
+          }
+        }
+      }
+      await persistDirtyEntries(state, undefined, context);
+      if (!transformed) return { action: "continue" };
+      if (images?.length) {
+        return { action: "transform", content: [{ type: "text", text }, ...images] };
+      }
+      return { action: "transform", content: text };
+    },
+    emitModelSelect: async (conversationId, meta, model, previousModel, source, context) => {
+      if (scopedFactories.length === 0 || meta.piExtensionsEnabled === false) return;
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      const prev = previousModel ?? state.currentModel;
+      if (model) state.currentModel = model;
+      const ctx = makeExtensionContext(state, meta, undefined, model);
+      for (const inst of state.instances) {
+        for (const fn of inst.handlers.get("model_select") ?? []) {
+          try {
+            await fn({ type: "model_select", model, previousModel: prev, source }, ctx);
+          } catch {
+            // Observational.
+          }
+        }
+      }
+      await persistDirtyEntries(state, undefined, context);
+    },
+    emitThinkingSelect: async (conversationId, meta, thinkingLevel, previousThinkingLevel, context) => {
+      if (scopedFactories.length === 0 || meta.piExtensionsEnabled === false) return;
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      const prev = previousThinkingLevel ?? state.currentThinking;
+      state.currentThinking = thinkingLevel;
+      const ctx = makeExtensionContext(state, meta);
+      for (const inst of state.instances) {
+        for (const fn of inst.handlers.get("thinking_level_select") ?? []) {
+          try {
+            await fn(
+              { type: "thinking_level_select", thinkingLevel, previousThinkingLevel: prev },
+              ctx,
+            );
+          } catch {
+            // Observational.
+          }
+        }
+      }
+      await persistDirtyEntries(state, undefined, context);
+    },
+    emitSessionCompact: async (conversationId, meta, outcome, context) => {
+      if (scopedFactories.length === 0 || meta.piExtensionsEnabled === false) return;
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      const ctx = makeExtensionContext(state, meta);
+      const eventName = outcome.ok ? "session_compact" : "session_compact_failed";
+      const payload = outcome.ok
+        ? { type: "session_compact", compactionEntry: { summary: outcome.summary ?? "" }, fromExtension: false }
+        : { type: "session_compact_failed", error: outcome.error };
+      for (const inst of state.instances) {
+        for (const fn of inst.handlers.get(eventName) ?? []) {
+          try {
+            await fn(payload, ctx);
+          } catch {
+            // Observational.
+          }
+        }
+      }
+      await persistDirtyEntries(state, undefined, context);
+    },
+    emitSessionBeforeFork: async (conversationId, meta, entryId, context) => {
+      if (scopedFactories.length === 0 || meta.piExtensionsEnabled === false) return { cancel: false };
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      const ctx = makeExtensionContext(state, meta);
+      for (const inst of state.instances) {
+        for (const fn of inst.handlers.get("session_before_fork") ?? []) {
+          try {
+            const res = (await fn({ type: "session_before_fork", entryId: String(entryId) }, ctx)) as
+              | { cancel?: boolean }
+              | undefined;
+            if (res?.cancel) {
+              await persistDirtyEntries(state, undefined, context);
+              return { cancel: true };
+            }
+          } catch {
+            // Non-fatal.
+          }
+        }
+      }
+      await persistDirtyEntries(state, undefined, context);
+      return { cancel: false };
+    },
+    emitSessionTree: async (conversationId, meta, entryId, context) => {
+      if (scopedFactories.length === 0 || meta.piExtensionsEnabled === false) return;
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      const ctx = makeExtensionContext(state, meta);
+      for (const inst of state.instances) {
+        for (const fn of inst.handlers.get("session_tree") ?? []) {
+          try {
+            await fn({ type: "session_tree", newLeafId: String(entryId), oldLeafId: null }, ctx);
+          } catch {
+            // Observational.
+          }
+        }
+      }
+      await persistDirtyEntries(state, undefined, context);
+    },
+    emitUserBash: async (conversationId, meta, command, cwd, context) => {
+      if (scopedFactories.length === 0 || meta?.piExtensionsEnabled === false) {
+        return { handled: false, command };
+      }
+      const state =
+        conversationId !== undefined
+          ? await getOrCreateConversationState(conversationId, meta, undefined, context)
+          : undefined;
+      const instances = state?.instances ?? [];
+      if (instances.length === 0) return { handled: false, command };
+      const ctx = makeExtensionContext(state, meta);
+      let currentCommand = command;
+      for (const inst of instances) {
+        for (const fn of inst.handlers.get("user_bash") ?? []) {
+          try {
+            const res = (await fn(
+              { type: "user_bash", command: currentCommand, excludeFromContext: false, cwd },
+              ctx,
+            )) as { result?: { output?: string; exitCode?: number }; command?: string } | undefined;
+            if (res?.result) {
+              if (state) await persistDirtyEntries(state, undefined, context);
+              return {
+                handled: true,
+                exitCode: typeof res.result.exitCode === "number" ? res.result.exitCode : 0,
+                output: typeof res.result.output === "string" ? res.result.output : "",
+              };
+            }
+            if (typeof res?.command === "string") {
+              currentCommand = res.command;
+            }
+          } catch {
+            // Fall through to normal bash execution.
+          }
+        }
+      }
+      if (state) await persistDirtyEntries(state, undefined, context);
+      return { handled: false, command: currentCommand };
+    },
+    notifyRunAborted: async (conversationId, meta, context) => {
+      const state = convStates.get(conversationId);
+      if (!state) return;
+      state.runActive = false;
+      const ctx = makeExtensionContext(state, meta);
+      for (const inst of state.instances) {
+        for (const fn of inst.handlers.get("agent_end") ?? []) {
+          try {
+            await fn({ type: "agent_end", messages: [] }, ctx);
+          } catch {
+            // Observational.
+          }
+        }
+      }
+      await persistDirtyEntries(state, undefined, context);
     },
     evictConversation,
     close: async () => {

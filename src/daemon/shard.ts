@@ -621,7 +621,7 @@ export class DaemonShard {
     );
     let piBridge: PiExtensionBridge | undefined;
     if (shouldInitBridge) {
-      const { createPiExtensionBridge } = await import("./pi-extension-bridge.js");
+      const { createPiExtensionBridge, PiExtensionEntriesDoc } = await import("./pi-extension-bridge.js");
       piBridge = await createPiExtensionBridge({
         agentDir: options.agentDir,
         defaultCwd,
@@ -638,6 +638,10 @@ export class DaemonShard {
           if (!harnessRef) return;
           await harnessRef.commit(change, context);
         },
+        snapshotEntriesDoc: async (conversationId, context) => {
+          if (!harnessRef) return undefined;
+          return harnessRef.snapshot(PiExtensionEntriesDoc, conversationId, context);
+        },
         onConversationSubmit: async (conversationId, content, deliverAs) => {
           if (!harnessRef) return;
           const conv = await harnessRef.conversation(conversationId, BACKGROUND_CONTEXT);
@@ -646,6 +650,24 @@ export class DaemonShard {
             { type: "input", content, whenBusy: deliverAs ?? "followUp" },
             BACKGROUND_CONTEXT,
           );
+        },
+        onConfigureConversation: async (conversationId, patch) => {
+          if (!harnessRef) return;
+          const conv = await harnessRef.conversation(conversationId, BACKGROUND_CONTEXT);
+          if (!conv) return;
+          await conv.configure(
+            {
+              ...(patch.model ? { model: patch.model } : {}),
+              ...(patch.thinkingLevel ? { thinkingLevel: patch.thinkingLevel as never } : {}),
+            },
+            BACKGROUND_CONTEXT,
+          );
+        },
+        onCompactConversation: async (conversationId, instructions) => {
+          if (!harnessRef) return;
+          const conv = await harnessRef.conversation(conversationId, BACKGROUND_CONTEXT);
+          if (!conv) return;
+          await conv.compact(instructions, BACKGROUND_CONTEXT);
         },
       });
       models = piBridge.wrappedModels;
@@ -876,6 +898,27 @@ export class DaemonShard {
     this.#externalToDurable.set(externalId, conversation.id);
     this.#durableToExternal.set(conversation.id, externalId);
 
+    if (this.#piBridge && piExtensionsEnabled) {
+      const resolvedModelObj = modelRef ? this.#models.getModel?.(modelRef.provider, modelRef.modelId) : undefined;
+      await this.#piBridge.emitModelSelect(
+        conversation.id,
+        meta,
+        resolvedModelObj,
+        undefined,
+        "set",
+        BACKGROUND_CONTEXT,
+      );
+      if (thinking) {
+        await this.#piBridge.emitThinkingSelect(
+          conversation.id,
+          meta,
+          thinking,
+          undefined,
+          BACKGROUND_CONTEXT,
+        );
+      }
+    }
+
     const summary: DaemonConversationSummary = {
       id: externalId,
       shardId: this.shardId,
@@ -940,12 +983,34 @@ export class DaemonShard {
     };
   }
 
-  async submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string }> {
+  async submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string; handled?: boolean }> {
     const { conversation, meta } = await this.#resolveConversation(params.conversationId);
+    let submitContent = params.content;
+    if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+      const inputDecision = await this.#piBridge.emitInput(
+        conversation.id,
+        meta,
+        params.content,
+        BACKGROUND_CONTEXT,
+      );
+      if (inputDecision.action === "handled") {
+        this.#bridge.onSubmissionSettled({
+          conversationId: params.conversationId,
+          submissionId: 0,
+          status: "done",
+          text: "",
+          usage: { ...EMPTY_USAGE },
+        });
+        return { submissionId: 0, conversationId: params.conversationId, handled: true };
+      }
+      if (inputDecision.action === "transform") {
+        submitContent = inputDecision.content;
+      }
+    }
     const submission = await conversation.submit(
       {
         type: "input",
-        content: params.content as any,
+        content: submitContent as any,
         ...(params.requestId ? { requestId: params.requestId } : {}),
         ...(params.whenBusy ? { whenBusy: params.whenBusy } : {}),
         ...(params.whenIdle ? { whenIdle: params.whenIdle } : {}),
@@ -1052,15 +1117,23 @@ export class DaemonShard {
   }
 
   async abort(externalId: string): Promise<void> {
-    const { conversation } = await this.#resolveConversation(externalId);
+    const { conversation, meta } = await this.#resolveConversation(externalId);
     await conversation.abort(BACKGROUND_CONTEXT);
     this.#activeRuns.delete(externalId);
+    if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+      await this.#piBridge.notifyRunAborted(conversation.id, meta, BACKGROUND_CONTEXT).catch(() => undefined);
+    }
     const summary = await this.getConversationSummary(externalId);
     this.#bridge.onConversationUpdated({ ...summary, status: "stopped" });
   }
 
   async configure(params: DaemonConfigureParams): Promise<DaemonConversationSummary> {
     const { conversation, meta } = await this.#resolveConversation(params.conversationId);
+    const prevAgent = await conversation.agent(BACKGROUND_CONTEXT);
+    const prevModelObj = prevAgent.model
+      ? this.#models.getModel?.(prevAgent.model.provider, prevAgent.model.modelId)
+      : undefined;
+    const prevThinking = prevAgent.thinkingLevel;
     const nextFullCode = params.fullCodeMode ?? meta.fullCodeMode;
     const modelRef =
       params.model === null
@@ -1076,6 +1149,7 @@ export class DaemonShard {
         undefined,
         false,
         nextFullCode,
+        meta.piExtensionsEnabled !== false,
       );
       toolChange = { tools: resolved.tools, modelTools: resolved.modelTools };
     }
@@ -1103,19 +1177,83 @@ export class DaemonShard {
       }, BACKGROUND_CONTEXT);
     }
 
+    if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+      if (modelRef !== undefined) {
+        const nextModelObj = modelRef ? this.#models.getModel?.(modelRef.provider, modelRef.modelId) : undefined;
+        await this.#piBridge.emitModelSelect(
+          conversation.id,
+          meta,
+          nextModelObj,
+          prevModelObj,
+          "set",
+          BACKGROUND_CONTEXT,
+        );
+      }
+      if (params.thinking !== undefined) {
+        await this.#piBridge.emitThinkingSelect(
+          conversation.id,
+          meta,
+          params.thinking ?? "off",
+          prevThinking,
+          BACKGROUND_CONTEXT,
+        );
+      }
+    }
+
     const summary = await this.getConversationSummary(params.conversationId);
     this.#bridge.onConversationUpdated(summary);
     return summary;
   }
 
   async compact(externalId: string, instructions?: string): Promise<{ taskId: number }> {
-    const { conversation } = await this.#resolveConversation(externalId);
+    const { conversation, meta } = await this.#resolveConversation(externalId);
     const taskId = await conversation.compact(instructions, BACKGROUND_CONTEXT);
+    if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+      const bridge = this.#piBridge;
+      void this.#harness
+        .waitForTask(taskId, BACKGROUND_CONTEXT)
+        .then((settled) => {
+          const outcome = settled.state.outcome;
+          const ok = outcome.status === "completed";
+          return bridge.emitSessionCompact(
+            conversation.id,
+            meta,
+            ok
+              ? { ok: true }
+              : {
+                  ok: false,
+                  error: "error" in outcome && outcome.error ? outcome.error.message : outcome.status,
+                },
+            BACKGROUND_CONTEXT,
+          );
+        })
+        .catch((err) =>
+          bridge
+            .emitSessionCompact(
+              conversation.id,
+              meta,
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              BACKGROUND_CONTEXT,
+            )
+            .catch(() => undefined),
+        );
+    }
     return { taskId: Number(taskId) };
   }
 
   async fork(externalId: string, entryId: number, newId?: string, name?: string): Promise<DaemonConversationSummary> {
     const { conversation, meta } = await this.#resolveConversation(externalId);
+    if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+      const decision = await this.#piBridge.emitSessionBeforeFork(
+        conversation.id,
+        meta,
+        entryId,
+        BACKGROUND_CONTEXT,
+      );
+      if (decision.cancel) {
+        throw new Error("Fork cancelled by extension");
+      }
+    }
     const forkedExternalId = newId?.trim() || randomUUID().replaceAll("-", "");
     const now = Date.now();
     const forked = await conversation.fork(
@@ -1133,6 +1271,9 @@ export class DaemonShard {
     );
     this.#externalToDurable.set(forkedExternalId, forked.id);
     this.#durableToExternal.set(forked.id, forkedExternalId);
+    if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+      await this.#piBridge.emitSessionTree(conversation.id, meta, entryId, BACKGROUND_CONTEXT);
+    }
     const summary = await this.getConversationSummary(forkedExternalId);
     this.#bridge.onConversationUpdated(summary);
     return summary;
@@ -1201,6 +1342,25 @@ export class DaemonShard {
     params: DaemonBashExecParams,
     onOutput?: (stream: "stdout" | "stderr", chunk: string) => void,
   ): Promise<{ exitCode: number; output: string }> {
+    let effectiveCommand = params.command;
+    if (this.#piBridge && params.conversationId) {
+      try {
+        const { conversation, meta } = await this.#resolveConversation(params.conversationId);
+        const decision = await this.#piBridge.emitUserBash(
+          conversation.id,
+          meta,
+          effectiveCommand,
+          path.resolve(params.cwd),
+          BACKGROUND_CONTEXT,
+        );
+        if (decision.handled) {
+          return { exitCode: decision.exitCode, output: decision.output };
+        }
+        effectiveCommand = decision.command;
+      } catch {
+        // Conversation lookup failed or on another shard; run bash directly.
+      }
+    }
     const env = new NodeExecutionEnv({ cwd: path.resolve(params.cwd) });
     const controller = new AbortController();
     const timer = params.timeoutMs
@@ -1209,7 +1369,7 @@ export class DaemonShard {
     let combined = "";
     try {
       const res = await env.exec(
-        process.platform === "win32" ? ["cmd", "/c", params.command] : ["sh", "-c", params.command],
+        process.platform === "win32" ? ["cmd", "/c", effectiveCommand] : ["sh", "-c", effectiveCommand],
         {
           cwd: path.resolve(params.cwd),
           onOutput: (chunk, _ctx, info) => {
