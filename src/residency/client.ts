@@ -12,6 +12,7 @@ import { constrainChildToolSelection, readChildToolAllowlist } from "../core/chi
 import { resolveAgentCwd } from "../agents/manager.js";
 import { BUILT_IN_RUNNER_IDS, requireAgentRunner } from "../agents/runner-registry.js";
 import { assertWorktreePathSafe, isFabricWorktreePath } from "../agents/worktree-paths.js";
+import { isValidOvnfsCheckoutName, preserveOvnfsBranch, removeOvnfsWorktree } from "../agents/ovnfs-worktree.js";
 import { hasWorkerRecovery } from "../agents/worker-recovery.js";
 import { executeFile, processIsAlive, spawnDetached } from "../agents/transports/process-utils.js";
 import { readJsonlPage } from "../log-tail.js";
@@ -541,23 +542,43 @@ export class ResidencyClient {
     }
     if (metadata.handle.worktree) {
       const gitRoot = metadata.worktreeGitRoot ?? this.options.config.projectRoot;
-      const worktree = await registeredWorktree(gitRoot, metadata.handle.worktree);
-      assertWorktreePathSafe(gitRoot, worktree);
-      if (deleteBranch && metadata.handle.branch) {
-        const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktree, timeoutMs: 30_000 })).stdout.trim();
-        if (actualBranch !== metadata.handle.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
-      }
-      await executeFile(
-        "git",
-        ["worktree", "remove", "--force", worktree],
-        { cwd: gitRoot, timeoutMs: 60_000 },
-      );
-      if (deleteBranch && metadata.handle.branch) {
+      if (metadata.worktreeBackend === "ovnfs" && metadata.ovnfsName) {
+        const worktree = metadata.handle.worktree;
+        if (deleteBranch && metadata.handle.branch && fs.existsSync(path.join(worktree, ".git"))) {
+          const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktree, timeoutMs: 30_000 })).stdout.trim();
+          if (actualBranch !== metadata.handle.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
+        }
+        if (!deleteBranch && metadata.handle.branch) {
+          await preserveOvnfsBranch(gitRoot, worktree, metadata.handle.branch);
+        }
+        await removeOvnfsWorktree(metadata.ovnfsName, { force: true });
+        if (deleteBranch && metadata.handle.branch) {
+          const existing = await executeFile("git", ["branch", "--list", metadata.handle.branch], { cwd: gitRoot, timeoutMs: 30_000 })
+            .then((r) => r.stdout.trim(), () => "");
+          if (existing) {
+            await executeFile("git", ["branch", "-D", metadata.handle.branch], { cwd: gitRoot, timeoutMs: 30_000 });
+          }
+        }
+      } else {
+        const worktree = await registeredWorktree(gitRoot, metadata.handle.worktree);
+        const canonicalGitRoot = fs.existsSync(gitRoot) ? fs.realpathSync.native(gitRoot) : gitRoot;
+        assertWorktreePathSafe(canonicalGitRoot, worktree);
+        if (deleteBranch && metadata.handle.branch) {
+          const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktree, timeoutMs: 30_000 })).stdout.trim();
+          if (actualBranch !== metadata.handle.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
+        }
         await executeFile(
           "git",
-          ["branch", "-D", metadata.handle.branch],
-          { cwd: gitRoot, timeoutMs: 30_000 },
+          ["worktree", "remove", "--force", worktree],
+          { cwd: gitRoot, timeoutMs: 60_000 },
         );
+        if (deleteBranch && metadata.handle.branch) {
+          await executeFile(
+            "git",
+            ["branch", "-D", metadata.handle.branch],
+            { cwd: gitRoot, timeoutMs: 30_000 },
+          );
+        }
       }
     } else if (deleteBranch) {
       throw new Error(`Durable Fabric agent ${metadata.id} has no worktree branch to delete`);
@@ -689,12 +710,18 @@ export class ResidencyClient {
       typeof metadata.runDirectory !== "string" ||
       (metadata.worktreeGitRoot !== undefined && typeof metadata.worktreeGitRoot !== "string") ||
       (metadata.worktreeRoot !== undefined && typeof metadata.worktreeRoot !== "string") ||
+      (metadata.worktreeBackend !== undefined && metadata.worktreeBackend !== "git" && metadata.worktreeBackend !== "ovnfs") ||
+      (metadata.ovnfsName !== undefined && (typeof metadata.ovnfsName !== "string" || !isValidOvnfsCheckoutName(metadata.ovnfsName))) ||
       path.resolve(metadata.runDirectory) !==
         path.resolve(residencyRoot, "runs", id)
     ) {
       return undefined;
     }
-    if (metadata.handle.worktree && !isFabricWorktreePath(
+    const isOvnfs = metadata.worktreeBackend === "ovnfs";
+    if (isOvnfs && !metadata.ovnfsName) {
+      return undefined;
+    }
+    if (metadata.handle.worktree && !isOvnfs && !isFabricWorktreePath(
       metadata.handle.worktree, id,
       metadata.worktreeRoot === undefined ? undefined : metadata.worktreeGitRoot ?? this.options.config.projectRoot,
       metadata.worktreeRoot,
@@ -703,7 +730,7 @@ export class ResidencyClient {
     }
     if (
       metadata.handle.branch &&
-      (metadata.worktreeRoot === undefined
+      (metadata.worktreeRoot === undefined && !isOvnfs
         ? (!metadata.handle.branch.startsWith("pi-fabric/") || !metadata.handle.branch.endsWith(`-${id.slice(0, 8)}`))
         : (!metadata.handle.worktree || metadata.handle.branch.startsWith("-") || /[\x00-\x20]/.test(metadata.handle.branch)))
     ) {

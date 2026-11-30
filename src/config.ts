@@ -277,8 +277,8 @@ export interface FabricAgentConfig {
   sessionExportDir: string;
   /** Admission policy for the model a child process actually reports. */
   modelAdmission: FabricModelAdmission;
-  /** Managed worktree directory, branch template, and optional setup command. */
-  worktree?: { root?: string; branch?: string; setup?: string };
+  /** Managed worktree directory, branch template, setup command, and backend ("git" | "ovnfs" | "auto"). */
+  worktree?: { root?: string; branch?: string; setup?: string; backend?: "auto" | "git" | "ovnfs" };
   /** Child UI dialogs: "cancel" (absent) or "route" to the parent UI or a decision. */
   childQuestions?: "cancel" | "route";
   /** Routed child question deadline; absent means 10 minutes. */
@@ -1379,6 +1379,11 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         ...(typeof objectValue(agents.worktree).root === "string" ? { root: String(objectValue(agents.worktree).root) } : {}),
         ...(typeof objectValue(agents.worktree).branch === "string" ? { branch: String(objectValue(agents.worktree).branch) } : {}),
         ...(stringValue(objectValue(agents.worktree).setup) ? { setup: String(objectValue(agents.worktree).setup).trim() } : {}),
+        ...(objectValue(agents.worktree).backend === "auto" ||
+            objectValue(agents.worktree).backend === "git" ||
+            objectValue(agents.worktree).backend === "ovnfs"
+          ? { backend: objectValue(agents.worktree).backend as "auto" | "git" | "ovnfs" }
+          : {}),
       } } : {}),
       ...(agents.childQuestions === "route" ? { childQuestions: "route" as const } : {}),
       ...(agents.childQuestionTimeoutMs === undefined ? {} : {

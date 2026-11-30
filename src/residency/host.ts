@@ -751,7 +751,8 @@ class ResidentHost {
         const scope = launchScope(command.request.scope, command.request.inheritedScope);
         const runDirectory = this.agents.runDirectory(handle.id);
         if (!runDirectory) throw new Error(`Resident agent ${handle.id} has no run directory`);
-        const worktreeGitRoot = this.agents.worktreeGitRoot(handle.id);
+        const worktreeLease = this.agents.worktreeLease(handle.id);
+        const worktreeGitRoot = worktreeLease?.gitRoot ?? this.agents.worktreeGitRoot(handle.id);
         const metadata: ResidentAgentMetadata = {
           format: RESIDENT_HOST_FORMAT,
           rootId: this.config.rootId,
@@ -760,7 +761,11 @@ class ResidentHost {
           handle: { ...handle, residency: "durable" },
           ...(worktreeGitRoot ? {
             worktreeGitRoot,
-            ...(handle.worktree ? { worktreeRoot: path.relative(worktreeGitRoot, path.dirname(handle.worktree)).split(path.sep).join("/") } : {}),
+            ...(worktreeLease?.backend === "ovnfs" && worktreeLease.ovnfsName
+              ? { worktreeBackend: "ovnfs" as const, ovnfsName: worktreeLease.ovnfsName }
+              : handle.worktree
+                ? { worktreeRoot: path.relative(worktreeGitRoot, path.dirname(handle.worktree)).split(path.sep).join("/") }
+                : {}),
           } : {}),
           ...(command.runnerModule ? { runnerModule: command.runnerModule } : {}),
           ...(scope ? { scope } : {}),

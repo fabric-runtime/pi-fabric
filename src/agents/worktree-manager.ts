@@ -1,6 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { addCloneFirstWorktree, removeWorktree, worktreeRollbackError } from "./clone-first-worktree.js";
+import {
+  addOvnfsWorktree,
+  ovnfsCheckoutName,
+  preserveOvnfsBranch,
+  removeOvnfsWorktree,
+  resolveWorktreeBackend,
+  type ResolvedWorktreeBackend,
+  type WorktreeBackend,
+} from "./ovnfs-worktree.js";
 import { executeFile } from "./transports/process-utils.js";
 import { assertWorktreePathSafe, fabricWorktreePath } from "./worktree-paths.js";
 
@@ -12,6 +21,10 @@ export interface WorktreeLease {
   branch: string;
   /** Commit the worktree branch started from. */
   baseRef?: string;
+  /** Backend that created this worktree; absent in legacy leases means "git". */
+  backend?: ResolvedWorktreeBackend;
+  /** ovnfs checkout name when backend === "ovnfs". */
+  ovnfsName?: string;
 }
 
 /** Settlement snapshot of a generated worktree. */
@@ -72,7 +85,7 @@ export class WorktreeManager {
     cwd: string,
     name: string,
     preserveSourceSubdirectory = false,
-    options: { root?: string; branch?: string } = {},
+    options: { root?: string; branch?: string; backend?: WorktreeBackend } = {},
   ): Promise<WorktreeLease> {
     let gitRoot: string;
     let sourcePrefix = "";
@@ -99,21 +112,39 @@ export class WorktreeManager {
       throw new Error("Invalid agents.worktree.branch template (use {name}, {id}, {id8})");
     }
     await executeFile("git", ["check-ref-format", "--branch", branch], { cwd: gitRoot });
-    const worktreePath = fabricWorktreePath(gitRoot, id, options.root);
-    assertWorktreePathSafe(gitRoot, worktreePath);
-    await addCloneFirstWorktree({
-      gitRoot,
-      dest: worktreePath,
-      ...(options.root !== undefined ? { worktreeRoot: options.root } : {}),
-      branch: { flag: "-b", name: branch },
-      startPoint: "HEAD",
-    });
+    const backend = await resolveWorktreeBackend(options.backend);
+    let worktreePath: string;
+    let ovnfsName: string | undefined;
+    if (backend === "ovnfs") {
+      ovnfsName = ovnfsCheckoutName(id, name);
+      const created = await addOvnfsWorktree({
+        gitRoot,
+        checkoutName: ovnfsName,
+        branch,
+        startPoint: "HEAD",
+      });
+      worktreePath = created.path;
+    } else {
+      worktreePath = fabricWorktreePath(gitRoot, id, options.root);
+      assertWorktreePathSafe(gitRoot, worktreePath);
+      await addCloneFirstWorktree({
+        gitRoot,
+        dest: worktreePath,
+        ...(options.root !== undefined ? { worktreeRoot: options.root } : {}),
+        branch: { flag: "-b", name: branch },
+        startPoint: "HEAD",
+      });
+    }
     let canonicalWorktreePath: string;
     try {
       canonicalWorktreePath = fs.realpathSync(worktreePath);
     } catch (error) {
-      try { await removeWorktree(gitRoot, worktreePath, branch); }
-      catch (cleanupError) { throw worktreeRollbackError(gitRoot, worktreePath, branch, error, cleanupError); }
+      try {
+        if (backend === "ovnfs" && ovnfsName) await removeOvnfsWorktree(ovnfsName, { force: true });
+        else await removeWorktree(gitRoot, worktreePath, branch);
+      } catch (cleanupError) {
+        throw worktreeRollbackError(gitRoot, worktreePath, branch, error, cleanupError);
+      }
       throw error;
     }
     const baseRef = await executeFile("git", ["rev-parse", "HEAD"], { cwd: worktreePath, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })
@@ -135,7 +166,14 @@ export class WorktreeManager {
         // use the valid worktree root in that case.
       }
     }
-    const lease = { gitRoot, path: worktreePath, cwd: effectiveCwd, branch, ...(baseRef ? { baseRef } : {}) };
+    const lease: WorktreeLease = {
+      gitRoot,
+      path: worktreePath,
+      cwd: effectiveCwd,
+      branch,
+      ...(baseRef ? { baseRef } : {}),
+      ...(backend === "ovnfs" ? { backend, ...(ovnfsName ? { ovnfsName } : {}) } : {}),
+    };
     this.#leases.set(id, lease);
     return lease;
   }
@@ -205,6 +243,25 @@ export class WorktreeManager {
   async cleanup(id: string, deleteBranch = false): Promise<boolean> {
     const lease = this.#leases.get(id);
     if (!lease) return false;
+    if (lease.backend === "ovnfs" && lease.ovnfsName) {
+      if (deleteBranch && fs.existsSync(path.join(lease.path, ".git"))) {
+        const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })).stdout.trim();
+        if (actualBranch !== lease.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
+      }
+      if (!deleteBranch) {
+        await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef);
+      }
+      await removeOvnfsWorktree(lease.ovnfsName, { force: true });
+      if (deleteBranch) {
+        const existing = await executeFile("git", ["branch", "--list", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })
+          .then((r) => r.stdout.trim(), () => "");
+        if (existing) {
+          await executeFile("git", ["branch", "-D", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+        }
+      }
+      if (this.#leases.get(id) === lease) this.#leases.delete(id);
+      return true;
+    }
     assertWorktreePathSafe(lease.gitRoot, lease.path);
     if (deleteBranch && fs.existsSync(path.join(lease.path, ".git"))) {
       const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })).stdout.trim();

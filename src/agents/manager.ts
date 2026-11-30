@@ -2237,6 +2237,10 @@ export class AgentManager {
     return this.#worktrees.get(id)?.gitRoot;
   }
 
+  worktreeLease(id: string): ReturnType<WorktreeManager["get"]> {
+    return this.#worktrees.get(id);
+  }
+
   async claudeModels(refresh = false): Promise<ClaudeModelInfo[]> {
     const now = Date.now();
     if (!refresh && this.#claudeModelsCache && now - this.#claudeModelsCache.at < 60_000) {

@@ -185,8 +185,12 @@ export interface ResidentAgentMetadata {
   runDirectory: string;
   handle: AgentHandleInfo;
   worktreeGitRoot?: string;
-  /** Creation-time relative root; absent in legacy metadata. */
+  /** Creation-time relative root; absent in legacy metadata or ovnfs checkouts. */
   worktreeRoot?: string;
+  /** Backend used to create the worktree; absent in legacy metadata means "git". */
+  worktreeBackend?: "git" | "ovnfs";
+  /** ovnfs checkout name when worktreeBackend === "ovnfs". */
+  ovnfsName?: string;
   /** Imported again by a restarted host before it re-attaches hosted runs. */
   runnerModule?: string;
   /** The scope the durable child launched with (forwarded by the requesting session). */
