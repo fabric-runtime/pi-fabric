@@ -6,6 +6,7 @@ import {
   daemonExtensionBridge as extensionBridgeMachine,
   daemonIdleStep as idleMachine,
   daemonShardRouting as shardRoutingMachine,
+  daemonUiPromptStep as uiPromptMachine,
 } from "./generated/daemon.js";
 
 export const VERIFIED_DAEMON_MODES = ["auto", "always", "off"] as const;
@@ -22,6 +23,9 @@ export const VERIFIED_APPROVAL_EVENTS = ["Request", "Approve", "Deny", "Expire"]
 export const VERIFIED_APPROVAL_ACTIONS = ["Noop", "Park", "Allow", "Block"] as const;
 export const VERIFIED_IDLE_PHASES = ["Running", "IdleArmed", "Closing"] as const;
 export const VERIFIED_IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunStart", "RunEnd", "Tick", "Shutdown"] as const;
+export const VERIFIED_UI_PROMPT_PHASES = ["None", "Pending", "Resolved", "Cancelled"] as const;
+export const VERIFIED_UI_PROMPT_EVENTS = ["Request", "Answer", "Cancel", "ClientDisconnect", "Timeout"] as const;
+export const VERIFIED_UI_PROMPT_ACTIONS = ["Noop", "Dispatch", "Complete", "Abort"] as const;
 
 export type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
 export type VerifiedDaemonEnvOverride = (typeof VERIFIED_DAEMON_ENV_OVERRIDES)[number];
@@ -29,6 +33,8 @@ export type VerifiedExtensionBridgeDisposition = (typeof VERIFIED_EXTENSION_BRID
 export type VerifiedApprovalPhase = (typeof VERIFIED_APPROVAL_PHASES)[number];
 export type VerifiedApprovalAction = (typeof VERIFIED_APPROVAL_ACTIONS)[number];
 export type VerifiedIdlePhase = (typeof VERIFIED_IDLE_PHASES)[number];
+export type VerifiedUiPromptPhase = (typeof VERIFIED_UI_PROMPT_PHASES)[number];
+export type VerifiedUiPromptAction = (typeof VERIFIED_UI_PROMPT_ACTIONS)[number];
 
 const indexOf = <T extends string>(values: readonly T[], value: T, label: string): number => {
   const idx = values.indexOf(value);
@@ -291,5 +297,39 @@ export function stepDaemonIdle(
       idleSince: out.idleSince!,
     },
     shouldClose: flag(out.shouldClose, "shouldClose"),
+  };
+}
+
+export type VerifiedUiPromptEvent =
+  | { type: "Request"; hasInteractiveClient: boolean }
+  | { type: "Answer"; clientMatches: boolean }
+  | { type: "ClientDisconnect"; clientMatches: boolean }
+  | { type: "Cancel" | "Timeout" };
+
+export interface VerifiedUiPromptOutcome {
+  phase: VerifiedUiPromptPhase;
+  action: VerifiedUiPromptAction;
+}
+
+/** Authoritative compiled daemon <-> interactive TUI UI prompt lifecycle statechart step. */
+export function stepDaemonUiPrompt(
+  phase: VerifiedUiPromptPhase,
+  event: VerifiedUiPromptEvent,
+): VerifiedUiPromptOutcome {
+  const state = {
+    scalars: {
+      phase: indexOf(VERIFIED_UI_PROMPT_PHASES, phase, "ui prompt phase"),
+      action: 0,
+    },
+    maps: {},
+  };
+  const next = uiPromptMachine.step({}, state, {
+    event: indexOf(VERIFIED_UI_PROMPT_EVENTS, event.type, "ui prompt event"),
+    hasInteractiveClient: bit(event.type === "Request" && event.hasInteractiveClient),
+    clientMatches: bit((event.type === "Answer" || event.type === "ClientDisconnect") && event.clientMatches),
+  }).scalars;
+  return {
+    phase: nameOf(VERIFIED_UI_PROMPT_PHASES, next.phase, "ui prompt phase"),
+    action: nameOf(VERIFIED_UI_PROMPT_ACTIONS, next.action, "ui prompt action"),
   };
 }

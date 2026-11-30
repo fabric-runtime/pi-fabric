@@ -23,8 +23,13 @@ import type { ConversationView, LiveState, UsageState } from "@earendil-works/pi
 import { FabricDaemonClient } from "../daemon/client.js";
 import type {
   DaemonConversationSummary,
+  DaemonMarkdownMessageType,
   DaemonPendingApproval,
+  DaemonShortcutInfo,
   DaemonStatusSnapshot,
+  DaemonUiEffect,
+  DaemonUiPromptRequest,
+  DaemonUiStateSnapshot,
 } from "../daemon/protocol.js";
 import type { FabricThinking } from "../thinking.js";
 import { buildPromptContent, type ParsedFabricCliArgs } from "./args.js";
@@ -209,19 +214,51 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   let showThinking = false;
   let expandTools = false;
   let systemNotice: string | undefined;
+  let systemNoticeLevel: "info" | "warning" | "error" = "warning";
   let activeOverlay: OverlayHandle | undefined;
+  let activeOverlayCancel: (() => void) | undefined;
+  let activeUiPromptId: string | undefined;
   let activeWatch: { stop(): Promise<void> } | undefined;
   let closed = false;
   let lastCtrlC = 0;
+
+  // Live bridged Pi extension UI state (synced over daemon IPC).
+  const extStatuses = new Map<string, string>();
+  const extWidgets = new Map<string, { lines: string[]; placement: "aboveEditor" | "belowEditor" }>();
+  let extWorkingMessage: string | undefined;
+  let extWorkingVisible = true;
+  let extHiddenThinkingLabel: string | undefined;
+
+  const [bridgedCommandsRes, bridgedShortcutsRes, markdownCapsRes] = await Promise.all([
+    client.listCommands().catch(() => ({ commands: [] })),
+    client.listShortcuts().catch(() => ({ shortcuts: [] })),
+    client.markdownCapabilities().catch(() => ({ hasTransformers: false })),
+  ]);
+  const bridgedShortcuts: DaemonShortcutInfo[] = bridgedShortcutsRes.shortcuts ?? [];
+  const hasMarkdownTransformers = markdownCapsRes.hasTransformers === true;
+  const builtinCmdNames = new Set(SLASH_COMMANDS.map((c) => c.name));
+  const allSlashCommands: SlashCommand[] = [
+    ...SLASH_COMMANDS,
+    ...(bridgedCommandsRes.commands ?? [])
+      .filter((c) => !builtinCmdNames.has(c.name))
+      .map((c) => ({
+        name: c.name,
+        description: c.description ?? "Extension command",
+      })),
+  ];
+  const markdownCache = new Map<string, string>();
+  const pendingMarkdownKeys = new Set<string>();
 
   const headerContainer = new Container();
   const transcriptContainer = new Container();
   const liveContainer = new Container();
   const noticeContainer = new Container();
+  const aboveEditorWidgetContainer = new Container();
+  const belowEditorWidgetContainer = new Container();
   const footerContainer = new Container();
 
   const editor = new Editor(tui, theme.editor, { paddingX: 1, autocompleteMaxVisible: 8 });
-  editor.setAutocompleteProvider(new CombinedAutocompleteProvider(SLASH_COMMANDS, currentSummary.cwd));
+  editor.setAutocompleteProvider(new CombinedAutocompleteProvider(allSlashCommands, currentSummary.cwd));
 
   const loader = new Loader(tui, theme.accent, theme.muted, "Working...");
 
@@ -229,15 +266,65 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   tui.addChild(transcriptContainer);
   tui.addChild(liveContainer);
   tui.addChild(noticeContainer);
+  tui.addChild(aboveEditorWidgetContainer);
   tui.addChild(new Spacer(1));
   tui.addChild(editor);
+  tui.addChild(belowEditorWidgetContainer);
   tui.addChild(footerContainer);
   tui.setFocus(editor);
 
-  const setNotice = (message: string | undefined): void => {
+  const setNotice = (message: string | undefined, level: "info" | "warning" | "error" = "warning"): void => {
     systemNotice = message;
+    systemNoticeLevel = level;
     renderNotice();
     tui.requestRender();
+  };
+
+  const renderWidgets = (): void => {
+    aboveEditorWidgetContainer.clear();
+    belowEditorWidgetContainer.clear();
+    for (const widget of extWidgets.values()) {
+      const target = widget.placement === "belowEditor" ? belowEditorWidgetContainer : aboveEditorWidgetContainer;
+      for (const line of widget.lines) {
+        target.addChild(new Text(theme.muted(line), 1, 0));
+      }
+    }
+  };
+
+  const resolveMarkdownText = (
+    raw: string,
+    messageType: DaemonMarkdownMessageType,
+    messageId?: string,
+  ): string => {
+    if (!hasMarkdownTransformers || !raw) return raw;
+    const key = `${currentSummary.id}:${messageType}:${raw}`;
+    const cached = markdownCache.get(key);
+    if (cached !== undefined) return cached;
+    if (!pendingMarkdownKeys.has(key)) {
+      pendingMarkdownKeys.add(key);
+      void client
+        .transformMarkdown({
+          conversationId: currentSummary.id,
+          markdown: raw,
+          messageType,
+          ...(messageId ? { messageId } : {}),
+        })
+        .then((res) => {
+          pendingMarkdownKeys.delete(key);
+          if (markdownCache.size >= 512) {
+            const firstKey = markdownCache.keys().next().value;
+            if (firstKey !== undefined) markdownCache.delete(firstKey);
+          }
+          markdownCache.set(key, res.markdown);
+          if (res.markdown !== raw && !closed) {
+            renderTranscriptAndLive();
+          }
+        })
+        .catch(() => {
+          pendingMarkdownKeys.delete(key);
+        });
+    }
+    return raw;
   };
 
   const renderHeader = (): void => {
@@ -257,7 +344,13 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
     noticeContainer.clear();
     if (!systemNotice) return;
     noticeContainer.addChild(new Spacer(1));
-    noticeContainer.addChild(new Text(theme.warning(systemNotice), 1, 0));
+    const styled =
+      systemNoticeLevel === "error"
+        ? theme.error(systemNotice)
+        : systemNoticeLevel === "info"
+          ? theme.accent(systemNotice)
+          : theme.warning(systemNotice);
+    noticeContainer.addChild(new Text(styled, 1, 0));
   };
 
   const renderFooter = (): void => {
@@ -267,9 +360,11 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       totalIn > 0 || totalOut > 0
         ? `in ${formatTokens(totalIn)} / out ${formatTokens(totalOut)}${cost > 0 ? ` • $${cost.toFixed(4)}` : ""}`
         : "ready";
+    const statusChips = [...extStatuses.values()].filter(Boolean).join(" • ");
     const hints = "Enter send/steer • Alt+Enter follow-up • Esc abort • Ctrl+L model • Ctrl+O tools • Ctrl+T thinking • /agents";
+    const left = statusChips ? `${theme.dim(usagePart)}  ${theme.border("│")}  ${theme.accent(statusChips)}` : theme.dim(usagePart);
     footerContainer.addChild(
-      new Text(`${theme.dim(usagePart)}  ${theme.border("│")}  ${theme.dim(hints)}`, 1, 0),
+      new Text(`${left}  ${theme.border("│")}  ${theme.dim(hints)}`, 1, 0),
     );
   };
 
@@ -307,23 +402,30 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
         if (msg.role === "user") {
           const { text } = extractTextFromContent(msg.content);
           if (!text.trim()) continue;
+          const display = resolveMarkdownText(text.trim(), "user", String(entry.id));
           transcriptContainer.addChild(new Spacer(1));
-          transcriptContainer.addChild(new Text(`${theme.userPrefix("›")} ${theme.bold(text.trim())}`, 1, 0));
+          transcriptContainer.addChild(new Text(`${theme.userPrefix("›")} ${theme.bold(display)}`, 1, 0));
         } else if (msg.role === "assistant") {
           const { text, thinking, toolCalls } = extractTextFromContent(msg.content);
           for (const call of toolCalls) {
             toolArgsById.set(call.id, { name: call.name, args: summarizeArgs(call.arguments) });
           }
-          if (showThinking && thinking.length > 0) {
-            transcriptContainer.addChild(new Spacer(1));
-            for (const block of thinking) {
-              const clipped = clipLines(block, expandTools ? 60 : 8);
-              transcriptContainer.addChild(new Text(theme.thinking(`thinking:\n${clipped.shown}`), 2, 0));
+          if (thinking.length > 0) {
+            if (showThinking) {
+              transcriptContainer.addChild(new Spacer(1));
+              for (const block of thinking) {
+                const transformed = resolveMarkdownText(block, "assistant-thinking", String(entry.id));
+                const clipped = clipLines(transformed, expandTools ? 60 : 8);
+                transcriptContainer.addChild(new Text(theme.thinking(`thinking:\n${clipped.shown}`), 2, 0));
+              }
+            } else if (extHiddenThinkingLabel) {
+              transcriptContainer.addChild(new Text(theme.dim(extHiddenThinkingLabel), 2, 0));
             }
           }
           if (text.trim()) {
+            const display = resolveMarkdownText(text.trim(), "assistant", String(entry.id));
             transcriptContainer.addChild(new Spacer(1));
-            transcriptContainer.addChild(new Markdown(text.trim(), 1, 0, theme.markdown));
+            transcriptContainer.addChild(new Markdown(display, 1, 0, theme.markdown));
           }
         } else if (msg.role === "toolResult") {
           const callMeta = msg.toolCallId ? toolArgsById.get(msg.toolCallId) : undefined;
@@ -381,14 +483,19 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
           );
         }
       }
-      loader.setMessage(
-        live.tools?.some((t) => t.status === "sleeping")
-          ? "Waiting for approval..."
-          : `Turn ${live.run.turns || 1} running (Esc to abort)...`,
-      );
-      loader.start();
-      liveContainer.addChild(new Spacer(1));
-      liveContainer.addChild(loader);
+      if (extWorkingVisible) {
+        loader.setMessage(
+          extWorkingMessage ??
+            (live.tools?.some((t) => t.status === "sleeping")
+              ? "Waiting for approval..."
+              : `Turn ${live.run.turns || 1} running (Esc to abort)...`),
+        );
+        loader.start();
+        liveContainer.addChild(new Spacer(1));
+        liveContainer.addChild(loader);
+      } else {
+        loader.stop();
+      }
     } else {
       loader.stop();
       if (live?.runFailure) {
@@ -408,13 +515,17 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
     tui.requestRender();
   };
 
-  const closeOverlay = (): void => {
+  const closeOverlay = (invokeCancel = false): void => {
+    const cancel = invokeCancel ? activeOverlayCancel : undefined;
+    activeOverlayCancel = undefined;
+    activeUiPromptId = undefined;
     if (activeOverlay) {
       activeOverlay.hide();
       activeOverlay = undefined;
     }
     tui.setFocus(editor);
     tui.requestRender();
+    cancel?.();
   };
 
   const showPicker = (
@@ -422,20 +533,167 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
     items: SelectItem[],
     onSelect: (item: SelectItem) => void | Promise<void>,
     subtitle = "↑↓ move • Enter select • Esc cancel",
+    onCancel?: () => void,
   ): void => {
-    closeOverlay();
+    closeOverlay(true);
     const list = new SelectList(items, Math.min(14, Math.max(4, items.length)), theme.selectList);
     list.onSelect = (item) => {
-      closeOverlay();
+      closeOverlay(false);
       void Promise.resolve(onSelect(item)).catch((err) => {
-        setNotice(`Error: ${err instanceof Error ? err.message : String(err)}`);
+        setNotice(`Error: ${err instanceof Error ? err.message : String(err)}`, "error");
       });
     };
-    list.onCancel = () => closeOverlay();
+    list.onCancel = () => closeOverlay(true);
     const panel = new OverlayPanel(theme, title, list, subtitle);
+    activeOverlayCancel = onCancel;
     activeOverlay = tui.showOverlay(panel, { anchor: "center", width: "80%", minWidth: 48 });
     tui.setFocus(panel);
     tui.requestRender();
+  };
+
+  const showTextPromptOverlay = (
+    title: string,
+    prefill: string,
+    subtitle: string,
+    onSubmit: (value: string) => void | Promise<void>,
+    onCancel?: () => void,
+  ): void => {
+    closeOverlay(true);
+    const promptEditor = new Editor(tui, theme.editor, { paddingX: 1, autocompleteMaxVisible: 4 });
+    if (prefill) promptEditor.setText(prefill);
+    promptEditor.onSubmit = (value) => {
+      closeOverlay(false);
+      void Promise.resolve(onSubmit(value)).catch((err) => {
+        setNotice(`Error: ${err instanceof Error ? err.message : String(err)}`, "error");
+      });
+    };
+    const panel = new OverlayPanel(theme, title, promptEditor, subtitle);
+    activeOverlayCancel = onCancel;
+    activeOverlay = tui.showOverlay(panel, { anchor: "center", width: "80%", minWidth: 48 });
+    tui.setFocus(promptEditor);
+    tui.requestRender();
+  };
+
+  const showUiPrompt = (prompt: DaemonUiPromptRequest): void => {
+    const cancelPrompt = () => {
+      void client.answerUiPrompt({ requestId: prompt.requestId, cancelled: true }).catch(() => undefined);
+    };
+    if (prompt.kind === "select") {
+      const items = (prompt.options ?? []).map((opt) => ({ value: opt, label: opt }));
+      if (items.length === 0) {
+        cancelPrompt();
+        return;
+      }
+      showPicker(
+        prompt.title,
+        items,
+        async (item) => {
+          await client.answerUiPrompt({ requestId: prompt.requestId, value: item.value });
+        },
+        "↑↓ move • Enter select • Esc cancel",
+        cancelPrompt,
+      );
+      activeUiPromptId = prompt.requestId;
+      return;
+    }
+    if (prompt.kind === "confirm") {
+      showPicker(
+        prompt.title,
+        [
+          { value: "yes", label: "Yes" },
+          { value: "no", label: "No" },
+        ],
+        async (item) => {
+          await client.answerUiPrompt({ requestId: prompt.requestId, confirmed: item.value === "yes" });
+        },
+        prompt.message ?? "↑↓ move • Enter confirm • Esc cancel",
+        cancelPrompt,
+      );
+      activeUiPromptId = prompt.requestId;
+      return;
+    }
+    const subtitle =
+      prompt.kind === "editor"
+        ? "Enter submit • Shift+Enter newline • Esc cancel"
+        : prompt.placeholder
+          ? `${prompt.placeholder} • Enter submit • Esc cancel`
+          : "Enter submit • Esc cancel";
+    showTextPromptOverlay(
+      prompt.title,
+      prompt.prefill ?? "",
+      subtitle,
+      async (value) => {
+        await client.answerUiPrompt({ requestId: prompt.requestId, value });
+      },
+      cancelPrompt,
+    );
+    activeUiPromptId = prompt.requestId;
+  };
+
+  const applyUiStateSnapshot = (state: DaemonUiStateSnapshot): void => {
+    extStatuses.clear();
+    for (const [k, v] of Object.entries(state.statuses)) extStatuses.set(k, v);
+    extWidgets.clear();
+    for (const [k, v] of Object.entries(state.widgets)) extWidgets.set(k, v);
+    extWorkingMessage = state.workingMessage;
+    extWorkingVisible = state.workingVisible;
+    extHiddenThinkingLabel = state.hiddenThinkingLabel;
+    expandTools = state.toolsExpanded;
+    if (state.title && process.stdout.isTTY) {
+      process.stdout.write(`\x1b]0;${state.title.replace(/[\x07\x1b]/g, "")}\x07`);
+    }
+    renderWidgets();
+    renderFooter();
+    tui.requestRender();
+  };
+
+  const applyUiEffect = (effect: DaemonUiEffect): void => {
+    switch (effect.op) {
+      case "notify":
+        setNotice(effect.message, effect.level ?? "info");
+        return;
+      case "set_status":
+        if (effect.text === undefined) extStatuses.delete(effect.key);
+        else extStatuses.set(effect.key, effect.text);
+        renderFooter();
+        tui.requestRender();
+        return;
+      case "set_widget":
+        if (effect.lines === undefined) extWidgets.delete(effect.key);
+        else extWidgets.set(effect.key, { lines: effect.lines, placement: effect.placement ?? "aboveEditor" });
+        renderWidgets();
+        tui.requestRender();
+        return;
+      case "set_working_message":
+        extWorkingMessage = effect.message;
+        renderTranscriptAndLive();
+        return;
+      case "set_working_visible":
+        extWorkingVisible = effect.visible;
+        renderTranscriptAndLive();
+        return;
+      case "set_hidden_thinking_label":
+        extHiddenThinkingLabel = effect.label;
+        renderTranscriptAndLive();
+        return;
+      case "set_title":
+        if (process.stdout.isTTY) {
+          process.stdout.write(`\x1b]0;${effect.title.replace(/[\x07\x1b]/g, "")}\x07`);
+        }
+        return;
+      case "set_editor_text":
+        editor.setText(effect.text);
+        tui.requestRender();
+        return;
+      case "paste_to_editor":
+        editor.setText(`${editor.getText()}${effect.text}`);
+        tui.requestRender();
+        return;
+      case "set_tools_expanded":
+        expandTools = effect.expanded;
+        renderTranscriptAndLive();
+        return;
+    }
   };
 
   const showApprovalPrompt = (approval: DaemonPendingApproval): void => {
@@ -469,10 +727,16 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
     currentSummary = next;
     currentView = undefined;
     olderEntries = [];
-    editor.setAutocompleteProvider(new CombinedAutocompleteProvider(SLASH_COMMANDS, currentSummary.cwd));
+    extStatuses.clear();
+    extWidgets.clear();
+    extWorkingMessage = undefined;
+    extWorkingVisible = true;
+    extHiddenThinkingLabel = undefined;
+    renderWidgets();
+    editor.setAutocompleteProvider(new CombinedAutocompleteProvider(allSlashCommands, currentSummary.cwd));
 
     activeWatch = await client.watch(
-      { conversationId: currentSummary.id, window: { min: 40, max: 100 } },
+      { conversationId: currentSummary.id, window: { min: 40, max: 100 }, interactiveUi: true },
       {
         onSnapshot: (value) => {
           currentView = value as ConversationView;
@@ -485,6 +749,21 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
         },
         onApprovalRequest: (approval) => {
           showApprovalPrompt(approval);
+        },
+        onUiState: (state) => {
+          applyUiStateSnapshot(state);
+        },
+        onUiEffect: (effect) => {
+          applyUiEffect(effect);
+        },
+        onUiPromptRequest: (prompt) => {
+          showUiPrompt(prompt);
+        },
+        onUiPromptCancelled: (requestId) => {
+          if (activeUiPromptId === requestId) {
+            closeOverlay(false);
+            setNotice("Prompt cancelled.", "info");
+          }
         },
         onSubmissionSettled: () => {
           void client
@@ -550,6 +829,13 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
         return;
 
       case "new": {
+        const sw = await client
+          .beforeSwitch({ conversationId: currentSummary.id, reason: "new" })
+          .catch(() => ({ cancel: false }));
+        if (sw.cancel) {
+          setNotice("Session switch cancelled by extension.");
+          return;
+        }
         const created = await client.createConversation({
           kind: "session",
           cwd: currentSummary.cwd,
@@ -566,6 +852,17 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       case "resume": {
         if (arg) {
           const target = await client.getConversation(arg);
+          const sw = await client
+            .beforeSwitch({
+              conversationId: currentSummary.id,
+              reason: "resume",
+              targetConversationId: target.id,
+            })
+            .catch(() => ({ cancel: false }));
+          if (sw.cancel) {
+            setNotice("Session switch cancelled by extension.");
+            return;
+          }
           await attachConversation(target);
           setNotice(`Attached to ${target.name} (${target.id.slice(0, 10)})`);
           return;
@@ -584,6 +881,17 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
           })),
           async (selected) => {
             const target = await client.getConversation(selected.value);
+            const sw = await client
+              .beforeSwitch({
+                conversationId: currentSummary.id,
+                reason: "resume",
+                targetConversationId: target.id,
+              })
+              .catch(() => ({ cancel: false }));
+            if (sw.cancel) {
+              setNotice("Session switch cancelled by extension.");
+              return;
+            }
             await attachConversation(target);
           },
         );
@@ -828,7 +1136,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   tui.addInputListener((data) => {
     if (activeOverlay) {
       if (matchesKey(data, Key.escape)) {
-        closeOverlay();
+        closeOverlay(true);
         return { consume: true };
       }
       return undefined;
@@ -870,6 +1178,9 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
 
     if (matchesKey(data, Key.ctrl("o"))) {
       expandTools = !expandTools;
+      void client
+        .syncUiClientState({ conversationId: currentSummary.id, toolsExpanded: expandTools })
+        .catch(() => undefined);
       renderTranscriptAndLive();
       return { consume: true };
     }
@@ -895,6 +1206,24 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
         setNotice(`Error: ${error instanceof Error ? error.message : String(error)}`);
       });
       return { consume: true };
+    }
+
+    for (const sc of bridgedShortcuts) {
+      try {
+        if (matchesKey(data, sc.shortcut as never)) {
+          void client
+            .runShortcut({ conversationId: currentSummary.id, shortcut: sc.shortcut })
+            .then((res) => {
+              if (res.output) setNotice(res.output, "info");
+            })
+            .catch((error) => {
+              setNotice(`Shortcut error: ${error instanceof Error ? error.message : String(error)}`, "error");
+            });
+          return { consume: true };
+        }
+      } catch {
+        // Ignore unrecognized key specification from third-party extension.
+      }
     }
 
     return undefined;

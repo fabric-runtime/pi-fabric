@@ -2,10 +2,14 @@ import { DaemonShard } from "./shard.js";
 import type {
   DaemonAnswerApprovalParams,
   DaemonBashExecParams,
+  DaemonBeforeSwitchParams,
   DaemonConfigureParams,
   DaemonCreateConversationParams,
   DaemonEntriesParams,
   DaemonSubmitParams,
+  DaemonSyncUiClientStateParams,
+  DaemonTransformMarkdownParams,
+  DaemonUiPromptResult,
   DaemonWatchParams,
 } from "./protocol.js";
 
@@ -69,6 +73,9 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       stopAgent: (id) => callBridge("stopAgent", { id }),
       onConversationUpdated: (summary) => send({ type: "event", event: { kind: "conversation_updated", summary } }),
       onApprovalRequested: (approval) => send({ type: "event", event: { kind: "approval_requested", approval } }),
+      onUiEffect: (conversationId, effect) => send({ type: "event", event: { kind: "ui_effect", conversationId, effect } }),
+      requestUiPrompt: (conversationId, prompt) =>
+        callBridge<DaemonUiPromptResult>("requestUiPrompt", { conversationId, prompt }),
       onSubmissionSettled: (settled) => send({ type: "event", event: { kind: "submission_settled", ...settled } }),
     },
   });
@@ -131,6 +138,28 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
         const p = params as { conversationId: string; name: string; args?: string };
         return shard.runCommand(p.conversationId, p.name, p.args ?? "");
       }
+      case "shortcuts.list":
+        return shard.listShortcuts();
+      case "conversation.shortcut": {
+        const p = params as { conversationId: string; shortcut: string };
+        return shard.runShortcut(p.conversationId, p.shortcut);
+      }
+      case "resources.list":
+        return shard.listResources();
+      case "markdown.capabilities":
+        return { hasTransformers: shard.hasMarkdownTransformers() };
+      case "conversation.transformMarkdown":
+        return { markdown: await shard.transformMarkdown(params as DaemonTransformMarkdownParams) };
+      case "conversation.beforeSwitch":
+        return shard.beforeSwitch(params as DaemonBeforeSwitchParams);
+      case "conversation.setInteractiveUi": {
+        const p = params as { conversationId: string; active: boolean };
+        shard.setInteractiveUi(p.conversationId, p.active === true);
+        return { ok: true };
+      }
+      case "conversation.syncUiState":
+        await shard.syncUiClientState(params as DaemonSyncUiClientStateParams);
+        return { ok: true };
       case "close":
         await shard.close();
         setImmediate(() => process.exit(0));

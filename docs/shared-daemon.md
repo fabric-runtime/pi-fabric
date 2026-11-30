@@ -194,31 +194,42 @@ verified `daemonExtensionBridge` policy kernel:
    `after_provider_response`, `provider_stream_event`) load **once per shard**
    into the shared `ModelRuntime` (0 per-conversation closures) and remain
    available even for `extensions: false` child runs.
-3. **Runtime, tool, & decisions extensions (`BridgeScoped`)**: Legacy Pi
+3. **Runtime, tool, markdown, UI RPC, & decisions extensions (`BridgeScoped`)**: Legacy Pi
    extensions registering custom tools or overriding built-in coding tools (e.g.
-   anchor-aware `read`), hooking `agent_start`/`agent_end`/`agent_settled`,
-   `turn_start`/`turn_end`, `message_start`/`message_update`/`message_end`,
-   `tool_call`, `tool_result`, `tool_execution_start`/`end`, `context`,
+   anchor-aware `read`), registering markdown transformers
+   (`pi.registerMarkdownTransformer`), keyboard shortcuts
+   (`pi.registerShortcut`), slash commands (`pi.registerCommand` with TUI
+   autocomplete), hooking **38 of 41** Pi `ExtensionAPI` events
+   (`agent_start`/`agent_end`/`agent_settled`, `turn_start`/`turn_end`,
+   `message_start`/`message_update`/`message_end`, `tool_call`, `tool_result`,
+   `tool_execution_start`/`update`/`end`, `context`/`context_with_system`,
    `before_agent_start`, `agent_before_settle`, `input`, `user_bash`,
    `model_select`, `thinking_level_select`, `session_before_compact` /
    `session_compact` / `session_compact_failed`, `session_before_fork` /
-   `session_tree`, `pi.appendEntry` (persisted in SQLite WAL via
-   `PiExtensionEntriesDoc`), `pi.registerCommand` (forwarded over daemon RPC
-   from the `pi-fabric` TUI), or `pi.events` (`pi-fabric:decisions:capability:v1`
-   / `request:v1` / `changed:v1` / `answer:v1`) load their module **once per
-   shard** and instantiate an isolated, LRU-evicted closure per active
-   conversation — so concurrent agents never corrupt each other's closure state.
-   Conversations created with `piExtensionsEnabled: false` automatically exclude
-   bridged tools/hooks/wraps via `pi-durable` extension selection.
+   `session_before_tree` / `session_tree`, `session_before_switch`,
+   `session_info_changed`, `ui_prompt_start`/`ui_prompt_end`,
+   `resources_discover`), persisting state via `pi.appendEntry` (durable in
+   SQLite WAL via `PiExtensionEntriesDoc`), emitting `ctx.ui.*` effects &
+   blocking dialogs (`notify`, `setStatus`, `setWidget`, `setWorkingMessage`,
+   `setTitle`, `setEditorText`, `select`, `confirm`, `input`, `editor`) to
+   attached interactive `pi-fabric` TUI clients over daemon RPC (failing closed
+   automatically on headless runs), or using `pi.events`
+   (`pi-fabric:decisions:capability:v1` / `request:v1` / `changed:v1` /
+   `answer:v1`) load their module **once per shard** and instantiate an
+   isolated, LRU-evicted closure per active conversation — so concurrent agents
+   never corrupt each other's closure state. Conversations created with
+   `piExtensionsEnabled: false` automatically exclude bridged tools/hooks/wraps
+   via `pi-durable` extension selection.
 4. **UI-only & fail-closed fallback (`SkipUiOnly` / `RequireIsolatedWorker`)**:
-   TUI-chrome-only extensions (`ctx.ui.custom`, shortcuts, renderers) skip
-   cleanly on headless child runs without blocking the shared daemon, while
-   interactive sessions requiring custom TUI renderers or any missing/unreadable
-   extension fail closed to the isolated worker / `pi-fabric --compat-pi`.
+   In-process custom TUI component extensions (`ctx.ui.custom`, custom tool /
+   message / entry renderers, or Pi `InteractiveMode` internals) skip cleanly on
+   headless child runs without blocking the shared daemon, while interactive
+   sessions requiring custom TUI renderers or any missing/unreadable extension
+   fail closed to the isolated worker / `pi-fabric --compat-pi`.
 
 ## Verified policy kernels
 
-Six safety-critical daemon decisions and statecharts are formally proven with
+Seven safety-critical daemon decisions and statecharts are formally proven with
 `gdp-wired` in [`proofs/daemon.ts`](../proofs/daemon.ts) and executed directly
 from their compiled machines in [`src/verified/daemon.ts`](../src/verified/daemon.ts):
 
@@ -236,6 +247,9 @@ from their compiled machines in [`src/verified/daemon.ts`](../src/verified/daemo
   parking, nested pass-through, and terminal finality (`Approved`/`Denied`/`Expired`).
 - `daemonIdleStep`: busy protection (`clients > 0 || activeRuns > 0`), `idleExitMs == 0`
   disablement, deadline enforcement, underflow-free accounting, and terminal `Closing`.
+- `daemonUiPromptStep`: Daemon ↔ interactive TUI blocking UI prompt lifecycle
+  (headless fail-closed never parks, owner-only `Answer`, immediate `Abort` on
+  owner disconnect/cancel/timeout, and terminal `Resolved`/`Cancelled` finality).
 
 ## 2,000-agent scale benchmark
 

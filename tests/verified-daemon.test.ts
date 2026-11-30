@@ -19,6 +19,7 @@ import {
   decideSharedDaemonEligibility,
   stepDaemonApproval,
   stepDaemonIdle,
+  stepDaemonUiPrompt,
   type VerifiedIdleState,
 } from "../src/verified/daemon.js";
 
@@ -250,6 +251,49 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     const noExit = stepDaemonIdle(0, { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 }, { type: "Tick", now: 999_999 });
     expect(noExit.shouldClose).toBe(false);
     expect(noExit.next.phase).toBe("Running");
+  });
+
+  it("enforces interactive UI prompt statechart invariants (headless fail-closed, owner-only answer, disconnect abort, finality)", () => {
+    // Headless conversation (no interactive watcher) NEVER parks!
+    expect(stepDaemonUiPrompt("None", { type: "Request", hasInteractiveClient: false })).toEqual({
+      phase: "Cancelled",
+      action: "Abort",
+    });
+
+    // Interactive conversation dispatches to Pending.
+    expect(stepDaemonUiPrompt("None", { type: "Request", hasInteractiveClient: true })).toEqual({
+      phase: "Pending",
+      action: "Dispatch",
+    });
+
+    // Mismatched client cannot hijack Answer or ClientDisconnect.
+    expect(stepDaemonUiPrompt("Pending", { type: "Answer", clientMatches: false })).toEqual({
+      phase: "Pending",
+      action: "Noop",
+    });
+    expect(stepDaemonUiPrompt("Pending", { type: "ClientDisconnect", clientMatches: false })).toEqual({
+      phase: "Pending",
+      action: "Noop",
+    });
+
+    // Owner Answer resolves and terminal state rejects any further events.
+    const resolved = stepDaemonUiPrompt("Pending", { type: "Answer", clientMatches: true });
+    expect(resolved).toEqual({ phase: "Resolved", action: "Complete" });
+    expect(stepDaemonUiPrompt(resolved.phase, { type: "Cancel" })).toEqual({ phase: "Resolved", action: "Noop" });
+    expect(stepDaemonUiPrompt(resolved.phase, { type: "ClientDisconnect", clientMatches: true })).toEqual({
+      phase: "Resolved",
+      action: "Noop",
+    });
+
+    // Owner disconnect, Cancel, and Timeout all abort Pending to terminal Cancelled.
+    const disc = stepDaemonUiPrompt("Pending", { type: "ClientDisconnect", clientMatches: true });
+    expect(disc).toEqual({ phase: "Cancelled", action: "Abort" });
+    expect(stepDaemonUiPrompt(disc.phase, { type: "Answer", clientMatches: true })).toEqual({
+      phase: "Cancelled",
+      action: "Noop",
+    });
+    expect(stepDaemonUiPrompt("Pending", { type: "Timeout" })).toEqual({ phase: "Cancelled", action: "Abort" });
+    expect(stepDaemonUiPrompt("Pending", { type: "Cancel" })).toEqual({ phase: "Cancelled", action: "Abort" });
   });
 });
 

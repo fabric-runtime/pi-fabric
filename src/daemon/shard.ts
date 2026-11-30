@@ -37,16 +37,24 @@ import {
   DEFAULT_DAEMON_DOCUMENT_RETENTION_MS,
   type DaemonAnswerApprovalParams,
   type DaemonBashExecParams,
+  type DaemonBeforeSwitchParams,
   type DaemonCommandInfo,
   type DaemonConfigureParams,
   type DaemonConversationStatus,
   type DaemonConversationSummary,
   type DaemonCreateConversationParams,
+  type DaemonDiscoveredResources,
   type DaemonEntriesParams,
   type DaemonModelSummary,
   type DaemonPendingApproval,
   type DaemonShardStatus,
+  type DaemonShortcutInfo,
   type DaemonSubmitParams,
+  type DaemonSyncUiClientStateParams,
+  type DaemonTransformMarkdownParams,
+  type DaemonUiEffect,
+  type DaemonUiPromptRequest,
+  type DaemonUiPromptResult,
   type DaemonWatchParams,
 } from "./protocol.js";
 import {
@@ -73,6 +81,11 @@ export interface DaemonShardCoordinatorBridge {
   stopAgent(id: string): Promise<void>;
   onConversationUpdated(summary: DaemonConversationSummary): void;
   onApprovalRequested(approval: DaemonPendingApproval): void;
+  onUiEffect(conversationId: string, effect: DaemonUiEffect): void;
+  requestUiPrompt(
+    conversationId: string,
+    prompt: Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
+  ): Promise<DaemonUiPromptResult>;
   onSubmissionSettled(event: {
     conversationId: string;
     submissionId: number;
@@ -270,8 +283,9 @@ export class DaemonShard {
   readonly #toolsByName = new Map<string, ToolRegistration>();
   readonly #bridgedCustomTools: readonly string[];
   readonly #piBridge: PiExtensionBridge | undefined;
-  readonly #externalToDurable = new Map<string, ConversationId>();
-  readonly #durableToExternal = new Map<ConversationId, string>();
+  readonly #externalToDurable: Map<string, ConversationId>;
+  readonly #durableToExternal: Map<ConversationId, string>;
+  readonly #interactiveUiConversations: Set<string>;
   readonly #watches = new Map<string, { conversationId: string; watch: ConversationWatch }>();
   readonly #activeRuns = new Set<string>();
   readonly #meshStores = new Map<string, MeshStore>();
@@ -288,6 +302,9 @@ export class DaemonShard {
     bridge: DaemonShardCoordinatorBridge,
     toolsByName: Map<string, ToolRegistration>,
     piBridge: PiExtensionBridge | undefined,
+    externalToDurable: Map<string, ConversationId>,
+    durableToExternal: Map<ConversationId, string>,
+    interactiveUiConversations: Set<string>,
   ) {
     this.shardId = shardId;
     this.#harness = harness;
@@ -298,6 +315,9 @@ export class DaemonShard {
     this.#refreshModels = refreshModels;
     this.#bridge = bridge;
     this.#piBridge = piBridge;
+    this.#externalToDurable = externalToDurable;
+    this.#durableToExternal = durableToExternal;
+    this.#interactiveUiConversations = interactiveUiConversations;
     this.#bridgedCustomTools = piBridge?.customToolNames ?? [];
     for (const [name, tool] of toolsByName) this.#toolsByName.set(name, tool);
   }
@@ -585,10 +605,36 @@ export class DaemonShard {
       },
     };
 
+    const externalToDurable = new Map<string, ConversationId>();
+    const durableToExternal = new Map<ConversationId, string>();
+    const interactiveUiConversations = new Set<string>();
+    let harnessRef: Harness | undefined;
+    let piBridge: PiExtensionBridge | undefined;
+
     const registry = createRegistry();
     const codingExtensions = options.replaceCodingTools ? [] : createDaemonCodingExtensions();
     const policyExtension = createDaemonPolicyExtension({
-      onApprovalRequested: (approval) => options.bridge.onApprovalRequested(approval),
+      onApprovalRequested: (approval) => {
+        options.bridge.onApprovalRequested(approval);
+        const durableId = externalToDurable.get(approval.conversationId);
+        if (piBridge && durableId !== undefined && harnessRef) {
+          const h = harnessRef;
+          const b = piBridge;
+          void h
+            .snapshot(FabricMetaDoc, durableId, BACKGROUND_CONTEXT)
+            .then((raw) =>
+              b.emitUiPromptLifecycle(
+                durableId,
+                readFabricMeta(raw),
+                "start",
+                "confirm",
+                approval.toolName,
+                BACKGROUND_CONTEXT,
+              ),
+            )
+            .catch(() => undefined);
+        }
+      },
     });
     const fabricExtension = createFabricExtension({
       providers: {
@@ -611,7 +657,6 @@ export class DaemonShard {
       }
     }
 
-    let harnessRef: Harness | undefined;
     const shouldInitBridge = Boolean(
       options.loadPiExtensions === true ||
         options.piExtensionPaths?.length ||
@@ -619,7 +664,6 @@ export class DaemonShard {
         options.durableExtensionPaths?.length ||
         (!options.models && options.loadPiExtensions !== false),
     );
-    let piBridge: PiExtensionBridge | undefined;
     if (shouldInitBridge) {
       const { createPiExtensionBridge, PiExtensionEntriesDoc } = await import("./pi-extension-bridge.js");
       piBridge = await createPiExtensionBridge({
@@ -634,6 +678,55 @@ export class DaemonShard {
         ...(options.piExtensionFactories ? { piExtensionFactories: options.piExtensionFactories } : {}),
         ...(options.durableExtensionPaths ? { durableExtensionPaths: options.durableExtensionPaths } : {}),
         resolveDecisionStore,
+        hasInteractiveUi: (conversationId) => {
+          const extId = durableToExternal.get(conversationId);
+          return extId ? interactiveUiConversations.has(extId) : false;
+        },
+        onUiEffect: (conversationId, effect) => {
+          const extId = durableToExternal.get(conversationId);
+          if (extId) options.bridge.onUiEffect(extId, effect);
+        },
+        onUiPrompt: (conversationId, prompt) => {
+          const extId = durableToExternal.get(conversationId);
+          if (!extId) return Promise.resolve({ cancelled: true });
+          const { signal, ...wirePrompt } = prompt;
+          if (signal?.aborted) return Promise.resolve({ cancelled: true });
+          const reqPromise = options.bridge.requestUiPrompt(extId, wirePrompt);
+          if (!signal) return reqPromise;
+          return new Promise<DaemonUiPromptResult>((resolve) => {
+            const onAbort = () => resolve({ cancelled: true });
+            signal.addEventListener("abort", onAbort, { once: true });
+            void reqPromise.then(
+              (res) => {
+                signal.removeEventListener("abort", onAbort);
+                resolve(res);
+              },
+              () => {
+                signal.removeEventListener("abort", onAbort);
+                resolve({ cancelled: true });
+              },
+            );
+          });
+        },
+        getContextUsage: async (conversationId) => {
+          if (!harnessRef) return undefined;
+          const conv = await harnessRef.conversation(conversationId, BACKGROUND_CONTEXT);
+          if (!conv) return undefined;
+          const [agent, usage] = await Promise.all([
+            conv.agent(BACKGROUND_CONTEXT),
+            harnessRef.snapshot(UsageDoc, conversationId, BACKGROUND_CONTEXT),
+          ]);
+          const modelObj = agent.model ? models.getModel?.(agent.model.provider, agent.model.modelId) : undefined;
+          const cw = modelObj?.contextWindow ?? 0;
+          if (!cw) return undefined;
+          const total = summarizeUsage(usage);
+          const tokens = total.input + total.output + total.cacheRead;
+          return {
+            tokens,
+            contextWindow: cw,
+            percent: Math.min(100, (tokens / cw) * 100),
+          };
+        },
         commitTx: async (change, context) => {
           if (!harnessRef) return;
           await harnessRef.commit(change, context);
@@ -655,13 +748,25 @@ export class DaemonShard {
           if (!harnessRef) return;
           const conv = await harnessRef.conversation(conversationId, BACKGROUND_CONTEXT);
           if (!conv) return;
-          await conv.configure(
-            {
-              ...(patch.model ? { model: patch.model } : {}),
-              ...(patch.thinkingLevel ? { thinkingLevel: patch.thinkingLevel as never } : {}),
-            },
-            BACKGROUND_CONTEXT,
-          );
+          if (patch.model || patch.thinkingLevel) {
+            await conv.configure(
+              {
+                ...(patch.model ? { model: patch.model } : {}),
+                ...(patch.thinkingLevel ? { thinkingLevel: patch.thinkingLevel as never } : {}),
+              },
+              BACKGROUND_CONTEXT,
+            );
+          }
+          if (patch.name !== undefined) {
+            await conv.commit(async (tx) => {
+              const doc = await tx.doc(FabricMetaDoc, conversationId);
+              doc.name = patch.name!;
+            }, BACKGROUND_CONTEXT);
+            const meta = readFabricMeta(await harnessRef.snapshot(FabricMetaDoc, conversationId, BACKGROUND_CONTEXT));
+            if (meta && piBridge) {
+              await piBridge.emitSessionInfoChanged(conversationId, meta, patch.name, BACKGROUND_CONTEXT);
+            }
+          }
         },
         onCompactConversation: async (conversationId, instructions) => {
           if (!harnessRef) return;
@@ -721,6 +826,9 @@ export class DaemonShard {
       options.bridge,
       toolsByName,
       piBridge,
+      externalToDurable,
+      durableToExternal,
+      interactiveUiConversations,
     );
     for (const [k, v] of meshStores) shard.#meshStores.set(k, v);
     await shard.#rehydrateIndex();
@@ -1198,6 +1306,14 @@ export class DaemonShard {
           BACKGROUND_CONTEXT,
         );
       }
+      if (params.name !== undefined) {
+        await this.#piBridge.emitSessionInfoChanged(
+          conversation.id,
+          meta,
+          params.name,
+          BACKGROUND_CONTEXT,
+        );
+      }
     }
 
     const summary = await this.getConversationSummary(params.conversationId);
@@ -1252,6 +1368,15 @@ export class DaemonShard {
       );
       if (decision.cancel) {
         throw new Error("Fork cancelled by extension");
+      }
+      const treeDecision = await this.#piBridge.emitSessionBeforeTree(
+        conversation.id,
+        meta,
+        entryId,
+        BACKGROUND_CONTEXT,
+      );
+      if (treeDecision.cancel) {
+        throw new Error("Tree navigation cancelled by extension");
       }
     }
     const forkedExternalId = newId?.trim() || randomUUID().replaceAll("-", "");
@@ -1335,6 +1460,14 @@ export class DaemonShard {
       { allow: params.allow, ...(params.reason ? { reason: params.reason } : {}) },
       BACKGROUND_CONTEXT,
     );
+    if (this.#piBridge) {
+      const resolved = await this.#resolveConversation(params.conversationId).catch(() => undefined);
+      if (resolved) {
+        await this.#piBridge
+          .emitUiPromptLifecycle(resolved.conversation.id, resolved.meta, "end", "confirm", undefined, BACKGROUND_CONTEXT)
+          .catch(() => undefined);
+      }
+    }
     return result;
   }
 
@@ -1409,6 +1542,73 @@ export class DaemonShard {
     const { conversation, meta } = await this.#resolveConversation(externalId);
     if (meta.piExtensionsEnabled === false) return { handled: false };
     return this.#piBridge.runCommand(conversation.id, meta, name, args, BACKGROUND_CONTEXT);
+  }
+
+  listShortcuts(): DaemonShortcutInfo[] {
+    return this.#piBridge?.listShortcuts() ?? [];
+  }
+
+  async runShortcut(
+    externalId: string,
+    shortcut: string,
+  ): Promise<{ handled: boolean; output?: string }> {
+    if (!this.#piBridge) return { handled: false };
+    const { conversation, meta } = await this.#resolveConversation(externalId);
+    if (meta.piExtensionsEnabled === false) return { handled: false };
+    return this.#piBridge.runShortcut(conversation.id, meta, shortcut, BACKGROUND_CONTEXT);
+  }
+
+  listResources(): DaemonDiscoveredResources {
+    return this.#piBridge?.discoveredResources ?? { skillPaths: [], promptPaths: [], themePaths: [] };
+  }
+
+  hasMarkdownTransformers(): boolean {
+    return this.#piBridge?.hasMarkdownTransformers ?? false;
+  }
+
+  async transformMarkdown(params: DaemonTransformMarkdownParams): Promise<string> {
+    if (!this.#piBridge || !this.#piBridge.hasMarkdownTransformers) return params.markdown;
+    const { conversation, meta } = await this.#resolveConversation(params.conversationId);
+    if (meta.piExtensionsEnabled === false) return params.markdown;
+    return this.#piBridge.transformMarkdown(
+      conversation.id,
+      meta,
+      params.markdown,
+      params.messageType,
+      {
+        ...(params.messageId !== undefined ? { messageId: params.messageId } : {}),
+        ...(params.timestamp !== undefined ? { timestamp: params.timestamp } : {}),
+      },
+      BACKGROUND_CONTEXT,
+    );
+  }
+
+  async beforeSwitch(params: DaemonBeforeSwitchParams): Promise<{ cancel: boolean }> {
+    if (!this.#piBridge) return { cancel: false };
+    const { conversation, meta } = await this.#resolveConversation(params.conversationId);
+    if (meta.piExtensionsEnabled === false) return { cancel: false };
+    return this.#piBridge.emitSessionBeforeSwitch(
+      conversation.id,
+      meta,
+      params.reason,
+      params.targetConversationId,
+      BACKGROUND_CONTEXT,
+    );
+  }
+
+  setInteractiveUi(externalId: string, active: boolean): void {
+    if (active) this.#interactiveUiConversations.add(externalId);
+    else this.#interactiveUiConversations.delete(externalId);
+  }
+
+  async syncUiClientState(params: DaemonSyncUiClientStateParams): Promise<void> {
+    if (!this.#piBridge) return;
+    const resolved = await this.#resolveConversation(params.conversationId).catch(() => undefined);
+    if (!resolved) return;
+    this.#piBridge.updateClientUiState(resolved.conversation.id, {
+      ...(params.editorText !== undefined ? { editorText: params.editorText } : {}),
+      ...(params.toolsExpanded !== undefined ? { toolsExpanded: params.toolsExpanded } : {}),
+    });
   }
 
   getExtensionBridgeSummary() {

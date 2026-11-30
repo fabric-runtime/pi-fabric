@@ -220,6 +220,11 @@ async function runSinglePrompt(
           reason: "Non-interactive print mode cannot answer interactive tool approvals",
         });
       },
+      onUiEffect: (effect) => {
+        if (mode === "json") {
+          process.stdout.write(`${JSON.stringify({ kind: "ui_effect", conversationId: summary.id, effect })}\n`);
+        }
+      },
       onSubmissionSettled: (event) => {
         if (mode === "json") {
           process.stdout.write(`${JSON.stringify({ kind: "submission_settled", ...event })}\n`);
@@ -276,6 +281,13 @@ interface RpcCommand {
   key?: string;
   allow?: boolean;
   reason?: string;
+  requestId?: string;
+  cancelled?: boolean;
+  value?: string;
+  confirmed?: boolean;
+  name?: string;
+  args?: string;
+  shortcut?: string;
 }
 
 /**
@@ -360,6 +372,18 @@ async function runRpcLoop(client: FabricDaemonClient, parsed: ParsedFabricCliArg
         },
         onApprovalRequest: (approval: DaemonPendingApproval) => {
           emit({ type: "approval_request", approval });
+        },
+        onUiState: (state) => {
+          emit({ type: "ui_state", conversationId: summary.id, state });
+        },
+        onUiEffect: (effect) => {
+          emit({ type: "ui_effect", conversationId: summary.id, effect });
+        },
+        onUiPromptRequest: (prompt) => {
+          emit({ type: "ui_prompt_request", prompt });
+        },
+        onUiPromptCancelled: (requestId) => {
+          emit({ type: "ui_prompt_cancelled", conversationId: summary.id, requestId });
         },
         onSubmissionSettled: (event) => {
           lastPartialText = "";
@@ -500,6 +524,13 @@ async function runRpcLoop(client: FabricDaemonClient, parsed: ParsedFabricCliArg
             break;
           }
           case "new_session": {
+            const sw = await client
+              .beforeSwitch({ conversationId: summary.id, reason: "new" })
+              .catch(() => ({ cancel: false }));
+            if (sw.cancel) {
+              ok({ sessionId: summary.id, cancelled: true });
+              break;
+            }
             const created = await client.createConversation({
               kind: "session",
               cwd: summary.cwd,
@@ -518,7 +549,11 @@ async function runRpcLoop(client: FabricDaemonClient, parsed: ParsedFabricCliArg
             break;
           }
           case "bash": {
-            const result = await client.execBash({ cwd: summary.cwd, command: String(cmd.command ?? "") });
+            const result = await client.execBash({
+              cwd: summary.cwd,
+              command: String(cmd.command ?? ""),
+              conversationId: summary.id,
+            });
             ok(result);
             break;
           }
@@ -531,6 +566,43 @@ async function runRpcLoop(client: FabricDaemonClient, parsed: ParsedFabricCliArg
               ...(cmd.reason ? { reason: cmd.reason } : {}),
             });
             ok({ status: status.result });
+            break;
+          }
+          case "answer_ui_prompt": {
+            const res = await client.answerUiPrompt({
+              requestId: String(cmd.requestId ?? ""),
+              ...(cmd.cancelled !== undefined ? { cancelled: Boolean(cmd.cancelled) } : {}),
+              ...(cmd.value !== undefined ? { value: String(cmd.value) } : {}),
+              ...(cmd.confirmed !== undefined ? { confirmed: Boolean(cmd.confirmed) } : {}),
+            });
+            ok(res);
+            break;
+          }
+          case "list_commands": {
+            ok(await client.listCommands());
+            break;
+          }
+          case "run_command": {
+            ok(
+              await client.runCommand({
+                conversationId: cmd.conversationId ?? summary.id,
+                name: String(cmd.name ?? ""),
+                ...(cmd.args !== undefined ? { args: String(cmd.args) } : {}),
+              }),
+            );
+            break;
+          }
+          case "list_shortcuts": {
+            ok(await client.listShortcuts());
+            break;
+          }
+          case "run_shortcut": {
+            ok(
+              await client.runShortcut({
+                conversationId: cmd.conversationId ?? summary.id,
+                shortcut: String(cmd.shortcut ?? ""),
+              }),
+            );
             break;
           }
           default:

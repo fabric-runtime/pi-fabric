@@ -18,7 +18,7 @@
     "proofs/execution.ts": "cd8d6383501e0997a6a62d12ae131630ae345ad4c5e902427a70e78f8da979f3",
     "proofs/actor-name.ts": "777738fad15d31e9367d4290f6f4f8f3178a41adbedc4c889222ba317552d358",
     "proofs/prompt-guidance.ts": "dba83fcc37ae159fbd82187524142d87dc8bc99ad32505d7a5c1bc8fa0bb583c",
-    "proofs/daemon.ts": "1aee5ec802b1aebab6f56ce23025687cc0a9bc38bd0727a6ba01321996481cc6",
+    "proofs/daemon.ts": "b87515a1cf67e49366828a0524103a1d230197be5e6b238605e5f898fbad470a",
     "scripts/verified-kernels.ts": "c87071e9b8096f76435393c57f813a8c4ff0fa89bc39b1f18b15068defc50e10",
     "scripts/verified-kernel-pool.ts": "7869f607e4ff87ac219fe2b14df06887fbc56a43c783118e64387f477e5ead42",
     "scripts/verified-kernel-worker.ts": "d9a9a4a6e80d92f515ee4f8018193418d6937255688cf2f7e52953813bc65a4f"
@@ -52,8 +52,8 @@
     "src/verified/generated/actor-name.d.ts": "3e00439ecf058ab0b5469ada393dd6beaa93e421c1516f33bc20211034550543",
     "src/verified/generated/prompt-guidance.js": "0a3d7508cbfb03b2235aee54cdac1ffac39b429f9e3099041bfe5d1eeeac9f3d",
     "src/verified/generated/prompt-guidance.d.ts": "26066636a3f3477579673dfcac1521cbfea3206ce7ec80a378386c95111730f0",
-    "src/verified/generated/daemon.js": "b55562885f6bdc70108b354e43d15f8a6b6476196ef6880075998eab7ac80f49",
-    "src/verified/generated/daemon.d.ts": "bff683ffb7ea929de234d1e57b33e3de455ec10b58a73d7c985b28a05854d6de"
+    "src/verified/generated/daemon.js": "dfa0e78c7e442798957dd71f3da1c1102a956cb6b789af7d7b05e0769dba30e8",
+    "src/verified/generated/daemon.d.ts": "b17e46b3a38ab70a7956570a099dc0dbe0eb5cba0436aad2434da3a719989cf2"
   },
   "claims": {
     "policy": [
@@ -208,7 +208,8 @@
       "daemonExtensionBridge: ext_bridge_disabled_isolates_legacy: disabling the bridge forces legacy provider, tool, or hook extensions to fall back",
       "daemonExtensionBridge: ext_bridge_provider_only_shared: provider-only legacy extensions share once per shard when bridging is enabled",
       "daemonExtensionBridge: ext_bridge_runtime_scoped: legacy runtime-hook or custom-tool extensions use the per-conversation scoped bridge",
-      "daemonExtensionBridge: ext_bridge_fallback_exact: requiresFallback holds if and only if disposition is RequireIsolatedWorker"
+      "daemonExtensionBridge: ext_bridge_fallback_exact: requiresFallback holds if and only if disposition is RequireIsolatedWorker",
+      "daemonUiPromptStep: ui_prompt_headless_never_parks: Request from None without an interactive client immediately aborts to Cancelled; ui_prompt_interactive_dispatches: Request from None with an interactive client transitions to Pending with Dispatch; ui_prompt_answer_requires_owner: Answer moves Pending to Resolved with Complete iff clientMatches, and is a Noop otherwise; ui_prompt_owner_disconnect_aborts: ClientDisconnect moves Pending to Cancelled with Abort iff clientMatches; ui_prompt_cancel_aborts_pending: Cancel moves Pending to Cancelled with Abort and is a Noop otherwise; ui_prompt_timeout_aborts_pending: Timeout moves Pending to Cancelled with Abort and is a Noop otherwise; ui_prompt_terminal_final: once Resolved or Cancelled, no event changes phase or fires a non-Noop action"
     ]
   }
 }

@@ -5,6 +5,7 @@
 //   - daemonAuthGate: local IPC handshake, protocol version, and token enforcement
 //   - daemonApprovalStep: durable per-tool-call approval statechart
 //   - daemonIdleStep: coordinator idle-exit and client/run lifecycle statechart
+//   - daemonUiPromptStep: daemon <-> interactive TUI UI prompt lifecycle statechart
 //
 // Each law restates its requirement apart from the rule body. Broken variants
 // must be refuted with a concrete counterexample (stuck: 'sat').
@@ -25,6 +26,9 @@ export const APPROVAL_EVENTS = ["Request", "Approve", "Deny", "Expire"] as const
 export const APPROVAL_ACTIONS = ["Noop", "Park", "Allow", "Block"] as const;
 export const IDLE_PHASES = ["Running", "IdleArmed", "Closing"] as const;
 export const IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunStart", "RunEnd", "Tick", "Shutdown"] as const;
+export const UI_PROMPT_PHASES = ["None", "Pending", "Resolved", "Cancelled"] as const;
+export const UI_PROMPT_EVENTS = ["Request", "Answer", "Cancel", "ClientDisconnect", "Timeout"] as const;
+export const UI_PROMPT_ACTIONS = ["Noop", "Dispatch", "Complete", "Abort"] as const;
 
 const [MODE_AUTO, MODE_ALWAYS, MODE_OFF] = [0, 1, 2];
 const [ENV_NONE, ENV_AUTO, ENV_ALWAYS, ENV_OFF] = [0, 1, 2, 3];
@@ -32,6 +36,8 @@ const [EXT_NATIVE, EXT_PROVIDER_ONLY, EXT_BRIDGE_SCOPED, EXT_SKIP_UI, EXT_ISOLAT
 const [APP_NONE, APP_PENDING, APP_APPROVED, APP_DENIED, APP_EXPIRED] = [0, 1, 2, 3, 4];
 const [ACT_NOOP, ACT_PARK, ACT_ALLOW, ACT_BLOCK] = [0, 1, 2, 3];
 const [IDLE_RUNNING, IDLE_ARMED, IDLE_CLOSING] = [0, 1, 2];
+const [UIP_NONE, UIP_PENDING, UIP_RESOLVED, UIP_CANCELLED] = [0, 1, 2, 3];
+const [UIA_NOOP, UIA_DISPATCH, UIA_COMPLETE, UIA_ABORT] = [0, 1, 2, 3];
 
 export type DaemonBug =
   // Eligibility
@@ -74,7 +80,13 @@ export type DaemonBug =
   | "tick closes while busy"
   | "tick ignores idleExitMs zero"
   | "tick closes before deadline"
-  | "connect reopens closing";
+  | "connect reopens closing"
+  // UI prompt lifecycle statechart
+  | "ui prompt parks headless"
+  | "ui prompt wrong client answers"
+  | "ui prompt disconnect hangs"
+  | "ui prompt answer reopens cancelled"
+  | "ui prompt timeout ignored";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -239,6 +251,81 @@ export const idleChart = (bug?: DaemonBug) => {
     });
 };
 
+export const uiPromptChart = (bug?: DaemonBug) => {
+  const answerFrom =
+    bug === "ui prompt answer reopens cancelled"
+      ? (["Pending", "Cancelled"] as const)
+      : (["Pending"] as const);
+
+  return chart("daemon ui prompt gate")
+    .events(...UI_PROMPT_EVENTS)
+    .inputs({ hasInteractiveClient: bool, clientMatches: bool })
+    .outputs({ action: oneOf(...UI_PROMPT_ACTIONS).from("Noop") })
+    .states(
+      {
+        None: {},
+        Pending: {},
+        Resolved: { final: true },
+        Cancelled: { final: true },
+      },
+      { field: "phase" },
+    )
+    .on("Request", {
+      from: "None",
+      to: "Pending",
+      when: ({ hasInteractiveClient }) =>
+        bug === "ui prompt parks headless"
+          ? hasInteractiveClient.or(hasInteractiveClient.not())
+          : hasInteractiveClient,
+      set: () => ({ action: "Dispatch" as const }),
+    })
+    .on("Request", {
+      from: "None",
+      to: "Cancelled",
+      when: ({ hasInteractiveClient }) =>
+        bug === "ui prompt parks headless"
+          ? hasInteractiveClient.and(hasInteractiveClient.not())
+          : hasInteractiveClient.not(),
+      set: () => ({ action: "Abort" as const }),
+    })
+    .on("Answer", {
+      from: [...answerFrom],
+      to: "Resolved",
+      when: ({ clientMatches }) =>
+        bug === "ui prompt wrong client answers"
+          ? clientMatches.or(clientMatches.not())
+          : clientMatches,
+      set: () => ({ action: "Complete" as const }),
+    })
+    .on("Cancel", {
+      from: "Pending",
+      to: "Cancelled",
+      set: () => ({ action: "Abort" as const }),
+    })
+    .on("ClientDisconnect", {
+      from: "Pending",
+      to: "Cancelled",
+      when: ({ clientMatches }) =>
+        bug === "ui prompt disconnect hangs"
+          ? clientMatches.and(clientMatches.not())
+          : clientMatches,
+      set: () => ({ action: "Abort" as const }),
+    })
+    .on("Timeout", {
+      from: "Pending",
+      to: "Cancelled",
+      when: ({ clientMatches }) =>
+        bug === "ui prompt timeout ignored"
+          ? clientMatches.and(clientMatches.not())
+          : clientMatches.or(clientMatches.not()),
+      set: () => ({ action: "Abort" as const }),
+    })
+    .on("Request", {
+      from: ["Pending", "Resolved", "Cancelled"],
+      set: () => ({ action: "Noop" as const }),
+    });
+};
+
 export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
   // 1. Tier-1 vs Tier-2 routing eligibility decision.
   const eligibility = fun("shared daemon eligibility")
@@ -391,6 +478,11 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
   const idleC = idleChart(bug);
   const idleRule = idleC.rule;
   const onIdle = (name: (typeof IDLE_EVENTS)[number]) => ({ event }: any) => event.is(name);
+
+  // 7. Daemon <-> interactive TUI UI prompt lifecycle statechart.
+  const uiPromptC = uiPromptChart(bug);
+  const uiPromptRule = uiPromptC.rule;
+  const onUiPrompt = (name: (typeof UI_PROMPT_EVENTS)[number]) => ({ event }: any) => event.is(name);
 
   // 6. Per-extension bridge classification (native durable, provider-only shared, scoped bridge, skip UI-only, or isolated fallback).
   const extensionBridge = fun("daemon extension bridge")
@@ -872,6 +964,85 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         ),
       ],
     },
+    {
+      id: "daemonUiPromptStep",
+      rule: uiPromptRule,
+      chart: uiPromptC,
+      stepLaws: [
+        uiPromptRule.stepLaw(
+          "ui_prompt_headless_never_parks: Request from None without an interactive client immediately aborts to Cancelled",
+          (b, a) =>
+            all(b.phase.eq(UIP_NONE), b.hasInteractiveClient.not()).implies(
+              a.phase.eq(UIP_CANCELLED).and(a.action.eq(UIA_ABORT)),
+            ),
+          onUiPrompt("Request"),
+        ),
+        uiPromptRule.stepLaw(
+          "ui_prompt_interactive_dispatches: Request from None with an interactive client transitions to Pending with Dispatch",
+          (b, a) =>
+            all(b.phase.eq(UIP_NONE), b.hasInteractiveClient).implies(
+              a.phase.eq(UIP_PENDING).and(a.action.eq(UIA_DISPATCH)),
+            ),
+          onUiPrompt("Request"),
+        ),
+        uiPromptRule.stepLaw(
+          "ui_prompt_answer_requires_owner: Answer moves Pending to Resolved with Complete iff clientMatches, and is a Noop otherwise",
+          (b, a) =>
+            b.phase
+              .eq(UIP_PENDING)
+              .and(b.clientMatches)
+              .implies(a.phase.eq(UIP_RESOLVED).and(a.action.eq(UIA_COMPLETE)))
+              .and(
+                b.phase
+                  .ne(UIP_PENDING)
+                  .or(b.clientMatches.not())
+                  .implies(a.phase.eq(b.phase).and(a.action.eq(UIA_NOOP))),
+              ),
+          onUiPrompt("Answer"),
+        ),
+        uiPromptRule.stepLaw(
+          "ui_prompt_owner_disconnect_aborts: ClientDisconnect moves Pending to Cancelled with Abort iff clientMatches",
+          (b, a) =>
+            b.phase
+              .eq(UIP_PENDING)
+              .and(b.clientMatches)
+              .implies(a.phase.eq(UIP_CANCELLED).and(a.action.eq(UIA_ABORT)))
+              .and(
+                b.phase
+                  .ne(UIP_PENDING)
+                  .or(b.clientMatches.not())
+                  .implies(a.phase.eq(b.phase).and(a.action.eq(UIA_NOOP))),
+              ),
+          onUiPrompt("ClientDisconnect"),
+        ),
+        uiPromptRule.stepLaw(
+          "ui_prompt_cancel_aborts_pending: Cancel moves Pending to Cancelled with Abort and is a Noop otherwise",
+          (b, a) =>
+            b.phase
+              .eq(UIP_PENDING)
+              .implies(a.phase.eq(UIP_CANCELLED).and(a.action.eq(UIA_ABORT)))
+              .and(b.phase.ne(UIP_PENDING).implies(a.phase.eq(b.phase).and(a.action.eq(UIA_NOOP)))),
+          onUiPrompt("Cancel"),
+        ),
+        uiPromptRule.stepLaw(
+          "ui_prompt_timeout_aborts_pending: Timeout moves Pending to Cancelled with Abort and is a Noop otherwise",
+          (b, a) =>
+            b.phase
+              .eq(UIP_PENDING)
+              .implies(a.phase.eq(UIP_CANCELLED).and(a.action.eq(UIA_ABORT)))
+              .and(b.phase.ne(UIP_PENDING).implies(a.phase.eq(b.phase).and(a.action.eq(UIA_NOOP)))),
+          onUiPrompt("Timeout"),
+        ),
+        uiPromptRule.stepLaw(
+          "ui_prompt_terminal_final: once Resolved or Cancelled, no event changes phase or fires a non-Noop action",
+          (b, a) =>
+            b.phase
+              .eq(UIP_RESOLVED)
+              .or(b.phase.eq(UIP_CANCELLED))
+              .implies(a.phase.eq(b.phase).and(a.action.eq(UIA_NOOP))),
+        ),
+      ],
+    },
   ];
 };
 
@@ -911,4 +1082,9 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "tick ignores idleExitMs zero",
   "tick closes before deadline",
   "connect reopens closing",
+  "ui prompt parks headless",
+  "ui prompt wrong client answers",
+  "ui prompt disconnect hangs",
+  "ui prompt answer reopens cancelled",
+  "ui prompt timeout ignored",
 ];

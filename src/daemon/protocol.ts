@@ -191,6 +191,8 @@ export interface DaemonWatchParams {
   conversationId: string;
   subscriptionId?: string;
   window?: { from?: number; min?: number; max?: number };
+  /** True when the watcher is an interactive TUI client capable of rendering UI effects and answering blocking UI prompts. */
+  interactiveUi?: boolean;
 }
 
 export interface DaemonEntriesParams {
@@ -238,6 +240,96 @@ export interface DaemonRunCommandParams {
   args?: string;
 }
 
+export interface DaemonShortcutInfo {
+  shortcut: string;
+  description?: string;
+  source: string;
+}
+
+export interface DaemonRunShortcutParams {
+  conversationId: string;
+  shortcut: string;
+}
+
+export interface DaemonDiscoveredResources {
+  skillPaths: string[];
+  promptPaths: string[];
+  themePaths: string[];
+}
+
+export interface DaemonBeforeSwitchParams {
+  conversationId: string;
+  reason: "new" | "resume";
+  targetConversationId?: string;
+}
+
+export type DaemonMarkdownMessageType = "user" | "assistant" | "assistant-thinking";
+
+export interface DaemonTransformMarkdownParams {
+  conversationId: string;
+  markdown: string;
+  messageType: DaemonMarkdownMessageType;
+  messageId?: string;
+  timestamp?: string;
+}
+
+export type DaemonUiEffect =
+  | { op: "notify"; message: string; level?: "info" | "warning" | "error" }
+  | { op: "set_status"; key: string; text?: string }
+  | { op: "set_widget"; key: string; lines?: string[]; placement?: "aboveEditor" | "belowEditor" }
+  | { op: "set_working_message"; message?: string }
+  | { op: "set_working_visible"; visible: boolean }
+  | { op: "set_hidden_thinking_label"; label?: string }
+  | { op: "set_title"; title: string }
+  | { op: "set_editor_text"; text: string }
+  | { op: "paste_to_editor"; text: string }
+  | { op: "set_tools_expanded"; expanded: boolean };
+
+export interface DaemonUiStateSnapshot {
+  statuses: Record<string, string>;
+  widgets: Record<string, { lines: string[]; placement: "aboveEditor" | "belowEditor" }>;
+  workingMessage?: string;
+  workingVisible: boolean;
+  hiddenThinkingLabel?: string;
+  title?: string;
+  editorText?: string;
+  toolsExpanded: boolean;
+}
+
+export type DaemonUiPromptKind = "select" | "confirm" | "input" | "editor";
+
+export interface DaemonUiPromptRequest {
+  requestId: string;
+  conversationId: string;
+  kind: DaemonUiPromptKind;
+  title: string;
+  message?: string;
+  options?: string[];
+  placeholder?: string;
+  prefill?: string;
+  timeoutMs?: number;
+  requestedAt: number;
+}
+
+export interface DaemonAnswerUiPromptParams {
+  requestId: string;
+  cancelled?: boolean;
+  value?: string;
+  confirmed?: boolean;
+}
+
+export interface DaemonUiPromptResult {
+  cancelled: boolean;
+  value?: string;
+  confirmed?: boolean;
+}
+
+export interface DaemonSyncUiClientStateParams {
+  conversationId: string;
+  editorText?: string;
+  toolsExpanded?: boolean;
+}
+
 export interface DaemonPendingApproval {
   conversationId: string;
   taskId: number;
@@ -272,7 +364,11 @@ export interface DaemonRpcEvent {
     | { kind: "watch_end"; conversationId: string; reason: string; error?: string }
     | { kind: "approval_request"; approval: DaemonPendingApproval }
     | { kind: "submission_settled"; conversationId: string; submissionId: number; status: "done" | "unanswered"; reason?: string; answerEntryId?: number; text?: string; structured?: unknown; error?: string; usage?: AgentUsage }
-    | { kind: "bash_output"; stream: "stdout" | "stderr"; chunk: string };
+    | { kind: "bash_output"; stream: "stdout" | "stderr"; chunk: string }
+    | { kind: "ui_effect"; conversationId: string; effect: DaemonUiEffect }
+    | { kind: "ui_state"; conversationId: string; state: DaemonUiStateSnapshot }
+    | { kind: "ui_prompt_request"; prompt: DaemonUiPromptRequest }
+    | { kind: "ui_prompt_cancelled"; conversationId: string; requestId: string };
 }
 
 export type DaemonWireMessage = DaemonRpcRequest | DaemonRpcResponse | DaemonRpcEvent;

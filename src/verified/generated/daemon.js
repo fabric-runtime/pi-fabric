@@ -121,3 +121,32 @@ function step(params, state, input) {
 }
 return { init, step };
 })();
+
+export const daemonUiPromptStep = /* @__PURE__ */ (() => {
+// Generated from the machine daemon ui prompt gate. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {}, s = {};
+  return {scalars: {"phase": 0, "action": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"event": $n(input["event"], "input event"), "hasInteractiveClient": $n(input["hasInteractiveClient"], "input hasInteractiveClient"), "clientMatches": $n(input["clientMatches"], "input clientMatches")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  const flag0 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && (env["hasInteractiveClient"] === 1));
+  const flag1 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && (!(env["hasInteractiveClient"] === 1)));
+  const flag2 = ((env["event"] === 1) && (0 <= 0) && (s["phase"] === 1) && (env["clientMatches"] === 1));
+  const flag3 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] === 1));
+  const flag4 = ((env["event"] === 3) && (0 <= 0) && (s["phase"] === 1) && (env["clientMatches"] === 1));
+  const flag5 = ((env["event"] === 4) && (0 <= 0) && (s["phase"] === 1) && ((env["clientMatches"] === 1) || (!(env["clientMatches"] === 1))));
+  const flag6 = ((env["event"] === 0) && (0 <= 0) && (1 <= s["phase"]));
+  const flag7 = flag0;
+  const flag8 = (flag1 && (!flag0));
+  const flag9 = flag2;
+  const flag10 = flag3;
+  const flag11 = flag4;
+  const flag12 = flag5;
+  const flag13 = flag6;
+  if (!((env["event"] < 5) && (env["hasInteractiveClient"] <= 1) && (env["clientMatches"] <= 1))) throw new RangeError("daemon ui prompt gate: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "phase": (flag7 ? 1 : ((flag8 || flag10 || flag11 || flag12) ? 3 : (flag9 ? 2 : s["phase"]))), "action": (flag7 ? 1 : ((flag8 || flag10 || flag11 || flag12) ? 3 : (flag9 ? 2 : (flag13 ? 0 : 0))))};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();

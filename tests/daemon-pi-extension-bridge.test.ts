@@ -988,4 +988,357 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     expect(observed).toContain("before_fork:allow");
     expect(observed).toContain("session_tree");
   });
+
+  it("bridges remaining 7 events (tool_execution_update, session_before_tree, session_before_switch, session_info_changed, ui_prompt_start/end, resources_discover), shortcuts, markdown transformers, and getContextUsage", async () => {
+    const root = makeTempDir("pf-bridge-wall-");
+    const workDir = path.join(root, "work");
+    const agentDir = path.join(root, "agent");
+    const mdExtDir = path.join(root, "md-math-ext");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(mdExtDir, { recursive: true });
+
+    // Classifier test: an extension with ONLY registerMarkdownTransformer (like pi-math)
+    // is now classified as BridgeScoped (even in interactive mode!), NOT RequireIsolatedWorker!
+    fs.writeFileSync(
+      path.join(mdExtDir, "package.json"),
+      JSON.stringify({ name: "md-math-ext", pi: { extensions: ["./index.js"] } }),
+    );
+    fs.writeFileSync(
+      path.join(mdExtDir, "index.js"),
+      `export default function (pi) {
+        pi.registerMarkdownTransformer((md) => md.replaceAll("\\\\alpha", "α"));
+      }`,
+    );
+    fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: [mdExtDir] }));
+    clearExtensionClassifierCache();
+    const classifiedInteractive = discoverAndClassifyPiExtensions(workDir, agentDir, {
+      bridgeEnabled: true,
+      isInteractive: true,
+    });
+    expect(classifiedInteractive.requiresFallback).toBe(false);
+    expect(classifiedInteractive.scopedBridgePaths.some((p) => p.includes("md-math-ext"))).toBe(true);
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "m1", reasoning: false, contextWindow: 100_000 }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      () => fauxAssistantMessage([fauxToolCall("stream_tool", { label: "part" })], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("done with \\alpha"),
+    ]);
+
+    const observed: string[] = [];
+    let allowTree = false;
+    let allowSwitch = false;
+    let seenContextUsage: unknown;
+
+    const wallExt = (pi: any) => {
+      pi.on("resources_discover", () => ({
+        skillPaths: ["/ext/skills"],
+        promptPaths: ["/ext/prompts"],
+        themePaths: ["/ext/themes"],
+      }));
+      pi.on("tool_execution_update", (ev: any) => {
+        const text = ev.partialResult?.content?.[0]?.text ?? "";
+        observed.push(`tool_update:${ev.toolName}:${text}`);
+      });
+      pi.on("session_before_tree", () => {
+        observed.push(`before_tree:${allowTree ? "allow" : "cancel"}`);
+        return allowTree ? undefined : { cancel: true };
+      });
+      pi.on("session_before_switch", (ev: any) => {
+        observed.push(`before_switch:${ev.reason}:${allowSwitch ? "allow" : "cancel"}`);
+        return allowSwitch ? undefined : { cancel: true };
+      });
+      pi.on("session_info_changed", (ev: any) => {
+        observed.push(`info_changed:${ev.name ?? ""}`);
+      });
+      pi.registerTool({
+        name: "stream_tool",
+        label: "Stream Tool",
+        description: "Emits streaming onUpdate progress",
+        parameters: Type.Object({ label: Type.String() }),
+        execute: async (_id: string, params: { label: string }, _sig: AbortSignal, onUpdate: any, ctx: any) => {
+          onUpdate?.({ content: [{ type: "text", text: `${params.label}-1` }] });
+          onUpdate?.({ content: [{ type: "text", text: `${params.label}-2` }] });
+          seenContextUsage = ctx.getContextUsage();
+          return { content: [{ type: "text", text: "stream-done" }], details: {} };
+        },
+      });
+      pi.registerShortcut("ctrl+g", {
+        description: "Quick rename shortcut",
+        handler: async (ctx: any) => {
+          pi.setSessionName("shortcut-renamed");
+          ctx.ui.notify(`shortcut-fired:${pi.getSessionName()}`);
+        },
+      });
+      pi.registerMarkdownTransformer((md: string, ctx: { messageType?: string }) =>
+        ctx.messageType === "assistant" ? md.replaceAll("\\alpha", "α") : md,
+      );
+    };
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgewall1",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      defaultModel: () => ({ provider: "offline", modelId: "m1" }),
+      piExtensionFactories: [{ name: "wall-ext", factory: wallExt }],
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgewall1",
+    });
+    cleanups.push(() => client!.close());
+
+    // 1. resources_discover collected startup paths
+    const resources = await client!.listResources();
+    expect(resources.skillPaths).toContain("/ext/skills");
+    expect(resources.promptPaths).toContain("/ext/prompts");
+    expect(resources.themePaths).toContain("/ext/themes");
+
+    // 2. shortcuts.list & markdown.capabilities advertised
+    const { shortcuts } = await client!.listShortcuts();
+    expect(shortcuts.some((s) => s.shortcut === "ctrl+g")).toBe(true);
+    const mdCaps = await client!.markdownCapabilities();
+    expect(mdCaps.hasTransformers).toBe(true);
+
+    const conv = await client!.createConversation({ cwd: workDir, fullCodeMode: false });
+
+    // 3. tool_execution_update + ctx.getContextUsage()
+    await client!.submit({ conversationId: conv.id, content: "run stream tool" });
+    const settled = await client!.wait(conv.id, 15_000);
+    expect(settled.status).toBe("done");
+    expect(observed).toContain("tool_update:stream_tool:part-1");
+    expect(observed).toContain("tool_update:stream_tool:part-2");
+    expect(seenContextUsage).toMatchObject({ contextWindow: 100_000 });
+
+    // 4. transformMarkdown respects messageType filter
+    const transformedAssistant = await client!.transformMarkdown({
+      conversationId: conv.id,
+      markdown: "value = \\alpha",
+      messageType: "assistant",
+    });
+    expect(transformedAssistant.markdown).toBe("value = α");
+    const transformedUser = await client!.transformMarkdown({
+      conversationId: conv.id,
+      markdown: "value = \\alpha",
+      messageType: "user",
+    });
+    expect(transformedUser.markdown).toBe("value = \\alpha");
+
+    // 5. runShortcut invokes pi.setSessionName -> persists + fires session_info_changed!
+    const scRes = await client!.runShortcut({ conversationId: conv.id, shortcut: "ctrl+g" });
+    expect(scRes).toEqual({ handled: true, output: "shortcut-fired:shortcut-renamed" });
+    expect(observed).toContain("info_changed:shortcut-renamed");
+    await client!.configure({ conversationId: conv.id, name: "explicit-rename" });
+    expect(observed).toContain("info_changed:explicit-rename");
+
+    // 6. session_before_switch cancellation + allow
+    expect(await client!.beforeSwitch({ conversationId: conv.id, reason: "new" })).toEqual({ cancel: true });
+    allowSwitch = true;
+    expect(await client!.beforeSwitch({ conversationId: conv.id, reason: "resume", targetConversationId: "other" })).toEqual({
+      cancel: false,
+    });
+    expect(observed).toContain("before_switch:new:cancel");
+    expect(observed).toContain("before_switch:resume:allow");
+
+    // 7. session_before_tree cancellation + allow on fork
+    const entries = await client!.entries({ conversationId: conv.id, limit: 10 });
+    const entryId = Number((entries.items[0] as { id: number }).id);
+    await expect(client!.fork(conv.id, entryId)).rejects.toThrow(/Tree navigation cancelled by extension/);
+    allowTree = true;
+    const forked = await client!.fork(conv.id, entryId);
+    expect(forked.id).toBeTruthy();
+    expect(observed).toContain("before_tree:cancel");
+    expect(observed).toContain("before_tree:allow");
+  });
+
+  it("bridges Daemon <-> TUI ctx.ui.* RPC (headless fail-closed, live effects, reattach ui_state, blocking select/confirm/input/editor, wrong-client rejection, and disconnect abort)", async () => {
+    const root = makeTempDir("pf-bridge-ui-");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "m1", reasoning: false }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses([() => fauxAssistantMessage("ok")]);
+
+    const promptLifecycle: string[] = [];
+
+    const uiExt = (pi: any) => {
+      pi.on("ui_prompt_start", (ev: any) => promptLifecycle.push(`start:${ev.kind}:${ev.title ?? ""}`));
+      pi.on("ui_prompt_end", (ev: any) => promptLifecycle.push(`end:${ev.kind}:${ev.title ?? ""}`));
+
+      pi.registerCommand("emit-effects", {
+        description: "Emit status, widget, title, and notify",
+        handler: async (_args: string, ctx: any) => {
+          ctx.ui.setStatus("tps", "84 tok/s");
+          ctx.ui.setWidget("queue", ["line-1", "line-2"], { placement: "aboveEditor" });
+          ctx.ui.setWorkingMessage("Crunching...");
+          ctx.ui.setTitle("Fabric Session");
+          ctx.ui.setEditorText("prefilled");
+          ctx.ui.setToolsExpanded(true);
+          ctx.ui.notify(`hasUI=${ctx.hasUI};editor=${ctx.ui.getEditorText()};expanded=${ctx.ui.getToolsExpanded()}`);
+        },
+      });
+
+      pi.registerCommand("ask-all", {
+        description: "Run select, confirm, input, editor dialogs",
+        handler: async (_args: string, ctx: any) => {
+          if (!ctx.hasUI) {
+            const sel = await ctx.ui.select("Pick", ["A", "B"]);
+            const conf = await ctx.ui.confirm("Sure?", "Proceed?");
+            ctx.ui.notify(`headless:${String(sel)}:${String(conf)}`);
+            return;
+          }
+          const sel = await ctx.ui.select("Pick color", ["red", "blue"]);
+          const conf = await ctx.ui.confirm("Deploy?", "Ship now?");
+          const inp = await ctx.ui.input("Tag", "v1.0");
+          const ed = await ctx.ui.editor("Notes", "draft");
+          ctx.ui.notify(`interactive:${sel}:${conf}:${inp}:${ed}`);
+        },
+      });
+
+      pi.registerCommand("ask-hang", {
+        description: "Prompt that waits until client disconnects",
+        handler: async (_args: string, ctx: any) => {
+          const val = await ctx.ui.input("Disconnect test");
+          ctx.ui.notify(`after-disconnect:${String(val)}`);
+        },
+      });
+    };
+
+    const server = await FabricDaemonServer.start({
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgeui1",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      defaultModel: () => ({ provider: "offline", modelId: "m1" }),
+      piExtensionFactories: [{ name: "ui-ext", factory: uiExt }],
+    });
+    cleanups.push(() => server.close());
+
+    const opts = {
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgeui1",
+    };
+    const tuiClient = await FabricDaemonClient.connectExisting(opts);
+    const otherClient = await FabricDaemonClient.connectExisting(opts);
+    cleanups.push(() => tuiClient!.close());
+    cleanups.push(() => otherClient!.close());
+
+    const conv = await tuiClient!.createConversation({ cwd: workDir, fullCodeMode: false });
+
+    // 1. Headless mode (no interactive watcher): ctx.hasUI === false, blocking dialogs fail closed immediately!
+    const headlessRes = await tuiClient!.runCommand({ conversationId: conv.id, name: "ask-all" });
+    expect(headlessRes.output).toBe("headless:undefined:false");
+
+    // 2. Attach interactive TUI watcher -> receives live effects and answers select/confirm/input/editor!
+    const receivedEffects: any[] = [];
+    let wrongClientRejected: boolean | undefined;
+    const watch1 = await tuiClient!.watch(
+      { conversationId: conv.id, interactiveUi: true },
+      {
+        onUiEffect: (effect) => receivedEffects.push(effect),
+        onUiPromptRequest: (prompt) => {
+          void (async () => {
+            if (prompt.kind === "select") {
+              // Verify a DIFFERENT client cannot hijack/answer another TUI's prompt!
+              const spoof = await otherClient!.answerUiPrompt({ requestId: prompt.requestId, value: "spoofed" });
+              wrongClientRejected = spoof.accepted === false;
+              await tuiClient!.answerUiPrompt({ requestId: prompt.requestId, value: "blue" });
+            } else if (prompt.kind === "confirm") {
+              await tuiClient!.answerUiPrompt({ requestId: prompt.requestId, confirmed: true });
+            } else if (prompt.kind === "input") {
+              await tuiClient!.answerUiPrompt({ requestId: prompt.requestId, value: "v2.0" });
+            } else if (prompt.kind === "editor") {
+              await tuiClient!.answerUiPrompt({ requestId: prompt.requestId, value: "final-notes" });
+            }
+          })();
+        },
+      },
+    );
+
+    const effRes = await tuiClient!.runCommand({ conversationId: conv.id, name: "emit-effects" });
+    expect(effRes.output).toBe("hasUI=true;editor=prefilled;expanded=true");
+    expect(receivedEffects.some((e) => e.op === "set_status" && e.key === "tps" && e.text === "84 tok/s")).toBe(true);
+    expect(receivedEffects.some((e) => e.op === "set_widget" && e.key === "queue")).toBe(true);
+    expect(receivedEffects.some((e) => e.op === "set_title" && e.title === "Fabric Session")).toBe(true);
+
+    // 3. Reattaching a fresh watcher immediately receives cached `ui_state` snapshot!
+    let reattachedState: any;
+    const watch2 = await otherClient!.watch(
+      { conversationId: conv.id, interactiveUi: false },
+      {
+        onUiState: (st) => {
+          reattachedState = st;
+        },
+      },
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    expect(reattachedState?.statuses?.tps).toBe("84 tok/s");
+    expect(reattachedState?.widgets?.queue?.lines).toEqual(["line-1", "line-2"]);
+    expect(reattachedState?.title).toBe("Fabric Session");
+    await watch2.stop();
+
+    // 4. Blocking select/confirm/input/editor round-trip + ui_prompt_start/end lifecycle + wrong-client rejection!
+    const interactiveRes = await tuiClient!.runCommand({ conversationId: conv.id, name: "ask-all" });
+    expect(interactiveRes.output).toBe("interactive:blue:true:v2.0:final-notes");
+    expect(wrongClientRejected).toBe(true);
+    expect(promptLifecycle).toEqual([
+      "start:select:Pick color",
+      "end:select:Pick color",
+      "start:confirm:Deploy?",
+      "end:confirm:Deploy?",
+      "start:input:Tag",
+      "end:input:Tag",
+      "start:editor:Notes",
+      "end:editor:Notes",
+    ]);
+    await watch1.stop();
+
+    // 5. Disconnect deadlock safety: if an interactive client disconnects mid-prompt, prompt aborts cleanly!
+    const volatileClient = await FabricDaemonClient.connectExisting(opts);
+    let promptDelivered!: () => void;
+    const deliveredPromise = new Promise<void>((resolve) => {
+      promptDelivered = resolve;
+    });
+    await volatileClient!.watch(
+      { conversationId: conv.id, interactiveUi: true },
+      {
+        onUiPromptRequest: () => {
+          promptDelivered();
+          // Intentionally disconnect WITHOUT answering!
+          volatileClient!.close();
+        },
+      },
+    );
+    const hangPromise = otherClient!.runCommand({ conversationId: conv.id, name: "ask-hang" });
+    await deliveredPromise;
+    const hangRes = await hangPromise;
+    expect(hangRes.output).toBe("after-disconnect:undefined");
+  });
 });

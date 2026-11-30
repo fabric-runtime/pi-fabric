@@ -18,7 +18,9 @@ import {
   decideDaemonAuth,
   decideDaemonShardRoute,
   stepDaemonIdle,
+  stepDaemonUiPrompt,
   type VerifiedIdleState,
+  type VerifiedUiPromptPhase,
 } from "../verified/daemon.js";
 import { DaemonIndexDb } from "./index-db.js";
 import {
@@ -34,11 +36,14 @@ import {
   resolveDaemonEntry,
   resolveDaemonPaths,
   type DaemonAnswerApprovalParams,
+  type DaemonAnswerUiPromptParams,
   type DaemonBashExecParams,
+  type DaemonBeforeSwitchParams,
   type DaemonCommandInfo,
   type DaemonConfigureParams,
   type DaemonConversationSummary,
   type DaemonCreateConversationParams,
+  type DaemonDiscoveredResources,
   type DaemonEntriesParams,
   type DaemonListConversationsParams,
   type DaemonModelSummary,
@@ -48,9 +53,17 @@ import {
   type DaemonRpcEvent,
   type DaemonRpcRequest,
   type DaemonRunCommandParams,
+  type DaemonRunShortcutParams,
   type DaemonShardStatus,
+  type DaemonShortcutInfo,
   type DaemonStatusSnapshot,
   type DaemonSubmitParams,
+  type DaemonSyncUiClientStateParams,
+  type DaemonTransformMarkdownParams,
+  type DaemonUiEffect,
+  type DaemonUiPromptRequest,
+  type DaemonUiPromptResult,
+  type DaemonUiStateSnapshot,
   type DaemonWatchParams,
   type DaemonWireMessage,
 } from "./protocol.js";
@@ -102,6 +115,14 @@ interface ShardHandle {
   defaultModelRef(): Promise<string | undefined>;
   listCommands(): Promise<DaemonCommandInfo[]>;
   runCommand(conversationId: string, name: string, args?: string): Promise<{ handled: boolean; output?: string }>;
+  listShortcuts(): Promise<DaemonShortcutInfo[]>;
+  runShortcut(conversationId: string, shortcut: string): Promise<{ handled: boolean; output?: string }>;
+  listResources(): Promise<DaemonDiscoveredResources>;
+  hasMarkdownTransformers(): Promise<boolean>;
+  transformMarkdown(params: DaemonTransformMarkdownParams): Promise<string>;
+  beforeSwitch(params: DaemonBeforeSwitchParams): Promise<{ cancel: boolean }>;
+  setInteractiveUi(conversationId: string, active: boolean): Promise<void>;
+  syncUiClientState(params: DaemonSyncUiClientStateParams): Promise<void>;
   createConversation(params: DaemonCreateConversationParams): Promise<DaemonConversationSummary>;
   getConversation(id: string): Promise<DaemonConversationSummary>;
   submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string }>;
@@ -122,7 +143,17 @@ interface ClientConnection {
   readonly id: string;
   readonly socket: net.Socket;
   authenticated: boolean;
-  readonly subscriptions: Map<string, { shardId: number; conversationId: string }>;
+  readonly subscriptions: Map<string, { shardId: number; conversationId: string; interactiveUi: boolean }>;
+}
+
+interface PendingUiPromptEntry {
+  phase: VerifiedUiPromptPhase;
+  ownerClientId: string;
+  ownerSubscriptionId: string;
+  conversationId: string;
+  prompt: DaemonUiPromptRequest;
+  resolve: (result: DaemonUiPromptResult) => void;
+  timer?: NodeJS.Timeout;
 }
 
 interface SettlementResult {
@@ -164,6 +195,16 @@ function wrapLocalShard(shard: DaemonShard): ShardHandle {
     defaultModelRef: async () => shard.defaultModelRef(),
     listCommands: async () => shard.listCommands(),
     runCommand: (id, name, args) => shard.runCommand(id, name, args),
+    listShortcuts: async () => shard.listShortcuts(),
+    runShortcut: (id, shortcut) => shard.runShortcut(id, shortcut),
+    listResources: async () => shard.listResources(),
+    hasMarkdownTransformers: async () => shard.hasMarkdownTransformers(),
+    transformMarkdown: (params) => shard.transformMarkdown(params),
+    beforeSwitch: (params) => shard.beforeSwitch(params),
+    setInteractiveUi: async (conversationId, active) => {
+      shard.setInteractiveUi(conversationId, active);
+    },
+    syncUiClientState: (params) => shard.syncUiClientState(params),
     createConversation: (params) => shard.createConversation(params),
     getConversation: (id) => shard.getConversationSummary(id),
     submit: (params) => shard.submit(params),
@@ -277,6 +318,11 @@ async function spawnRemoteShard(options: {
           case "stopAgent":
             await options.bridge.stopAgent(String(p.id));
             return { ok: true };
+          case "requestUiPrompt":
+            return options.bridge.requestUiPrompt(
+              String(p.conversationId),
+              p.prompt as Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
+            );
           default:
             throw new Error(`Unknown bridge method: ${method}`);
         }
@@ -295,6 +341,9 @@ async function spawnRemoteShard(options: {
           break;
         case "approval_requested":
           options.bridge.onApprovalRequested(ev.approval as DaemonPendingApproval);
+          break;
+        case "ui_effect":
+          options.bridge.onUiEffect(String(ev.conversationId), ev.effect as DaemonUiEffect);
           break;
         case "submission_settled":
           options.bridge.onSubmissionSettled(ev as unknown as SettlementResult);
@@ -336,6 +385,19 @@ async function spawnRemoteShard(options: {
     listCommands: () => callRpc<DaemonCommandInfo[]>("commands.list"),
     runCommand: (conversationId, name, args) =>
       callRpc<{ handled: boolean; output?: string }>("conversation.command", { conversationId, name, args }),
+    listShortcuts: () => callRpc<DaemonShortcutInfo[]>("shortcuts.list"),
+    runShortcut: (conversationId, shortcut) =>
+      callRpc<{ handled: boolean; output?: string }>("conversation.shortcut", { conversationId, shortcut }),
+    listResources: () => callRpc<DaemonDiscoveredResources>("resources.list"),
+    hasMarkdownTransformers: async () => (await callRpc<{ hasTransformers: boolean }>("markdown.capabilities")).hasTransformers,
+    transformMarkdown: async (params) => (await callRpc<{ markdown: string }>("conversation.transformMarkdown", params)).markdown,
+    beforeSwitch: (params) => callRpc<{ cancel: boolean }>("conversation.beforeSwitch", params),
+    setInteractiveUi: async (conversationId, active) => {
+      await callRpc("conversation.setInteractiveUi", { conversationId, active });
+    },
+    syncUiClientState: async (params) => {
+      await callRpc("conversation.syncUiState", params);
+    },
     createConversation: (params) => callRpc<DaemonConversationSummary>("conversation.create", params),
     getConversation: (id) => callRpc<DaemonConversationSummary>("conversation.get", { conversationId: id }),
     submit: (params) => callRpc("conversation.submit", params),
@@ -394,6 +456,8 @@ export class FabricDaemonServer {
   readonly #waiters = new Map<string, Set<(result: SettlementResult) => void>>();
   readonly #lastSettlement = new Map<string, SettlementResult>();
   readonly #pendingApprovals = new Map<string, DaemonPendingApproval>();
+  readonly #pendingUiPrompts = new Map<string, PendingUiPromptEntry>();
+  readonly #uiStateByConversation = new Map<string, DaemonUiStateSnapshot>();
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 };
@@ -546,6 +610,11 @@ export class FabricDaemonServer {
         this.#pendingApprovals.set(`${approval.conversationId}:${approval.taskId}:${approval.key}`, approval);
         this.#broadcastConversationEvent(approval.conversationId, { kind: "approval_request", approval });
       },
+      onUiEffect: (conversationId, effect) => {
+        this.#recordUiEffect(conversationId, effect);
+        this.#broadcastConversationEvent(conversationId, { kind: "ui_effect", conversationId, effect });
+      },
+      requestUiPrompt: (conversationId, prompt) => this.#requestUiPrompt(conversationId, prompt),
       onSubmissionSettled: (settled) => {
         this.#stepIdle({ type: "RunEnd" });
         this.#lastSettlement.set(settled.conversationId, settled);
@@ -779,6 +848,176 @@ export class FabricDaemonServer {
     }
   }
 
+  #getOrCreateUiState(conversationId: string): DaemonUiStateSnapshot {
+    let state = this.#uiStateByConversation.get(conversationId);
+    if (!state) {
+      state = {
+        statuses: {},
+        widgets: {},
+        workingVisible: true,
+        toolsExpanded: false,
+      };
+      this.#uiStateByConversation.set(conversationId, state);
+    }
+    return state;
+  }
+
+  #recordUiEffect(conversationId: string, effect: DaemonUiEffect): void {
+    const state = this.#getOrCreateUiState(conversationId);
+    switch (effect.op) {
+      case "set_status":
+        if (effect.text === undefined) delete state.statuses[effect.key];
+        else state.statuses[effect.key] = effect.text;
+        break;
+      case "set_widget":
+        if (effect.lines === undefined) delete state.widgets[effect.key];
+        else state.widgets[effect.key] = { lines: effect.lines, placement: effect.placement ?? "aboveEditor" };
+        break;
+      case "set_working_message":
+        if (effect.message === undefined) delete state.workingMessage;
+        else state.workingMessage = effect.message;
+        break;
+      case "set_working_visible":
+        state.workingVisible = effect.visible;
+        break;
+      case "set_hidden_thinking_label":
+        if (effect.label === undefined) delete state.hiddenThinkingLabel;
+        else state.hiddenThinkingLabel = effect.label;
+        break;
+      case "set_title":
+        state.title = effect.title;
+        break;
+      case "set_editor_text":
+        state.editorText = effect.text;
+        break;
+      case "paste_to_editor":
+        state.editorText = `${state.editorText ?? ""}${effect.text}`;
+        break;
+      case "set_tools_expanded":
+        state.toolsExpanded = effect.expanded;
+        break;
+      case "notify":
+        break;
+    }
+  }
+
+  #findInteractiveWatcher(conversationId: string): { client: ClientConnection; subscriptionId: string } | undefined {
+    let matched: { client: ClientConnection; subscriptionId: string } | undefined;
+    for (const client of this.#clients) {
+      if (!client.authenticated || client.socket.destroyed) continue;
+      for (const [subscriptionId, sub] of client.subscriptions) {
+        if (sub.conversationId === conversationId && sub.interactiveUi) {
+          matched = { client, subscriptionId };
+        }
+      }
+    }
+    return matched;
+  }
+
+  async #syncInteractiveUiForConversation(conversationId: string, shardIdHint?: number): Promise<void> {
+    const hasInteractive = Boolean(this.#findInteractiveWatcher(conversationId));
+    const shardId = shardIdHint ?? this.#indexDb.resolve(conversationId)?.shardId;
+    if (shardId === undefined) return;
+    const shard = this.#shards.get(shardId);
+    if (!shard) return;
+    await shard.setInteractiveUi(conversationId, hasInteractive).catch(() => undefined);
+  }
+
+  #requestUiPrompt(
+    conversationId: string,
+    prompt: Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
+  ): Promise<DaemonUiPromptResult> {
+    const watcher = this.#findInteractiveWatcher(conversationId);
+    const step = stepDaemonUiPrompt("None", {
+      type: "Request",
+      hasInteractiveClient: Boolean(watcher),
+    });
+    if (step.action !== "Dispatch" || !watcher) {
+      return Promise.resolve({ cancelled: true });
+    }
+    const requestId = `uip-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const fullPrompt: DaemonUiPromptRequest = {
+      requestId,
+      conversationId,
+      ...prompt,
+      requestedAt: Date.now(),
+    };
+    return new Promise<DaemonUiPromptResult>((resolve) => {
+      const entry: PendingUiPromptEntry = {
+        phase: step.phase,
+        ownerClientId: watcher.client.id,
+        ownerSubscriptionId: watcher.subscriptionId,
+        conversationId,
+        prompt: fullPrompt,
+        resolve,
+      };
+      if (typeof prompt.timeoutMs === "number" && prompt.timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          const timeoutStep = stepDaemonUiPrompt(entry.phase, { type: "Timeout" });
+          entry.phase = timeoutStep.phase;
+          if (timeoutStep.action === "Abort") {
+            this.#pendingUiPrompts.delete(requestId);
+            this.#send(watcher.client, {
+              type: "event",
+              subscriptionId: watcher.subscriptionId,
+              event: { kind: "ui_prompt_cancelled", conversationId, requestId },
+            });
+            entry.resolve({ cancelled: true });
+          }
+        }, prompt.timeoutMs);
+        entry.timer.unref();
+      }
+      this.#pendingUiPrompts.set(requestId, entry);
+      this.#send(watcher.client, {
+        type: "event",
+        subscriptionId: watcher.subscriptionId,
+        event: { kind: "ui_prompt_request", prompt: fullPrompt },
+      });
+    });
+  }
+
+  #answerUiPrompt(clientId: string, params: DaemonAnswerUiPromptParams): boolean {
+    const entry = this.#pendingUiPrompts.get(params.requestId);
+    if (!entry) return false;
+    const isCancel = params.cancelled === true;
+    const clientMatches = entry.ownerClientId === clientId;
+    if (isCancel && !clientMatches) return false;
+    const step = stepDaemonUiPrompt(
+      entry.phase,
+      isCancel ? { type: "Cancel" } : { type: "Answer", clientMatches },
+    );
+    entry.phase = step.phase;
+    if (step.action === "Noop") return false;
+    if (entry.timer) clearTimeout(entry.timer);
+    this.#pendingUiPrompts.delete(params.requestId);
+    if (step.action === "Complete") {
+      entry.resolve({
+        cancelled: false,
+        ...(params.value !== undefined ? { value: params.value } : {}),
+        ...(params.confirmed !== undefined ? { confirmed: params.confirmed } : {}),
+      });
+    } else {
+      entry.resolve({ cancelled: true });
+    }
+    return true;
+  }
+
+  #abortUiPromptsForClient(clientId: string, subscriptionId?: string): void {
+    for (const [requestId, entry] of [...this.#pendingUiPrompts]) {
+      if (subscriptionId && entry.ownerSubscriptionId !== subscriptionId) continue;
+      const step = stepDaemonUiPrompt(entry.phase, {
+        type: "ClientDisconnect",
+        clientMatches: entry.ownerClientId === clientId,
+      });
+      entry.phase = step.phase;
+      if (step.action === "Abort") {
+        if (entry.timer) clearTimeout(entry.timer);
+        this.#pendingUiPrompts.delete(requestId);
+        entry.resolve({ cancelled: true });
+      }
+    }
+  }
+
   #stepIdle(event: Parameters<typeof stepDaemonIdle>[2]): boolean {
     const outcome = stepDaemonIdle(this.idleExitMs, this.#idleState, event);
     this.#idleState = outcome.next;
@@ -817,11 +1056,16 @@ export class FabricDaemonServer {
       cleaned = true;
       this.#clients.delete(client);
       this.#stepIdle({ type: "ClientDisconnect" });
-      for (const [subId, sub] of client.subscriptions) {
+      this.#abortUiPromptsForClient(client.id);
+      const affected = [...client.subscriptions.entries()];
+      client.subscriptions.clear();
+      for (const [subId, sub] of affected) {
         const shard = this.#shards.get(sub.shardId);
         void shard?.unwatch(subId).catch(() => undefined);
+        if (sub.interactiveUi) {
+          void this.#syncInteractiveUiForConversation(sub.conversationId, sub.shardId);
+        }
       }
-      client.subscriptions.clear();
     };
     socket.on("close", cleanup);
     socket.on("error", cleanup);
@@ -975,7 +1219,15 @@ export class FabricDaemonServer {
             typeof p.subscriptionId === "string" && p.subscriptionId.trim()
               ? p.subscriptionId.trim()
               : randomUUID().slice(0, 16);
-          client.subscriptions.set(subscriptionId, { shardId: shard.shardId, conversationId: summary.id });
+          const interactiveUi = p.interactiveUi === true;
+          client.subscriptions.set(subscriptionId, {
+            shardId: shard.shardId,
+            conversationId: summary.id,
+            interactiveUi,
+          });
+          if (interactiveUi) {
+            await this.#syncInteractiveUiForConversation(summary.id, shard.shardId);
+          }
           // Reply with subscriptionId first, then stream snapshot + deltas.
           replyOk({ subscriptionId, conversationId: summary.id });
           await shard.watch(subscriptionId, { ...p, conversationId: summary.id }, {
@@ -992,7 +1244,12 @@ export class FabricDaemonServer {
                 event: { kind: "watch_delta", conversationId: summary.id, ops, ...(retired ? { retired } : {}) },
               }),
             onEnd: (reason, error) => {
+              const removed = client.subscriptions.get(subscriptionId);
               client.subscriptions.delete(subscriptionId);
+              if (removed?.interactiveUi) {
+                this.#abortUiPromptsForClient(client.id, subscriptionId);
+                void this.#syncInteractiveUiForConversation(summary.id, shard.shardId);
+              }
               this.#send(client, {
                 type: "event",
                 subscriptionId,
@@ -1000,6 +1257,15 @@ export class FabricDaemonServer {
               });
             },
           });
+          // Deliver cached UI state snapshot (statuses, widgets, title) on attach/reattach.
+          const uiState = this.#uiStateByConversation.get(summary.id);
+          if (uiState) {
+            this.#send(client, {
+              type: "event",
+              subscriptionId,
+              event: { kind: "ui_state", conversationId: summary.id, state: uiState },
+            });
+          }
           // Re-deliver any pending approval waiting on this conversation.
           for (const approval of this.#pendingApprovals.values()) {
             if (approval.conversationId === summary.id) {
@@ -1017,6 +1283,10 @@ export class FabricDaemonServer {
           const sub = client.subscriptions.get(subscriptionId);
           if (sub) {
             client.subscriptions.delete(subscriptionId);
+            if (sub.interactiveUi) {
+              this.#abortUiPromptsForClient(client.id, subscriptionId);
+              await this.#syncInteractiveUiForConversation(sub.conversationId, sub.shardId);
+            }
             await this.#shards.get(sub.shardId)?.unwatch(subscriptionId);
           }
           replyOk({ ok: true });
@@ -1050,6 +1320,51 @@ export class FabricDaemonServer {
           const p = params as unknown as DaemonRunCommandParams;
           const { shard, summary } = await this.#shardForConversation(p.conversationId);
           replyOk(await shard.runCommand(summary.id, p.name, p.args ?? ""));
+          return;
+        }
+        case "shortcuts.list": {
+          const shard0 = await this.#ensureShard(0);
+          replyOk({ shortcuts: await shard0.listShortcuts() });
+          return;
+        }
+        case "conversation.shortcut": {
+          const p = params as unknown as DaemonRunShortcutParams;
+          const { shard, summary } = await this.#shardForConversation(p.conversationId);
+          replyOk(await shard.runShortcut(summary.id, p.shortcut));
+          return;
+        }
+        case "resources.list": {
+          const shard0 = await this.#ensureShard(0);
+          replyOk(await shard0.listResources());
+          return;
+        }
+        case "markdown.capabilities": {
+          const shard0 = await this.#ensureShard(0);
+          replyOk({ hasTransformers: await shard0.hasMarkdownTransformers() });
+          return;
+        }
+        case "conversation.transformMarkdown": {
+          const p = params as unknown as DaemonTransformMarkdownParams;
+          const { shard, summary } = await this.#shardForConversation(p.conversationId);
+          replyOk({ markdown: await shard.transformMarkdown({ ...p, conversationId: summary.id }) });
+          return;
+        }
+        case "conversation.beforeSwitch": {
+          const p = params as unknown as DaemonBeforeSwitchParams;
+          const { shard, summary } = await this.#shardForConversation(p.conversationId);
+          replyOk(await shard.beforeSwitch({ ...p, conversationId: summary.id }));
+          return;
+        }
+        case "conversation.answerUiPrompt": {
+          const p = params as unknown as DaemonAnswerUiPromptParams;
+          replyOk({ accepted: this.#answerUiPrompt(client.id, p) });
+          return;
+        }
+        case "conversation.syncUiState": {
+          const p = params as unknown as DaemonSyncUiClientStateParams;
+          const { shard, summary } = await this.#shardForConversation(p.conversationId);
+          await shard.syncUiClientState({ ...p, conversationId: summary.id });
+          replyOk({ ok: true });
           return;
         }
         default:
@@ -1087,6 +1402,11 @@ export class FabricDaemonServer {
       this.#stopHeartbeat?.();
       this.#stopHeartbeat = undefined;
 
+      for (const [requestId, entry] of [...this.#pendingUiPrompts]) {
+        if (entry.timer) clearTimeout(entry.timer);
+        this.#pendingUiPrompts.delete(requestId);
+        entry.resolve({ cancelled: true });
+      }
       for (const client of this.#clients) {
         client.socket.destroy();
       }

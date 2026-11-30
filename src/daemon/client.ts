@@ -19,12 +19,15 @@ import {
   resolveDaemonEntry,
   resolveDaemonPaths,
   type DaemonAnswerApprovalParams,
+  type DaemonAnswerUiPromptParams,
   type DaemonBashExecParams,
+  type DaemonBeforeSwitchParams,
   type DaemonCommandInfo,
   type DaemonConfigureParams,
   type DaemonConversationKind,
   type DaemonConversationSummary,
   type DaemonCreateConversationParams,
+  type DaemonDiscoveredResources,
   type DaemonEntriesParams,
   type DaemonListConversationsParams,
   type DaemonModelSummary,
@@ -34,8 +37,15 @@ import {
   type DaemonRpcEvent,
   type DaemonRpcResponse,
   type DaemonRunCommandParams,
+  type DaemonRunShortcutParams,
+  type DaemonShortcutInfo,
   type DaemonStatusSnapshot,
   type DaemonSubmitParams,
+  type DaemonSyncUiClientStateParams,
+  type DaemonTransformMarkdownParams,
+  type DaemonUiEffect,
+  type DaemonUiPromptRequest,
+  type DaemonUiStateSnapshot,
   type DaemonWatchParams,
   type DaemonWireMessage,
 } from "./protocol.js";
@@ -72,6 +82,10 @@ export interface DaemonClientWatchHandlers {
   onEnd?: (reason: string, error?: string) => void;
   onApprovalRequest?: (approval: DaemonPendingApproval) => void;
   onSubmissionSettled?: (event: DaemonSettlementEvent) => void;
+  onUiEffect?: (effect: DaemonUiEffect) => void;
+  onUiState?: (state: DaemonUiStateSnapshot) => void;
+  onUiPromptRequest?: (prompt: DaemonUiPromptRequest) => void;
+  onUiPromptCancelled?: (requestId: string) => void;
 }
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
@@ -305,6 +319,18 @@ export class FabricDaemonClient {
           ...(ev.usage ? { usage: ev.usage } : {}),
         });
         break;
+      case "ui_effect":
+        handlers.onUiEffect?.(ev.effect);
+        break;
+      case "ui_state":
+        handlers.onUiState?.(ev.state);
+        break;
+      case "ui_prompt_request":
+        handlers.onUiPromptRequest?.(ev.prompt);
+        break;
+      case "ui_prompt_cancelled":
+        handlers.onUiPromptCancelled?.(ev.requestId);
+        break;
     }
   }
 
@@ -367,6 +393,38 @@ export class FabricDaemonClient {
 
   runCommand(params: DaemonRunCommandParams): Promise<{ handled: boolean; output?: string }> {
     return this.call("conversation.command", params);
+  }
+
+  listShortcuts(): Promise<{ shortcuts: DaemonShortcutInfo[] }> {
+    return this.call("shortcuts.list");
+  }
+
+  runShortcut(params: DaemonRunShortcutParams): Promise<{ handled: boolean; output?: string }> {
+    return this.call("conversation.shortcut", params);
+  }
+
+  listResources(): Promise<DaemonDiscoveredResources> {
+    return this.call("resources.list");
+  }
+
+  markdownCapabilities(): Promise<{ hasTransformers: boolean }> {
+    return this.call("markdown.capabilities");
+  }
+
+  transformMarkdown(params: DaemonTransformMarkdownParams): Promise<{ markdown: string }> {
+    return this.call("conversation.transformMarkdown", params);
+  }
+
+  beforeSwitch(params: DaemonBeforeSwitchParams): Promise<{ cancel: boolean }> {
+    return this.call("conversation.beforeSwitch", params);
+  }
+
+  answerUiPrompt(params: DaemonAnswerUiPromptParams): Promise<{ accepted: boolean }> {
+    return this.call("conversation.answerUiPrompt", params);
+  }
+
+  syncUiClientState(params: DaemonSyncUiClientStateParams): Promise<{ ok: boolean }> {
+    return this.call("conversation.syncUiState", params);
   }
 
   createConversation(params: DaemonCreateConversationParams): Promise<DaemonConversationSummary> {
