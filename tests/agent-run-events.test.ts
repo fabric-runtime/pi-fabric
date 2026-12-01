@@ -4,6 +4,8 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agents/manager.js";
+import { registerAgentRunner, type FabricHostedRunner } from "../src/agents/runner-registry.js";
+import { readWorkerRecovery, workerRecoveryAuthorityRoot } from "../src/agents/worker-recovery.js";
 import { CapturedToolCatalog } from "../src/capture/catalog.js";
 import { DEFAULT_FABRIC_CONFIG, normalizeFabricConfig } from "../src/config.js";
 import { FabricRuntimeState } from "../src/fabric-runtime-state.js";
@@ -22,7 +24,10 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   delete process.env.FAKE_PI_QUESTION_LOG;
   delete process.env.FAKE_PI_QUESTION_COUNT;
-  for (const root of roots.splice(0)) rmTempSync(root);
+  for (const root of roots.splice(0)) {
+    rmTempSync(root);
+    rmTempSync(workerRecoveryAuthorityRoot(root));
+  }
 });
 
 const tempRoot = (prefix: string): string => {
@@ -211,6 +216,141 @@ describe("agent run events", () => {
       ["waiting", "running"],
       ["running", "completed"],
     ]);
+  }, 30_000);
+
+  it("reports waiting and preserves privacy across recovered hosted runs", async () => {
+    const root = tempRoot("agent-run-events-hosted-");
+    const answers: Array<() => void> = [];
+    const runnerId = "hosted-run-events-test";
+    const adapter: FabricHostedRunner = {
+      id: runnerId,
+      label: "Hosted run events test",
+      kind: "hosted",
+      capabilities: {
+        recursiveFabric: false, steer: false, followUp: false, persistentSessions: false,
+        kernels: false, handoff: false, modelDiscovery: false, imageInput: false,
+        compaction: false, questions: true, sleep: false, writePolicy: false,
+      },
+      prepare: (context) => ({ id: context.id }),
+      start: async () => {},
+      attach: async (_locator, context, reporter) => {
+        if (context.task.includes("ASK_ON_ATTACH")) {
+          void reporter.question({ method: "confirm", title: "Proceed?" }).then(() => {
+            reporter.finish({ status: "completed", output: "hosted question done" });
+          });
+        } else {
+          reporter.finish({ status: "completed", output: "hosted unnamed done" });
+        }
+      },
+      liveness: () => "running",
+      stop: () => ({ confirmed: true }),
+    };
+    const unregister = registerAgentRunner(adapter);
+    try {
+      const first = setup({ runRoot: root }, { maxConcurrent: 4 });
+      const named = await first.manager.spawn({
+        task: `ASK_ON_ATTACH ${SECRET}`,
+        name: "Hosted worker",
+        runner: runnerId,
+        residency: "durable",
+      });
+      const unnamed = await first.manager.spawn({
+        task: `${SECRET} unnamed task`,
+        runner: runnerId,
+        residency: "durable",
+      });
+      expect(first.events.filter((event) => event.runId === named.id).map((event) => event.label)).toEqual(["Hosted worker"]);
+      expect(first.events.filter((event) => event.runId === unnamed.id).map((event) => event.label)).toEqual([undefined]);
+      await first.manager.close();
+
+      const second = setup(
+        {
+          runRoot: root,
+          onChildQuestion: () => new Promise((resolve) => answers.push(() => resolve({ confirmed: true }))),
+        },
+        { maxConcurrent: 4, childQuestions: "route", childQuestionTimeoutMs: 30_000 },
+      );
+      const recovered = await second.manager.recoverHostedRuns();
+      expect(new Set(recovered)).toEqual(new Set([named.id, unnamed.id]));
+      await nextEvent(second.events, (event) => event.runId === named.id && event.to === "waiting");
+      answers[0]!();
+      expect((await second.manager.wait(named.id)).status).toBe("completed");
+      expect((await second.manager.wait(unnamed.id)).status).toBe("completed");
+
+      expect(transitions(second.events, named.id)).toEqual([
+        [undefined, "running"],
+        ["running", "waiting"],
+        ["waiting", "running"],
+        ["running", "completed"],
+      ]);
+      expect(transitions(second.events, unnamed.id)).toEqual([
+        [undefined, "running"],
+        ["running", "completed"],
+      ]);
+      expect(second.events.filter((event) => event.runId === unnamed.id).every((event) => event.label === undefined)).toBe(true);
+      expect(JSON.stringify(second.events)).not.toContain(SECRET);
+    } finally {
+      unregister();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("restores actor labels on recovered durable worker runs without leaking task text", async () => {
+    const root = tempRoot("agent-run-events-worker-recovery-");
+    const pids: number[] = [];
+    try {
+      const first = setup({ runRoot: root }, { maxConcurrent: 4, retainRuns: true, durableWorkerRecovery: true });
+      const actor = await first.manager.spawn({
+        task: `REATTACH ${SECRET}`,
+        actorId: "actor-scout",
+        actorName: "Scout",
+        runner: "pi-durable",
+        residency: "durable",
+        extensions: false,
+      });
+      const unnamed = await first.manager.spawn({
+        task: `REATTACH ${SECRET} unnamed`,
+        runner: "pi-durable",
+        residency: "durable",
+        extensions: false,
+      });
+      const actorDir = path.join(root, actor.id);
+      const unnamedDir = path.join(root, unnamed.id);
+      await vi.waitFor(() => {
+        const actorStatus = JSON.parse(fs.readFileSync(path.join(actorDir, "status.json"), "utf8")) as { status?: string };
+        const unnamedStatus = JSON.parse(fs.readFileSync(path.join(unnamedDir, "status.json"), "utf8")) as { status?: string };
+        expect(actorStatus.status).toBe("running");
+        expect(unnamedStatus.status).toBe("running");
+      }, { timeout: 10_000 });
+      for (const dir of [actorDir, unnamedDir]) {
+        const recovery = readWorkerRecovery(dir);
+        if (recovery) pids.push(recovery.pid);
+      }
+      await first.manager.close();
+
+      const second = setup({ runRoot: root }, { maxConcurrent: 4, retainRuns: true, durableWorkerRecovery: true });
+      const recovered = await second.manager.recoverWorkerRuns();
+      expect(new Set(recovered)).toEqual(new Set([actor.id, unnamed.id]));
+      fs.writeFileSync(path.join(actorDir, "release"), "");
+      fs.writeFileSync(path.join(unnamedDir, "release"), "");
+      expect((await second.manager.wait(actor.id)).status).toBe("completed");
+      expect((await second.manager.wait(unnamed.id)).status).toBe("completed");
+
+      expect(transitions(second.events, actor.id)).toEqual([
+        [undefined, "running"],
+        ["running", "completed"],
+      ]);
+      expect(second.events.filter((event) => event.runId === actor.id).every((event) => event.label === "Scout")).toBe(true);
+      expect(transitions(second.events, unnamed.id)).toEqual([
+        [undefined, "running"],
+        ["running", "completed"],
+      ]);
+      expect(second.events.filter((event) => event.runId === unnamed.id).every((event) => event.label === undefined)).toBe(true);
+      expect(JSON.stringify(second.events)).not.toContain(SECRET);
+    } finally {
+      for (const pid of pids) {
+        try { process.kill(-pid, "SIGKILL"); } catch { /* already exited */ }
+      }
+    }
   }, 30_000);
 });
 

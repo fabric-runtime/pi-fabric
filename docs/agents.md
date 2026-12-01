@@ -692,7 +692,7 @@ pi.events.on(FABRIC_AGENT_RUN_EVENT, (value) => {
 
 The event is `{ version: 1, runId, parentSessionId?, invocationId?, label?, from?, to, at }`. `to` is one of the run statuses `queued`, `running`, `completed`, `failed`, `stopped`, and `timed_out`, plus `waiting` while a [routed child question](decisions.md#routed-child-questions) is open. `from` is absent on a run's first event. `invocationId` is the outer `fabric_exec` call that started the run, and `label` is the `name` (or actor name) the caller gave; a run without one has no label.
 
-The first event arrives before `agents.spawn` returns, so a listener sees `queued` or `running` before the child's first turn. A resume or startup retry keeps the run `running`. Every run ends with exactly one terminal event, including a failed launch and a stop before the run started. The event carries ids, the label and status only, never task, prompt, result, or error text. Fabric emits it synchronously; a listener that throws is logged and never affects the run.
+The first event arrives before `agents.spawn` returns, so a listener sees `queued` or `running` before the child's first turn. A resume or startup retry keeps the run `running`. Every reported run ends with exactly one terminal event, including a queued run whose launch fails or that stops before starting. The event carries ids, the label and status only, never task, prompt, result, or error text. Fabric emits it synchronously; a listener that throws is logged and never affects the run.
 
 ## Unified participants and steering
 

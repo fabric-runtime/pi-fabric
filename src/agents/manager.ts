@@ -1784,6 +1784,8 @@ export class AgentManager {
       ...(record.model ? { model: record.model } : {}),
       ...(record.thinking ? { thinking: record.thinking } : {}),
       ...(options.requestedThinking ? { requestedThinking: options.requestedThinking } : {}),
+      ...(hosted.context.actorId ? { actorId: hosted.context.actorId } : {}),
+      ...(hosted.context.actorName ? { actorName: hosted.context.actorName } : {}),
       ...(record.branch ? { branch: record.branch } : {}),
       ...(record.worktree ? { worktree: record.worktree } : {}),
       ...(hosted.hooks.holdQuestions ? { holdQuestions: true as const } : {}),
@@ -2057,6 +2059,8 @@ export class AgentManager {
       const kernel = argument("kernel");
       const model = argument("model");
       const thinking = argument("thinking") as AgentRunRecord["thinking"];
+      const actorId = argument("actor-id");
+      const actorName = argument("actor-name");
       const branch = argument("branch");
       const worktree = argument("worktree");
       const adapter = await this.#resolveTransport("process");
@@ -2085,6 +2089,8 @@ export class AgentManager {
         abortHandler: undefined,
         ...(model ? { model } : {}),
         ...(thinking ? { thinking } : {}),
+        ...(actorId ? { actorId } : {}),
+        ...(actorName ? { actorName } : {}),
         ...(branch ? { branch } : {}),
         ...(worktree ? { worktree } : {}),
         workerRecovery: { deadlineAt: authority.deadlineAt, policy },
