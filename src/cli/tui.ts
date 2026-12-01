@@ -5,6 +5,7 @@ import {
   CombinedAutocompleteProvider,
   Container,
   Editor,
+  fuzzyFilter,
   Key,
   Loader,
   Markdown,
@@ -13,7 +14,9 @@ import {
   SelectList,
   Spacer,
   Text,
+  truncateToWidth,
   TuiMainScreen,
+  visibleWidth,
   type Component,
   type OverlayHandle,
   type SelectItem,
@@ -166,24 +169,105 @@ class OverlayPanel implements Component {
   }
 
   render(width: number): string[] {
-    const innerWidth = Math.max(16, width - 4);
-    const bar = "─".repeat(Math.max(4, innerWidth));
+    const innerWidth = Math.max(16, width - 2);
+    const contentWidth = Math.max(12, innerWidth - 2);
+    const bar = "─".repeat(innerWidth);
+    const padLine = (styled: string): string => {
+      const fitted = truncateToWidth(styled, contentWidth, "…");
+      const pad = Math.max(0, contentWidth - visibleWidth(fitted));
+      return `${this.#theme.border("│")} ${fitted}${" ".repeat(pad)} ${this.#theme.border("│")}`;
+    };
     const lines: string[] = [];
     lines.push(this.#theme.border(`┌${bar}┐`));
-    lines.push(
-      `${this.#theme.border("│")} ${this.#theme.accentBold(this.#title.slice(0, innerWidth - 2)).padEnd(innerWidth - 2)} ${this.#theme.border("│")}`,
-    );
+    lines.push(padLine(this.#theme.accentBold(this.#title)));
     if (this.#subtitle) {
-      lines.push(
-        `${this.#theme.border("│")} ${this.#theme.dim(this.#subtitle.slice(0, innerWidth - 2)).padEnd(innerWidth - 2)} ${this.#theme.border("│")}`,
-      );
+      lines.push(padLine(this.#theme.dim(this.#subtitle)));
     }
     lines.push(this.#theme.border(`├${bar}┤`));
-    for (const line of this.#child.render(innerWidth - 2)) {
-      lines.push(`${this.#theme.border("│")} ${line} ${this.#theme.border("│")}`);
+    for (const line of this.#child.render(contentWidth)) {
+      lines.push(padLine(line));
     }
     lines.push(this.#theme.border(`└${bar}┘`));
     return lines;
+  }
+}
+
+class FilterablePicker implements Component {
+  readonly #allItems: SelectItem[];
+  readonly #maxVisible: number;
+  readonly #theme: FabricCliTheme;
+  readonly #onSelect: (item: SelectItem) => void;
+  readonly #onCancel: () => void;
+  readonly #onChange: (() => void) | undefined;
+  #query = "";
+  #list: SelectList;
+
+  constructor(
+    items: SelectItem[],
+    maxVisible: number,
+    theme: FabricCliTheme,
+    onSelect: (item: SelectItem) => void,
+    onCancel: () => void,
+    initialValue?: string,
+    onChange?: () => void,
+  ) {
+    this.#allItems = items;
+    this.#maxVisible = maxVisible;
+    this.#theme = theme;
+    this.#onSelect = onSelect;
+    this.#onCancel = onCancel;
+    this.#onChange = onChange;
+    this.#list = this.#buildList(items, initialValue);
+  }
+
+  #buildList(items: SelectItem[], initialValue?: string): SelectList {
+    const list = new SelectList(items, this.#maxVisible, this.#theme.selectList, {
+      maxPrimaryColumnWidth: 46,
+    });
+    list.onSelect = this.#onSelect;
+    list.onCancel = this.#onCancel;
+    if (initialValue) {
+      const idx = items.findIndex((item) => item.value === initialValue);
+      if (idx >= 0) list.setSelectedIndex(idx);
+    }
+    return list;
+  }
+
+  #applyFilter(nextQuery: string): void {
+    this.#query = nextQuery;
+    const filtered = nextQuery
+      ? fuzzyFilter(this.#allItems, nextQuery, (item) => `${item.label} ${item.value} ${item.description ?? ""}`)
+      : this.#allItems;
+    this.#list = this.#buildList(filtered);
+    this.#onChange?.();
+  }
+
+  invalidate(): void {
+    this.#list.invalidate();
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, Key.ctrl("u"))) {
+      if (this.#query) this.#applyFilter("");
+      return;
+    }
+    if (matchesKey(data, Key.backspace) || data === "\x7f" || data === "\b") {
+      if (this.#query.length > 0) this.#applyFilter(this.#query.slice(0, -1));
+      return;
+    }
+    // Single printable character or pasted plain text (no escape/control chars)
+    if (data.length > 0 && !/[\x00-\x1f\x7f]/.test(data)) {
+      this.#applyFilter(this.#query + data);
+      return;
+    }
+    this.#list.handleInput(data);
+  }
+
+  render(width: number): string[] {
+    const promptLine = this.#query
+      ? `${this.#theme.accent("Filter:")} ${this.#query}${this.#theme.dim(` (${this.#list.getSelectedItem() ? "Enter to select" : "no matches"})`)}`
+      : this.#theme.dim("Filter: type to search • Backspace delete • Ctrl+U clear");
+    return [promptLine, this.#theme.border("─".repeat(Math.max(8, width))), ...this.#list.render(width)];
   }
 }
 
@@ -337,8 +421,10 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   const renderHeader = (): void => {
     headerContainer.clear();
     const shortCwd = currentSummary.cwd.replace(process.env.HOME ?? "", "~");
+    const activeCount = Math.max(cachedStatus?.activeConversations ?? 0, isRunning() ? 1 : 0);
+    const totalCount = Math.max(cachedStatus?.totalConversations ?? 1, activeCount);
     const shardsInfo = cachedStatus
-      ? `${cachedStatus.shards.length} shard${cachedStatus.shards.length === 1 ? "" : "s"} • ${cachedStatus.activeConversations}/${cachedStatus.totalConversations} agents`
+      ? `${cachedStatus.shards.length} shard${cachedStatus.shards.length === 1 ? "" : "s"} • ${activeCount}/${totalCount} active`
       : `shard-${currentSummary.shardId}`;
     const line1 = `${theme.accentBold("pi-fabric")} ${theme.dim("•")} ${theme.bold(currentSummary.name)} ${theme.dim(`(${currentSummary.id.slice(0, 10)})`)} ${theme.dim("•")} ${theme.muted(shortCwd)}`;
     const line2 = `${theme.dim("durable daemon")} ${theme.dim("•")} ${theme.accent(currentSummary.model ?? "default")} ${theme.dim("•")} ${theme.muted(`thinking: ${currentSummary.thinking ?? "off"}`)} ${theme.dim("•")} ${theme.dim(shardsInfo)}`;
@@ -541,17 +627,40 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
     onSelect: (item: SelectItem) => void | Promise<void>,
     subtitle = "↑↓ move • Enter select • Esc cancel",
     onCancel?: () => void,
+    options?: { filterable?: boolean; initialValue?: string | undefined },
   ): void => {
     closeOverlay(true);
-    const list = new SelectList(items, Math.min(14, Math.max(4, items.length)), theme.selectList);
-    list.onSelect = (item) => {
+    const handleSelect = (item: SelectItem) => {
       closeOverlay(false);
       void Promise.resolve(onSelect(item)).catch((err) => {
         setNotice(`Error: ${err instanceof Error ? err.message : String(err)}`, "error");
       });
     };
-    list.onCancel = () => closeOverlay(true);
-    const panel = new OverlayPanel(theme, title, list, subtitle);
+    const handleCancel = () => closeOverlay(true);
+    const maxVisible = Math.min(14, Math.max(4, items.length));
+    const filterable = options?.filterable ?? items.length > 8;
+    let body: Component;
+    if (filterable) {
+      body = new FilterablePicker(
+        items,
+        maxVisible,
+        theme,
+        handleSelect,
+        handleCancel,
+        options?.initialValue,
+        () => tui.requestRender(),
+      );
+    } else {
+      const list = new SelectList(items, maxVisible, theme.selectList, { maxPrimaryColumnWidth: 46 });
+      list.onSelect = handleSelect;
+      list.onCancel = handleCancel;
+      if (options?.initialValue) {
+        const idx = items.findIndex((item) => item.value === options.initialValue);
+        if (idx >= 0) list.setSelectedIndex(idx);
+      }
+      body = list;
+    }
+    const panel = new OverlayPanel(theme, title, body, subtitle);
     activeOverlayCancel = onCancel;
     activeOverlay = tui.showOverlay(panel, { anchor: "center", width: "80%", minWidth: 48 });
     tui.setFocus(panel);
@@ -959,6 +1068,9 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
             renderHeader();
             setNotice(`Model switched to ${updated.model ?? selected.value}`);
           },
+          "Type to filter • ↑↓ move • Enter select • Esc cancel",
+          undefined,
+          { filterable: true, initialValue: currentSummary.model },
         );
         return;
       }
