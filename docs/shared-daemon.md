@@ -34,13 +34,13 @@ forked shard workers on demand):
 
 Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
 
-1. **Tier 1 (Shared Daemon — default for eligible `pi-durable` runs)**:
+1. **Tier 1 (Shared Daemon, default for eligible `pi-durable` runs)**:
    `AgentManager` and `ActorManager` route eligible `pi-durable` runs and
    persistent actors through `createSharedDaemonHostedRunner` over the local
    Unix socket / Windows named pipe. Persistent actors reuse one durable
-   conversation (`actor:<actorId>`) across activations instead of spawning a new
+   conversation (`actor:<actorId>`) across activations without spawning a new
    worker process per turn.
-2. **Tier 2 (Isolated Pi Worker — automatic fallback)**:
+2. **Tier 2 (Isolated Pi Worker, automatic fallback)**:
    Runs automatically fall back to the isolated `dist/durable/worker.js` process
    when:
    - `agents.sharedDaemon.mode` is `"off"` (or `PI_FABRIC_SHARED_DAEMON=0`)
@@ -81,7 +81,7 @@ Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
 
 ## Standalone `pi-fabric` CLI & TUI
 
-The `pi-fabric` binary is a thin client over the shared daemon socket — it does
+The `pi-fabric` binary is a thin client over the shared daemon socket. It does
 not import `@earendil-works/pi-coding-agent` on the fast path, so it boots in
 milliseconds and feels like `pi` + `pi-fabric`:
 
@@ -216,7 +216,7 @@ verified `daemonExtensionBridge` policy kernel:
    automatically on headless runs), or using `pi.events`
    (`pi-fabric:decisions:capability:v1` / `request:v1` / `changed:v1` /
    `answer:v1`) load their module **once per shard** and instantiate an
-   isolated, LRU-evicted closure per active conversation — so concurrent agents
+   isolated, LRU-evicted closure per active conversation, so concurrent agents
    never corrupt each other's closure state. Conversations created with
    `piExtensionsEnabled: false` automatically exclude bridged tools/hooks/wraps
    via `pi-durable` extension selection.
