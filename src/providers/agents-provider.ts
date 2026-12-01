@@ -55,6 +55,7 @@ import {
   effectiveAgentTimeoutMs,
   AgentManager,
 } from "../agents/manager.js";
+import { assertAgentWaitTimeoutMs } from "../agents/constants.js";
 import { checkedHandoffCompaction } from "../agents/handoff.js";
 import { checkedSeed, completedBranchPrefix, snippetTask } from "../agents/fork-seed.js";
 import { readAgentLineage } from "../agents/child-env.js";
@@ -790,11 +791,20 @@ export class AgentsProvider implements FabricProvider {
       case "join":
       case "wait": {
         const id = String(args.id);
+        const timeoutMs = assertAgentWaitTimeoutMs(args.timeoutMs);
+        const waitOptions = timeoutMs !== undefined || context.signal
+          ? {
+              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              ...(context.signal ? { signal: context.signal } : {}),
+            }
+          : undefined;
         if (this.residency?.hasAgent(id)) {
           const status = this.residency.statusAgent(id);
           context.activity?.({ type: "entity", id, kind: "agent", name: status.name });
           context.update(`Waiting for durable agent ${status.name}`);
-          return this.residency.waitAgent(id, context.signal);
+          return timeoutMs !== undefined
+            ? this.residency.waitAgent(id, context.signal, timeoutMs)
+            : this.residency.waitAgent(id, context.signal);
         }
         let status: ReturnType<AgentManager["status"]>;
         try {
@@ -806,7 +816,9 @@ export class AgentsProvider implements FabricProvider {
           const durable = this.residency.statusAgent(id);
           context.activity?.({ type: "entity", id, kind: "agent", name: durable.name });
           context.update(`Waiting for durable agent ${durable.name}`);
-          return this.residency.waitProjectAgent(id, context.signal);
+          return timeoutMs !== undefined
+            ? this.residency.waitProjectAgent(id, context.signal, timeoutMs)
+            : this.residency.waitProjectAgent(id, context.signal);
         }
         context.activity?.({ type: "entity", id, kind: "agent", name: status.name });
         return waitWithProgress(
@@ -815,6 +827,7 @@ export class AgentsProvider implements FabricProvider {
           id,
           context,
           this.agentToolPreviewEnabled,
+          waitOptions,
         );
       }
       case "status": {

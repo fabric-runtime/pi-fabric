@@ -6,3 +6,27 @@ export const AGENT_STARTUP_RETRY_BASE_DELAY_MS = 500;
  *  dashboard, or session shutdown) is terminal and never resumed. */
 export const AGENT_RESUME_MAX_ATTEMPTS = 3;
 export const AGENT_RESUME_RETRY_BASE_DELAY_MS = 1_000;
+
+export const MAX_AGENT_TIMEOUT_MS = 24 * 3_600_000;
+/** Default per-run wall-clock budget. It equals the policy ceiling on purpose:
+ *  an orchestration program inherits agents.timeoutMs as its own whole-program
+ *  deadline floor, so any lower default truncates long participants at a
+ *  fraction of the maximum the policy already allows. Narrow one run by setting
+ *  agents.timeoutMs explicitly; per-call values can only raise it. */
+export const DEFAULT_AGENT_TIMEOUT_MS = MAX_AGENT_TIMEOUT_MS;
+export const MAX_AGENT_WAIT_TIMEOUT_MS = MAX_AGENT_TIMEOUT_MS;
+
+export const assertAgentWaitTimeoutMs = (value: unknown): number | undefined => {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > MAX_AGENT_WAIT_TIMEOUT_MS
+  ) {
+    throw new Error(
+      `Invalid agents.wait timeoutMs: expected an integer from 1 to ${MAX_AGENT_WAIT_TIMEOUT_MS}`,
+    );
+  }
+  return value;
+};

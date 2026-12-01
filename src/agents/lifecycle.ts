@@ -1,6 +1,26 @@
 import { Semaphore } from "./semaphore.js";
+import type { AgentHandleInfo, AgentRunRecord, AgentWaitTimeoutSnapshot } from "./types.js";
 
 export const terminalAgentStatuses = new Set(["completed", "failed", "stopped", "timed_out"]);
+
+/**
+ * Normalize an observation-timeout status snapshot to a non-terminal status.
+ * While a run has not settled yet (mid-retry, worktree capture, durable worker
+ * recovery, or between status polls), disk status may briefly hold a terminal
+ * value; never report a terminal status alongside `timedOut: true`.
+ */
+export function toWaitTimeoutSnapshot(
+  snapshot: AgentRunRecord | AgentHandleInfo,
+): AgentWaitTimeoutSnapshot {
+  if (snapshot.status === "queued" || snapshot.status === "running") {
+    return { ...snapshot, status: snapshot.status, timedOut: true };
+  }
+  if ("startedAt" in snapshot) {
+    const { finishedAt: _finishedAt, error: _error, outcome: _outcome, ...live } = snapshot;
+    return { ...live, status: "running", timedOut: true };
+  }
+  return { ...snapshot, status: "running", timedOut: true };
+}
 
 export function assertAgentTask(request: {task: string; recursive?: boolean; extensions?: boolean}): void {
   if (typeof request.task !== "string" || !request.task.trim()) throw new Error("Agent task must not be empty");
