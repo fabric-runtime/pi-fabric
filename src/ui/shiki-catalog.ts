@@ -11,6 +11,15 @@ export const shikiLanguages = (): Record<string, DynamicImportLanguageRegistrati
   languages ??= {
     ...(require("shiki/langs") as typeof import("shiki/langs")).bundledLanguages,
     bend: () => import("./languages/bend.js"),
+    go: async () => {
+      const { default: [grammar] } = await import("@shikijs/langs/go");
+      // Full Go declarations can stall the JS regex engine on one line. Keep lexical scopes only.
+      const patterns = [
+        "comments", "raw_string_literals", "string_literals", "runes", "package_name",
+        "keywords", "storage_types", "language_constants", "numeric_literals", "operators",
+      ].map(rule => ({ include: `#${rule}` }));
+      return { default: [{ ...grammar!, patterns }] };
+    },
   };
 
 export const shikiThemeType = (id: string): "light" | "dark" | undefined => {

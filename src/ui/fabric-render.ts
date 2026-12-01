@@ -387,6 +387,8 @@ export const renderFabricWriteArgumentPreview = (
     if (typeof available[index] === "string") activeIndex = index;
   }
   if (activeIndex < 0) return null;
+  // Highlighting a partial Go write can block the TUI thread inside Shiki.
+  if (languageFromPath(input.bindings[activeIndex]?.path) === "go") return null;
 
   if (input.bindings.length === 1) {
     const binding = input.bindings[0]!;
