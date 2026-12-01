@@ -204,8 +204,12 @@ describe("assessment projection", () => {
   it("trims assessment rows before trace operations in the persisted envelope", () => {
     const recorder = new FabricAssessmentRecorder();
     const trace = new FabricExecutionTraceRecorder(recorder);
-    for (let index = 0; index < 520; index++) {
-      trace.issueCall("pi.bash", { command: `echo ${"x".repeat(900)} ${index}` }).succeed(undefined);
+    // Size the trace to fit inside FABRIC_EXECUTION_DETAILS_MAX_BYTES while
+    // adding assessment pushes the combined envelope over the bound.
+    const operationCount = Math.max(8, Math.floor((FABRIC_EXECUTION_DETAILS_MAX_BYTES - 1_500) / 400));
+    const commandPadding = "x".repeat(250);
+    for (let index = 0; index < operationCount; index++) {
+      trace.issueCall("pi.bash", { command: `echo ${commandPadding} ${index}` }).succeed(undefined);
     }
     const sealed = trace.seal("succeeded", []);
     const assessment = recorder.seal("succeeded");

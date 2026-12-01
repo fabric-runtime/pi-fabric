@@ -2,7 +2,7 @@
 
 The final `fabric_exec` result details form a bounded durable envelope that holds `success`, `trace`, the rich render `audits`, `phases`, and `error`. The privacy-projected trace stays the functional record for compaction, memory, and tool ownership. The audits persist verbatim with full arguments, results, previews, and each call's `nestedToolCallId`. A resumed transcript re-renders and expands the same way as the live one. Collapsed cards provide the visual boundary. The record itself keeps the full data. Final session JSONL details never contain logs, return values, type errors, media payloads, or in-memory media notes.
 
-The serialized final details object never exceeds 512 KiB. Consumers use current traces structurally. The chat renderer allows one compatibility exception. It can match a pre-change bash digest against string literals or named strings already visible in the outer `fabric_exec` arguments, so old previews can show the original command.
+The serialized final details object never exceeds 16 KiB inline. When full render audits exceed that budget, Fabric spills them to a managed scratch sidecar recorded at `auditsPath`, trims inline `audits` to fit, and tracks dropped calls in `omittedCalls`. Expanding a resumed card loads the full audits from `auditsPath` and falls back to the inline summary and `omittedCalls` when the sidecar has been pruned or is unreadable. Consumers use current traces structurally. The chat renderer allows one compatibility exception. It can match a pre-change bash digest against string literals or named strings already visible in the outer `fabric_exec` arguments, so old previews can show the original command.
 
 ## Envelope
 
@@ -12,9 +12,10 @@ interface FabricPersistedExecutionDetailsV1 {
   trace: FabricExecutionTraceV1;
   assessment?: FabricAssessmentTraceV1; // only with trace.assessment
   audits: FabricLegacyRenderAudit[];
+  auditsPath?: string; // managed scratch sidecar when full audits spilled
   phases: string[];
   error?: string;
-  omittedCalls?: { count: number; done: number }; // audits the size bound dropped
+  omittedCalls?: { count: number; done: number; failed?: number; internal?: number }; // audits the size bound dropped
 }
 
 interface FabricExecutionTraceV1 {
@@ -135,7 +136,7 @@ interface FabricAssessmentTraceV1 {
 }
 ```
 
-Usage and model come only from what an operation already reports: agent run results (`usage`, `model`, including handoff `agent`), Jev `input_tokens`/`output_tokens`, provider results that carry the same shapes, and auto-approval classifier decisions. The projection holds no arguments, results, code, or error prose. It keeps at most 1,024 operation rows and 128 KiB. Totals still count every observed operation. Inside the 512 KiB envelope, assessment rows trim after display audits and before any trace operation. `isFabricAssessmentTraceV1` and `readFabricAssessmentTraceV1`, exported from the lightweight `pi-fabric/assessment` subpath, guard it.
+Usage and model come only from what an operation already reports: agent run results (`usage`, `model`, including handoff `agent`), Jev `input_tokens`/`output_tokens`, provider results that carry the same shapes, and auto-approval classifier decisions. The projection holds no arguments, results, code, or error prose. It keeps at most 1,024 operation rows and 128 KiB. Totals still count every observed operation. Inside the 16 KiB inline envelope, assessment rows trim after display audits and before any trace operation. `isFabricAssessmentTraceV1` and `readFabricAssessmentTraceV1`, exported from the lightweight `pi-fabric/assessment` subpath, guard it.
 
 ## Reading and rendering traces
 
@@ -143,7 +144,7 @@ The package exports `isFabricExecutionTraceV1`, `isFabricExecutionTraceOperation
 
 Each persisted audit keeps its `nestedToolCallId`, the same opaque id a [proxied `tool_result`](providers.md#nested-tool_result-proxy) carries as `toolCallId`, with `startedAt` and `endedAt`. A tracing extension can join an audit to the live event by that id, and build a span for a call that failed before any `tool_result`. The field is optional: transcripts written before it persisted, and audits reconstructed from the trace, have none.
 
-Current sessions render resumed cards from the persisted `details.audits`. These audits win over the trace, and they restore full nested read bodies, edit diffs, bash output, and previews on expand. Sessions written before audit persistence hold the trace alone. Their audits come from operation metadata, which keeps bash command text. Each reconstructed audit carries a trace-derived marker, and its missing payloads show `not retained across reload`. The renderer shows no fabricated content. Old sessions that contain `details.audits` and `details.phases` still render through the legacy adapter. For old digest-only bash traces, the renderer matches the digest against literal and named strings that the outer `fabric_exec` arguments already expose. When the renderer finds no exact command, it drops the digest and shows no hash.
+Current sessions render resumed cards from the persisted `details.audits`, loading the full audits from `details.auditsPath` on expand when inline audits spilled to a managed scratch sidecar. These audits win over the trace, and they restore full nested read bodies, edit diffs, bash output, and previews on expand. Sessions written before audit persistence hold the trace alone. Their audits come from operation metadata, which keeps bash command text. Each reconstructed audit carries a trace-derived marker, and its missing payloads show `not retained across reload`. The renderer shows no fabricated content. Old sessions that contain `details.audits` and `details.phases` still render through the legacy adapter. For old digest-only bash traces, the renderer matches the digest against literal and named strings that the outer `fabric_exec` arguments already expose. When the renderer finds no exact command, it drops the digest and shows no hash.
 
 Compaction and memory read only `toolResult.details.trace`, and both pass it through the trace guard. Compaction emits phases and operations in sequence order with stable `entryId/subordinal` addresses. Memory emits one normalized child per operation with address `<outer-entry-id>/<sequence>`. Neither consumer parses `fabric_exec` source, outer output, operation results, or rendered audit prose to recover calls, files, or failures.
 
@@ -151,4 +152,4 @@ An invalid or unknown trace, when present, blocks semantic legacy reinterpretati
 
 ## Limitations
 
-Persisted audits are verbatim. Resumed final rendering shows read bodies, edit diffs, write bodies, bash output, agent tasks, and provider results. Durable traces still store bounded projections. Bash command text stays in the trace, and arbitrary argument or result content never enters it. That exclusion covers discovery queries, workflow descriptions and data, external and MCP arguments, and provider results. When arguments are omitted from the trace, generic failure resolution keeps only the ref identity. The envelope stays bounded. Past 512 KiB, display-only audits trim first, and `omittedCalls` counts the dropped audits so the resumed card still reports every call. Trace-only cards, old or trimmed, render `not retained across reload` markers for content the session record does not hold. Workflow activity content stays available only while the live execution result or activity store remains in memory.
+Persisted audits are verbatim. Resumed final rendering shows read bodies, edit diffs, write bodies, bash output, agent tasks, and provider results. Durable traces still store bounded projections. Bash command text stays in the trace, and arbitrary argument or result content never enters it. That exclusion covers discovery queries, workflow descriptions and data, external and MCP arguments, and provider results. When arguments are omitted from the trace, generic failure resolution keeps only the ref identity. The inline envelope stays bounded. Past 16 KiB, full audits spill to a managed scratch sidecar (`auditsPath`) when available, display-only inline audits trim first, and `omittedCalls` counts the dropped audits so the resumed card still reports every call even after sidecar pruning. Trace-only cards, old or trimmed, render `not retained across reload` markers for content the session record does not hold. Workflow activity content stays available only while the live execution result or activity store remains in memory.
