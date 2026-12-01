@@ -223,6 +223,14 @@ pi.write({ path: "nested.md", metadata: { content: π.wrong }, text: π.right })
     ]);
   });
 
+  it("skips the streaming write preview for Go files", () => {
+    expect(renderFabricWriteArgumentPreview({
+      bindings: [{ path: "main.go", stringKey: "source" }],
+      strings: { source: "package main" },
+      expanded: false,
+    }, plainTheme)).toBeNull();
+  });
+
   it("renders a growing single π value during argument composition", () => {
     const streaming = renderFabricWriteArgumentPreview(
       {

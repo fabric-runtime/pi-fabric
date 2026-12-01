@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { shikiLanguages } from "../src/ui/shiki-catalog.js";
 import {
   configureHighlighting,
   highlightCode,
@@ -34,6 +35,34 @@ const CPP = [
   " */",
   "static void stop_audio_control(int);",
 ].join("\n");
+
+it("uses the lexical Go grammar for snippets and file-backed previews", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-fabric-go-"));
+  const path = join(dir, "store.go");
+  const lines = [
+    "package store", "func read(load func(string) error) error {",
+    "  return load(`first", "second`)", "}",
+  ];
+  try {
+    writeFileSync(path, lines.join("\n"));
+    const { default: [preview] } = await shikiLanguages().go!();
+    const { default: [bundled] } = await import("@shikijs/langs/go");
+    expect(preview!.patterns).not.toEqual(bundled!.patterns);
+    await initHighlighting("dark-plus");
+    const invalidate = vi.fn();
+    await vi.waitFor(() => {
+      expect(highlightFileLines(path, "go", 0, lines.length, invalidate)).not.toBeNull();
+    }, { timeout: 5_000 });
+    const file = highlightFileLines(path, "go", 0, lines.length)!;
+    const snippet = highlightCode(lines.join("\n"), "go")!;
+    expect(file.map(line => line.raw)).toEqual(lines);
+    expect(file.map(line => line.ansi)).toEqual(snippet);
+    expect(snippet[1]).toMatch(/\x1b\[38;2;[\d;]+mfunc/);
+    expect(snippet[3]).toMatch(/\x1b\[38;2;[\d;]+msecond/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe("fabric file highlight coverage", () => {
   let dir: string;
