@@ -81,15 +81,19 @@ function formatBytes(bytes: number): string {
   return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GiB` : `${mb.toFixed(1)} MiB`;
 }
 
-function readShowThinkingDefault(agentDir?: string): boolean {
+function readThinTuiSettings(agentDir?: string): { showThinking: boolean; showHardwareCursor: boolean } {
   try {
     const dir = agentDir ?? path.join(os.homedir(), ".pi", "agent");
     const raw = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as {
       hideThinkingBlock?: boolean;
+      showHardwareCursor?: boolean;
     };
-    return raw.hideThinkingBlock !== true;
+    return {
+      showThinking: raw.hideThinkingBlock !== true,
+      showHardwareCursor: raw.showHardwareCursor === true,
+    };
   } catch {
-    return true;
+    return { showThinking: true, showHardwareCursor: false };
   }
 }
 
@@ -300,11 +304,14 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   let terminal: ProcessTerminal;
   let tui: TuiMainScreen;
   let currentSummary: DaemonConversationSummary;
+  const tuiSettings = readThinTuiSettings(parsed.agentDir);
   try {
     theme = loadFabricCliTheme(parsed.agentDir);
     ({ applyImmutable } = await import("@earendil-works/chord/delta"));
     terminal = new ProcessTerminal();
-    tui = new TuiMainScreen(terminal, true);
+    // Default showHardwareCursor to false (matching Pi) so the hardware cursor
+    // stays hidden and never flickers between the editor and the loader line.
+    tui = new TuiMainScreen(terminal, tuiSettings.showHardwareCursor);
     if (attachId) {
       currentSummary = await client.getConversation(attachId);
     } else {
@@ -319,7 +326,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   let previousConversationId: string | undefined;
   let olderEntries: RenderedEntry[] = [];
   let cachedStatus: DaemonStatusSnapshot | undefined;
-  let showThinking = readShowThinkingDefault(parsed.agentDir);
+  let showThinking = tuiSettings.showThinking;
   let expandTools = false;
   let systemNotice: string | undefined;
   let systemNoticeLevel: "info" | "warning" | "error" = "warning";
@@ -369,6 +376,10 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   editor.setAutocompleteProvider(new CombinedAutocompleteProvider(allSlashCommands, currentSummary.cwd));
 
   const loader = new Loader(tui, theme.accent, theme.muted, "Working...");
+  // Loader starts its animation interval in the constructor; stop until a turn is active.
+  loader.stop();
+  let loaderActive = false;
+  let lastLoaderMessage = "Working...";
 
   tui.addChild(headerContainer);
   tui.addChild(transcriptContainer);
@@ -596,20 +607,29 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
         }
       }
       if (extWorkingVisible) {
-        loader.setMessage(
+        const nextMessage =
           extWorkingMessage ??
-            (live.tools?.some((t) => t.status === "sleeping")
-              ? "Waiting for approval..."
-              : `Turn ${live.run.turns || 1} running (Esc to abort)...`),
-        );
-        loader.start();
-        liveContainer.addChild(new Spacer(1));
+          (live.tools?.some((t) => t.status === "sleeping")
+            ? "Waiting for approval..."
+            : `Turn ${live.run.turns || 1} running (Esc to abort)...`);
+        if (nextMessage !== lastLoaderMessage) {
+          lastLoaderMessage = nextMessage;
+          loader.setMessage(nextMessage);
+        }
+        if (!loaderActive) {
+          loaderActive = true;
+          loader.start();
+        }
         liveContainer.addChild(loader);
-      } else {
+      } else if (loaderActive) {
+        loaderActive = false;
         loader.stop();
       }
     } else {
-      loader.stop();
+      if (loaderActive) {
+        loaderActive = false;
+        loader.stop();
+      }
       if (live?.runFailure) {
         liveContainer.addChild(new Spacer(1));
         liveContainer.addChild(
