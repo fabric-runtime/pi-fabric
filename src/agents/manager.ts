@@ -101,7 +101,8 @@ import type {
   AgentTransportLaunch,
   AgentUsage,
 } from "./types.js";
-import { WorktreeManager, type AgentWorktreeResult } from "./worktree-manager.js";
+import { WorktreeManager, type AgentWorktreeResult, type WorktreeCleanupPolicy } from "./worktree-manager.js";
+import type { DockerBindMountProbe } from "./worktree-mount-guard.js";
 import { worktreeRollbackError } from "./clone-first-worktree.js";
 import { writeForkSession, writeHandoffSession } from "./handoff.js";
 import {
@@ -266,6 +267,7 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
   branch?: string;
   worktree?: string;
   worktreeResult?: AgentWorktreeResult;
+  worktreeCapture?: Promise<void>;
   nestedSnapshot?: AgentRunRecord[];
   nestedSnapshotAt?: number;
   /** Routed child dialogs in flight; aborted at settlement and when a durable hosted run is detached. */
@@ -623,7 +625,7 @@ const failedRecord = (
 export class AgentManager {
   readonly #runs = new Map<string, ManagedAgent>();
   readonly #semaphore: AgentAdmission;
-  readonly #worktrees = new WorktreeManager();
+  readonly #worktrees: WorktreeManager;
   readonly #runRoot: string;
   readonly #managedTempRoot: boolean;
   readonly #parentOwnedRunRoot: boolean;
@@ -736,9 +738,14 @@ export class AgentManager {
       executorRuntime?: () => string | undefined;
       /** Optional shared pi-durable daemon client override (paths/client for CLI & tests). */
       sharedDaemon?: import("../daemon/client.js").DaemonClientOptions & { client?: import("../daemon/client.js").FabricDaemonClient };
+      /** Test seam for overriding the Docker bind-mount safety probe before worktree removal. */
+      dockerMountProbe?: DockerBindMountProbe;
     } = {},
   ) {
     this.#semaphore = new AgentAdmission(config.maxConcurrent, Infinity, config.maxDepth);
+    this.#worktrees = new WorktreeManager(
+      options.dockerMountProbe ? { dockerMountProbe: options.dockerMountProbe } : undefined,
+    );
     this.#managedTempRoot = options.runRoot === undefined && process.env.PI_FABRIC_RUN_ROOT === undefined;
     this.#runRoot =
       options.runRoot ?? process.env.PI_FABRIC_RUN_ROOT ?? fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-runs-"));
@@ -2557,6 +2564,13 @@ export class AgentManager {
     );
     const transports = [...all.map((managed) => managed.transport), ...this.#unregisteredTransports];
     const alive = await Promise.all(transports.map((transport) => transport.isAlive().catch(() => true)));
+    if (this.#worktreeCleanupPolicy() !== "manual") {
+      for (let index = 0; index < all.length; index++) {
+        const managed = all[index]!;
+        if (!managed.settled || managed.residency === "durable" || managed.workerDetached || alive[index]) continue;
+        await this.#autoCleanupWorktree(managed, undefined, { transportDead: true });
+      }
+    }
     // A failed stop is not authority to delete a child's working files.
     if (detached.length === 0 && !alive.some(Boolean)) {
       this.#unregisteredTransports.clear();
@@ -2615,6 +2629,9 @@ export class AgentManager {
       return typeof finishedAt === "number" && now - finishedAt >= this.#retention.oneShotRunMs;
     });
     for (const managed of expired) {
+      if (this.#worktreeCleanupPolicy() !== "manual") {
+        await this.#autoCleanupWorktree(managed);
+      }
       await removeTree(managed.runDirectory).catch(() => undefined);
       if (!fs.existsSync(managed.runDirectory)) this.#runs.delete(managed.id);
     }
@@ -2865,6 +2882,7 @@ export class AgentManager {
         // even if a readable but stale running record remains on disk.
         if (!managed.hosted) managed.unpersistedResult = failed;
       }
+      await this.#captureWorktree(managed).catch(() => undefined);
       this.#settle(managed, failed);
     }
   }
@@ -2989,12 +3007,63 @@ export class AgentManager {
     }
   }
 
-  /** Bounded worktree diff, captured once before settlement. */
-  async #captureWorktree(managed: ManagedAgent): Promise<void> {
-    if (!managed.worktree || managed.worktreeResult || managed.settled) return;
-    // summarize() reports git failures as diffError; anything else leaves the result unset.
-    const summary = await this.#worktrees.summarize(managed.id).catch(() => undefined);
-    if (summary) managed.worktreeResult = summary;
+  #worktreeCleanupPolicy(): WorktreeCleanupPolicy {
+    return this.config.worktree?.cleanup ?? "on-close";
+  }
+
+  /**
+   * Automatically remove a settled, session-owned worktree only when the child
+   * transport is no longer alive, the worktree has no tracked/untracked changes
+   * or commits ahead of baseRef, branch ownership is intact, and no Docker bind
+   * mount overlaps the path.
+   */
+  async #autoCleanupWorktree(
+    managed: ManagedAgent,
+    summary?: AgentWorktreeResult,
+    options: { transportDead?: boolean } = {},
+  ): Promise<boolean> {
+    if (!managed.worktree || managed.residency === "durable" || managed.workerDetached) return false;
+    if (!this.#worktrees.get(managed.id)) return false;
+    if (!options.transportDead && (await managed.transport.isAlive().catch(() => true))) return false;
+    if (!(await this.#worktrees.isClean(managed.id, summary))) return false;
+    try {
+      const removed = await this.#worktrees.cleanup(managed.id, true);
+      if (removed && managed.worktreeResult) managed.worktreeResult.kept = false;
+      return removed;
+    } catch {
+      // Refused (e.g. Docker bind mount, probe failure, or locked worktree) or
+      // transient error: leave the worktree and lease intact for explicit cleanup.
+      return false;
+    }
+  }
+
+  /** Bounded worktree diff, captured once before settlement (single-flight). */
+  #captureWorktree(managed: ManagedAgent): Promise<void> {
+    if (!managed.worktree || managed.worktreeResult || managed.settled) return Promise.resolve();
+    if (managed.worktreeCapture) return managed.worktreeCapture;
+    const capture = (async () => {
+      // summarize() reports git failures as diffError; anything else leaves the result unset.
+      const summary = await this.#worktrees.summarize(managed.id).catch(() => undefined);
+      if (summary) {
+        if (
+          this.#worktreeCleanupPolicy() === "on-settle" &&
+          managed.residency !== "durable" &&
+          !summary.diffError &&
+          summary.diffstat.files === 0 &&
+          summary.changedFiles.length === 0
+        ) {
+          // Wait for an exiting worker to release its cwd before removing the worktree.
+          await this.#waitForTransportExit(managed).catch(() => undefined);
+          const removed = await this.#autoCleanupWorktree(managed, summary);
+          if (removed) summary.kept = false;
+        }
+        managed.worktreeResult = summary;
+      }
+    })().finally(() => {
+      if (managed.worktreeCapture === capture) delete managed.worktreeCapture;
+    });
+    managed.worktreeCapture = capture;
+    return capture;
   }
 
   #settle(managed: ManagedAgent, result: AgentRunResult): void {

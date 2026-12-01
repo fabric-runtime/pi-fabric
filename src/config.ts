@@ -298,8 +298,14 @@ export interface FabricAgentConfig {
   sessionExportDir: string;
   /** Admission policy for the model a child process actually reports. */
   modelAdmission: FabricModelAdmission;
-  /** Managed worktree directory, branch template, setup command, and backend ("git" | "ovnfs" | "auto"). */
-  worktree?: { root?: string; branch?: string; setup?: string; backend?: "auto" | "git" | "ovnfs" };
+  /** Managed worktree directory, branch template, setup command, backend ("git" | "ovnfs" | "auto"), and cleanup policy ("on-close" | "on-settle" | "manual"). */
+  worktree?: {
+    root?: string;
+    branch?: string;
+    setup?: string;
+    backend?: "auto" | "git" | "ovnfs";
+    cleanup?: "manual" | "on-close" | "on-settle";
+  };
   /** Child UI dialogs: "cancel" (absent) or "route" to the parent UI or a decision. */
   childQuestions?: "cancel" | "route";
   /** Routed child question deadline; absent means 10 minutes. */
@@ -1430,6 +1436,11 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
             objectValue(agents.worktree).backend === "git" ||
             objectValue(agents.worktree).backend === "ovnfs"
           ? { backend: objectValue(agents.worktree).backend as "auto" | "git" | "ovnfs" }
+          : {}),
+        ...(objectValue(agents.worktree).cleanup === "manual" ||
+            objectValue(agents.worktree).cleanup === "on-close" ||
+            objectValue(agents.worktree).cleanup === "on-settle"
+          ? { cleanup: objectValue(agents.worktree).cleanup as "manual" | "on-close" | "on-settle" }
           : {}),
       } } : {}),
       ...(agents.childQuestions === "route" ? { childQuestions: "route" as const } : {}),

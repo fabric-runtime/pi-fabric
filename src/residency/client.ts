@@ -11,6 +11,7 @@ import type { FabricAgentLog, AgentHandleInfo, AgentRunRecord, AgentRunRequest, 
 import { constrainChildToolSelection, readChildToolAllowlist } from "../core/child-tool-allowlist.js";
 import { resolveAgentCwd } from "../agents/manager.js";
 import { BUILT_IN_RUNNER_IDS, requireAgentRunner } from "../agents/runner-registry.js";
+import { assertWorktreeNotDockerMounted } from "../agents/worktree-mount-guard.js";
 import { assertWorktreePathSafe, isFabricWorktreePath } from "../agents/worktree-paths.js";
 import { isValidOvnfsCheckoutName, preserveOvnfsBranch, removeOvnfsWorktree } from "../agents/ovnfs-worktree.js";
 import { hasWorkerRecovery } from "../agents/worker-recovery.js";
@@ -544,6 +545,7 @@ export class ResidencyClient {
       const gitRoot = metadata.worktreeGitRoot ?? this.options.config.projectRoot;
       if (metadata.worktreeBackend === "ovnfs" && metadata.ovnfsName) {
         const worktree = metadata.handle.worktree;
+        await assertWorktreeNotDockerMounted(worktree);
         if (deleteBranch && metadata.handle.branch && fs.existsSync(path.join(worktree, ".git"))) {
           const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktree, timeoutMs: 30_000 })).stdout.trim();
           if (actualBranch !== metadata.handle.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
@@ -565,6 +567,7 @@ export class ResidencyClient {
         // a root recorded through a symlink (macOS /var, /tmp) still owns its worktrees.
         const canonicalGitRoot = fs.existsSync(gitRoot) ? fs.realpathSync.native(gitRoot) : gitRoot;
         assertWorktreePathSafe(canonicalGitRoot, worktree);
+        await assertWorktreeNotDockerMounted(worktree);
         if (deleteBranch && metadata.handle.branch) {
           const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktree, timeoutMs: 30_000 })).stdout.trim();
           if (actualBranch !== metadata.handle.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");

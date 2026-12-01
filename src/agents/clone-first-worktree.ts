@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { cloneTree, CowUnavailableError, CLONE_SKIP_PREFIXES } from "./cow-clone.js";
 import { executeFile } from "./transports/process-utils.js";
+import { assertWorktreeNotDockerMounted, type DockerBindMountProbe } from "./worktree-mount-guard.js";
 import { assertWorktreePathSafe, ensureWorktreeExclude, isFabricWorktreePath } from "./worktree-paths.js";
 
 export interface CloneFirstWorktreeAdd {
@@ -13,6 +14,12 @@ export interface CloneFirstWorktreeAdd {
   detach?: boolean;
   quiet?: boolean;
   startPoint?: string;
+  dockerMountProbe?: DockerBindMountProbe;
+}
+
+export interface RemoveWorktreeOptions {
+  dockerMountProbe?: DockerBindMountProbe;
+  skipMountCheck?: boolean;
 }
 
 export interface CloneFirstWorktreeResult {
@@ -59,17 +66,35 @@ export const addCloneFirstWorktree = async (
   } catch (error) {
     // `-B` may have reset a branch that existed before; only `-b` created it here.
     const branch = options.branch?.flag === "-b" ? options.branch.name : undefined;
-    try { await removeWorktree(options.gitRoot, dest, branch); }
-    catch (cleanupError) { throw worktreeRollbackError(options.gitRoot, dest, branch, error, cleanupError); }
+    try {
+      await removeWorktree(
+        options.gitRoot,
+        dest,
+        branch,
+        options.dockerMountProbe ? { dockerMountProbe: options.dockerMountProbe } : undefined,
+      );
+    } catch (cleanupError) {
+      throw worktreeRollbackError(options.gitRoot, dest, branch, error, cleanupError);
+    }
     throw error;
   }
 };
 
 /**
- * Remove a worktree, then its branch when one is named. The branch is deleted
- * even when the worktree removal fails; the first failure is rethrown.
+ * Remove a worktree, then its branch when one is named. Refuses before touching
+ * disk or Git refs if a Docker container bind-mounts an overlapping path.
+ * Once removal proceeds, the branch is deleted even when worktree removal fails;
+ * the first failure is rethrown.
  */
-export const removeWorktree = async (gitRoot: string, worktree: string, branch?: string): Promise<void> => {
+export const removeWorktree = async (
+  gitRoot: string,
+  worktree: string,
+  branch?: string,
+  options: RemoveWorktreeOptions = {},
+): Promise<void> => {
+  if (!options.skipMountCheck) {
+    await assertWorktreeNotDockerMounted(path.resolve(gitRoot, worktree), options.dockerMountProbe);
+  }
   let failure: unknown;
   try {
     await executeFile("git", ["worktree", "remove", "--force", worktree], { cwd: gitRoot, timeoutMs: 60_000 });
