@@ -81,13 +81,15 @@ Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
 
 ## Standalone `pi-fabric` CLI & TUI
 
-Bare interactive `pi-fabric` launches Pi's native `InteractiveMode` with
-`pi-fabric` and every user Pi extension loaded (editor overlays, `/fabric`
-dashboard, thinking traces, `/hide-models`, themes, and keybindings), while
-routing spawned agents and persistent actors through the shared sharded
+Bare interactive `pi-fabric` launches Pi's native `InteractiveMode` backed by
+per-session `pi-durable` SQLite WAL storage (`<agentDir>/durable-sessions/`),
+with `pi-fabric` and every user Pi extension loaded natively (editor overlays,
+`/fabric` dashboard, thinking traces, `/hide-models`, themes, and keybindings),
+while routing spawned agents and persistent actors through the shared sharded
 `pi-durable` daemon. Headless modes (`-p`, `--mode json|rpc`), `daemon`,
 `attach`, and `--thin-tui` talk directly over the daemon socket without
-importing `@earendil-works/pi-coding-agent`:
+importing `@earendil-works/pi-coding-agent` (`--compat-pi` delegates directly to
+non-durable vanilla Pi):
 
 ```sh
 # Interactive Pi UI with pi-fabric + all Pi extensions (shared daemon for agents/actors)

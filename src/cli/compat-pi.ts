@@ -2,7 +2,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { modelsAreEqual, type ImageContent, type Model } from "@earendil-works/pi-ai";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type {
+  AgentSessionRuntime,
+  AgentSessionRuntimeDiagnostic,
+  Args,
+  CreateAgentSessionRuntimeFactory,
+  LoadExtensionsResult,
+  ProjectTrustContext,
+  ProjectTrustEventResult,
+  ProjectTrustStore,
+  ProjectTrustUpdate,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { openInteractiveDurableStorage } from "../durable/interactive-storage.js";
 import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
+import { createDurableInteractiveSession } from "../durable/session.js";
 
 const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
 
@@ -10,6 +27,17 @@ function expandHome(input: string): string {
   if (input === "~") return os.homedir();
   if (input.startsWith("~/") || input.startsWith("~\\")) return path.join(os.homedir(), input.slice(2));
   return input;
+}
+
+function isLocalPathSpec(value: string): boolean {
+  return (
+    value.startsWith(".") ||
+    value.startsWith("/") ||
+    value.startsWith("~") ||
+    /^[a-zA-Z]:[\\/]/.test(value) ||
+    value.includes("/") ||
+    value.includes("\\")
+  );
 }
 
 function isPiFabricSpec(raw: string, baseDir: string): boolean {
@@ -22,7 +50,9 @@ function isPiFabricSpec(raw: string, baseDir: string): boolean {
   const resolved = path.resolve(baseDir, expandHome(trimmed));
   try {
     const stat = fs.statSync(resolved);
-    const pkgPath = stat.isDirectory() ? path.join(resolved, "package.json") : path.join(path.dirname(resolved), "..", "package.json");
+    const pkgPath = stat.isDirectory()
+      ? path.join(resolved, "package.json")
+      : path.join(path.dirname(resolved), "..", "package.json");
     if (fs.existsSync(pkgPath)) {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { name?: string };
       if (pkg.name === "pi-fabric") return true;
@@ -56,8 +86,7 @@ function settingsDeclaresPiFabric(settingsPath: string): boolean {
 function resolveSelfExtensionPath(): string {
   const jsPath = fileURLToPath(new URL("../extension-bootstrap.js", import.meta.url));
   if (fs.existsSync(jsPath)) return jsPath;
-  const tsPath = fileURLToPath(new URL("../extension-bootstrap.ts", import.meta.url));
-  return tsPath;
+  return fileURLToPath(new URL("../extension-bootstrap.ts", import.meta.url));
 }
 
 function extractInteractiveArgs(rawArgv: string[]): {
@@ -78,12 +107,12 @@ function extractInteractiveArgs(rawArgv: string[]): {
     if (arg === "--compat-pi") continue;
     if (arg === "--cwd") {
       const next = rawArgv[++i];
-      if (next) cwdOverride = path.resolve(next);
+      if (next) cwdOverride = path.resolve(expandHome(next));
       continue;
     }
     if (arg.startsWith("--cwd=")) {
       const value = arg.slice("--cwd=".length);
-      if (value) cwdOverride = path.resolve(value);
+      if (value) cwdOverride = path.resolve(expandHome(value));
       continue;
     }
     if (arg === "-ne" || arg === "--no-extensions") {
@@ -92,13 +121,11 @@ function extractInteractiveArgs(rawArgv: string[]): {
       continue;
     }
     if (arg === "--agent-dir" && rawArgv[i + 1]) {
-      agentDirOverride = path.resolve(rawArgv[i + 1]!);
-      piArgv.push(arg, rawArgv[++i]!);
+      agentDirOverride = path.resolve(expandHome(rawArgv[++i]!));
       continue;
     }
     if (arg.startsWith("--agent-dir=")) {
-      agentDirOverride = path.resolve(arg.slice("--agent-dir=".length));
-      piArgv.push(arg);
+      agentDirOverride = path.resolve(expandHome(arg.slice("--agent-dir=".length)));
       continue;
     }
     if ((arg === "-e" || arg === "--extension") && rawArgv[i + 1]) {
@@ -125,40 +152,768 @@ function extractInteractiveArgs(rawArgv: string[]): {
   };
 }
 
+const stripUtf8Bom = (text: string): string => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+
+async function prepareInitialMessage(
+  fileArgs: readonly string[],
+  messages: string[],
+  cwd: string,
+  detectImageMime: (filePath: string) => Promise<string | null>,
+): Promise<{ initialMessage?: string; initialImages?: ImageContent[]; remainingMessages: string[] }> {
+  const remaining = [...messages];
+  if (fileArgs.length === 0) {
+    const first = remaining.shift();
+    return {
+      ...(first !== undefined ? { initialMessage: first } : {}),
+      remainingMessages: remaining,
+    };
+  }
+
+  let fileText = "";
+  const images: ImageContent[] = [];
+  for (const rawArg of fileArgs) {
+    const absolutePath = path.resolve(cwd, expandHome(rawArg));
+    if (!fs.existsSync(absolutePath)) {
+      throw new Error(`File not found: ${absolutePath}`);
+    }
+    const stat = fs.statSync(absolutePath);
+    if (stat.size === 0) continue;
+    const mimeType = await detectImageMime(absolutePath);
+    if (mimeType) {
+      const data = fs.readFileSync(absolutePath).toString("base64");
+      images.push({ type: "image", mimeType, data });
+      fileText += `<file name="${absolutePath}"></file>\n`;
+    } else {
+      const content = stripUtf8Bom(fs.readFileSync(absolutePath, "utf8"));
+      fileText += `<file name="${absolutePath}">\n${content}\n</file>\n`;
+    }
+  }
+
+  const first = remaining.shift() ?? "";
+  const combined = `${fileText}${first}`.trim();
+  return {
+    ...(combined ? { initialMessage: combined } : {}),
+    ...(images.length > 0 ? { initialImages: images } : {}),
+    remainingMessages: remaining,
+  };
+}
+
+async function resolveSessionPathArg(
+  sessionArg: string,
+  cwd: string,
+  sessionDir: string | undefined,
+  SessionManagerCtor: typeof SessionManager,
+): Promise<{ type: "path" | "local" | "global"; path: string; cwd?: string } | { type: "not_found"; arg: string }> {
+  if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
+    return { type: "path", path: path.resolve(cwd, expandHome(sessionArg)) };
+  }
+  const exact = SessionManagerCtor.findById(cwd, sessionArg, sessionDir);
+  if (exact) return { type: "local", path: exact };
+  const localSessions = await SessionManagerCtor.list(cwd, sessionDir);
+  const localMatch = localSessions.find((session) => session.id.startsWith(sessionArg));
+  if (localMatch) return { type: "local", path: localMatch.path };
+  const allSessions = await SessionManagerCtor.listAll(sessionDir);
+  const globalMatch =
+    allSessions.find((session) => session.id === sessionArg) ??
+    allSessions.find((session) => session.id.startsWith(sessionArg));
+  if (globalMatch) return { type: "global", path: globalMatch.path, cwd: globalMatch.cwd };
+  return { type: "not_found", arg: sessionArg };
+}
+
+async function flushStdout(): Promise<void> {
+  if (process.stdout.writableLength > 0) {
+    await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+  }
+}
+
+async function pickSessionInteractively(
+  cwd: string,
+  sessionDir: string | undefined,
+  agentDir: string,
+  settingsManager: SettingsManager,
+  sdk: typeof import("@earendil-works/pi-coding-agent"),
+): Promise<string | null> {
+  const {
+    KeybindingsManager: TuiKeybindingsManager,
+    ProcessTerminal,
+    TUI_KEYBINDINGS,
+    TuiMainScreen,
+    setCapabilityOverrides,
+    setKeybindings,
+  } = await import("@earendil-works/pi-tui");
+  setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
+  // Transient picker: do not start a persistent fs.watch theme watcher.
+  sdk.initTheme(settingsManager.getTheme(), false);
+  setKeybindings(new TuiKeybindingsManager(TUI_KEYBINDINGS));
+  const terminal = new ProcessTerminal();
+  const ui = new TuiMainScreen(terminal, settingsManager.getShowHardwareCursor(), agentDir);
+  ui.setClearOnShrink(settingsManager.getClearOnShrink());
+  return new Promise<string | null>((resolve) => {
+    let resolved = false;
+    const stopUi = async (): Promise<void> => {
+      ui.stop();
+      await flushStdout();
+    };
+    const done = (selected: string | null) => {
+      if (resolved) return;
+      resolved = true;
+      void stopUi().then(() => resolve(selected));
+    };
+    const selector = new sdk.SessionSelectorComponent(
+      (onProgress, signal) => sdk.SessionManager.list(cwd, sessionDir, onProgress, signal),
+      (onProgress, signal) => sdk.SessionManager.listAll(sessionDir, onProgress, signal),
+      (selectedPath) => done(selectedPath),
+      () => done(null),
+      () => {
+        if (resolved) return;
+        resolved = true;
+        void stopUi().then(() => process.exit(0));
+      },
+      () => ui.requestRender(),
+      { showRenameHint: false },
+    );
+    // Register the selector's Pi KeybindingsManager (including user keybindings.json)
+    // globally so child TUI inputs and SelectList honor user-configured keys.
+    const selectorKeybindings = (selector as unknown as { keybindings?: Parameters<typeof setKeybindings>[0] })
+      .keybindings;
+    if (selectorKeybindings) {
+      setKeybindings(selectorKeybindings);
+    }
+    ui.addChild(selector);
+    ui.setFocus(selector.getSessionList());
+    ui.start();
+  });
+}
+
+function canonicalizeCwdForTrust(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+async function resolveProjectTrustInteractive(options: {
+  cwd: string;
+  trustStore: ProjectTrustStore;
+  defaultProjectTrust: "ask" | "always" | "never";
+  extensionsResult: LoadExtensionsResult;
+  projectTrustContext: ProjectTrustContext | undefined;
+  onExtensionError: (message: string) => void;
+}): Promise<boolean> {
+  const { cwd, trustStore, defaultProjectTrust, extensionsResult, projectTrustContext, onExtensionError } = options;
+
+  const fallbackTrustContext: ProjectTrustContext = projectTrustContext ?? {
+    cwd,
+    mode: "tui",
+    hasUI: false,
+    ui: {
+      select: async () => undefined,
+      confirm: async () => false,
+      input: async () => undefined,
+      notify: () => {},
+    },
+  };
+
+  for (const extension of extensionsResult.extensions) {
+    const handlers = extension.handlers.get("project_trust");
+    if (!handlers || handlers.length === 0) continue;
+    for (const handler of handlers) {
+      try {
+        const result = (await handler({ type: "project_trust", cwd }, fallbackTrustContext)) as
+          | ProjectTrustEventResult
+          | undefined;
+        if (result && (result.trusted === "yes" || result.trusted === "no")) {
+          const trusted = result.trusted === "yes";
+          if (result.remember === true) {
+            trustStore.set(cwd, trusted);
+          }
+          return trusted;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        onExtensionError(`Extension "${extension.path}" project_trust error: ${message}`);
+      }
+    }
+  }
+
+  const decision = trustStore.get(cwd);
+  if (decision !== null) return decision;
+
+  if (defaultProjectTrust === "always") return true;
+  if (defaultProjectTrust === "never") return false;
+  if (!fallbackTrustContext.hasUI) return false;
+
+  const trustPath = canonicalizeCwdForTrust(cwd);
+  const parentPath = path.dirname(trustPath);
+  const trustOptions: Array<{ label: string; trusted: boolean; updates: ProjectTrustUpdate[] }> = [
+    { label: "Trust", trusted: true, updates: [{ path: trustPath, decision: true }] },
+  ];
+  if (parentPath !== trustPath) {
+    trustOptions.push({
+      label: `Trust parent folder (${parentPath})`,
+      trusted: true,
+      updates: [
+        { path: parentPath, decision: true },
+        { path: trustPath, decision: null },
+      ],
+    });
+  }
+  trustOptions.push(
+    { label: "Trust (this session only)", trusted: true, updates: [] },
+    { label: "Do not trust", trusted: false, updates: [{ path: trustPath, decision: false }] },
+    { label: "Do not trust (this session only)", trusted: false, updates: [] },
+  );
+
+  const prompt = `Trust project folder?\n${cwd}\n\nThis allows pi to load .pi settings and resources, install missing project packages, and execute project extensions.`;
+  const selectedLabel = await fallbackTrustContext.ui.select(
+    prompt,
+    trustOptions.map((option) => option.label),
+    { blockedKind: "permission" } as Parameters<ProjectTrustContext["ui"]["select"]>[2],
+  );
+  const selected = trustOptions.find((option) => option.label === selectedLabel);
+  if (!selected) return false;
+  if (selected.updates.length > 0) {
+    trustStore.setMany(selected.updates);
+  }
+  return selected.trusted;
+}
+
+export interface CreateDurableInteractiveRuntimeOptions {
+  cwd: string;
+  agentDir: string;
+  sessionManager: SessionManager;
+  parsed: Args;
+  additionalExtensionPaths?: string[];
+  /** Inject `selfExtensionPath` per session cwd whenever global/project settings do not already configure `pi-fabric`. */
+  ensureFabricExtension?: boolean;
+  /** Override path injected by `ensureFabricExtension` (defaults to Fabric's own extension-bootstrap entrypoint). */
+  selfExtensionPath?: string;
+  additionalSkillPaths?: string[];
+  additionalPromptTemplatePaths?: string[];
+  additionalThemePaths?: string[];
+  packageCommandOutput?: "inherit" | "capture";
+}
+
 /**
- * Launch Pi's native `InteractiveMode` CLI (`@earendil-works/pi-coding-agent` `main`)
- * with `pi-fabric` loaded natively so the interactive UI, thinking traces,
- * editor overlays, `/fabric` dashboard, `/hide-models`, and all user extensions
- * are 100% identical to `pi`, while spawned agents and persistent actors route
- * through Tier 1 (the shared sharded `pi-durable` daemon).
+ * Create a Pi `AgentSessionRuntime` whose initial session and every replacement
+ * (`/new`, `/resume`, `/fork`, `/import`) run on `DurableAgent` + per-session
+ * `pi-durable` SQLite WAL storage while preserving 100% of Pi's native
+ * `InteractiveMode`, `ExtensionRunner`, custom TUI renderers, and settings.
+ */
+export async function createDurableInteractiveRuntime(
+  options: CreateDurableInteractiveRuntimeOptions,
+): Promise<{
+  runtime: AgentSessionRuntime;
+  closeActiveDurable(): Promise<void>;
+}> {
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const {
+    createAgentSessionRuntime,
+    createAgentSessionServices,
+    createCodemodeExtension,
+    createMcpExtension,
+    createToolSearchExtension,
+    ProjectTrustStore,
+    SettingsManager: SettingsManagerCtor,
+    hasTrustRequiringProjectResources,
+    resolveCliModel,
+    resolveModelScopeWithDiagnostics,
+  } = sdk;
+
+  const { parsed } = options;
+  const trustStore = new ProjectTrustStore(options.agentDir);
+  const startupGlobalSettings = SettingsManagerCtor.create(options.cwd, options.agentDir, { projectTrusted: false });
+  const projectTrustByCwd = new Map<string, boolean>();
+  const extensionFactories = [
+    { name: "codemode", factory: createCodemodeExtension(), replaceable: true, builtin: true },
+    { name: "tool-search", factory: createToolSearchExtension(), replaceable: true, builtin: true },
+    ...(parsed.noMcp
+      ? []
+      : [{ name: "mcp", factory: createMcpExtension(), replaceable: true, builtin: true }]),
+  ];
+
+  let activeClose: (() => Promise<void>) | undefined;
+  const closeActiveDurable = async (): Promise<void> => {
+    const close = activeClose;
+    activeClose = undefined;
+    if (close) await close();
+  };
+
+  const createRuntime: CreateAgentSessionRuntimeFactory = async ({
+    cwd,
+    agentDir,
+    sessionManager,
+    sessionStartEvent,
+    projectTrustContext,
+  }) => {
+    await closeActiveDurable();
+
+    const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
+    const cachedProjectTrust = projectTrustByCwd.get(cwd);
+    const hasTrustResources = hasTrustRequiringProjectResources(cwd);
+    const shouldResolveProjectTrust =
+      parsed.projectTrustOverride === undefined && cachedProjectTrust === undefined && hasTrustResources;
+    const projectTrusted = shouldResolveProjectTrust
+      ? false
+      : (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(cwd) ?? !hasTrustResources);
+    const runtimeSettingsManager = SettingsManagerCtor.create(cwd, agentDir, { projectTrusted });
+    if (parsed.useTheme !== undefined) {
+      runtimeSettingsManager.applyOverrides({ theme: parsed.useTheme });
+    }
+
+    const baseExtensionPaths = [...(options.additionalExtensionPaths ?? [])];
+    const selfExtensionPath = options.selfExtensionPath ?? resolveSelfExtensionPath();
+    const globalDeclaresFabric = settingsDeclaresPiFabric(path.join(agentDir, "settings.json"));
+    const projectDeclaresFabric = settingsDeclaresPiFabric(path.join(cwd, ".pi", "settings.json"));
+    const runtimeAdditionalExtensionPaths = [...baseExtensionPaths];
+    if (options.ensureFabricExtension && !globalDeclaresFabric) {
+      if (!shouldResolveProjectTrust) {
+        if (!(projectTrusted && projectDeclaresFabric)) {
+          runtimeAdditionalExtensionPaths.unshift(selfExtensionPath);
+        }
+      } else if (!projectDeclaresFabric) {
+        runtimeAdditionalExtensionPaths.unshift(selfExtensionPath);
+      }
+    }
+
+    const services = await createAgentSessionServices({
+      cwd,
+      agentDir,
+      settingsManager: runtimeSettingsManager,
+      modelRuntimeSignal: AbortSignal.timeout(15_000),
+      extensionFlagValues: parsed.unknownFlags,
+      ...(shouldResolveProjectTrust
+        ? {
+            resourceLoaderReloadOptions: {
+              resolveProjectTrust: async ({ extensionsResult }) => {
+                const trusted = await resolveProjectTrustInteractive({
+                  cwd,
+                  trustStore,
+                  defaultProjectTrust: startupGlobalSettings.getDefaultProjectTrust(),
+                  extensionsResult,
+                  projectTrustContext,
+                  onExtensionError: (message) => projectTrustDiagnostics.push({ type: "warning", message }),
+                });
+                projectTrustByCwd.set(cwd, trusted);
+                if (options.ensureFabricExtension && !globalDeclaresFabric && projectDeclaresFabric && !trusted) {
+                  runtimeAdditionalExtensionPaths.unshift(selfExtensionPath);
+                }
+                return trusted;
+              },
+            },
+          }
+        : {}),
+      resourceLoaderOptions: {
+        packageCommandOutput: options.packageCommandOutput ?? "capture",
+        // Always pass the array reference so `resolveProjectTrust` can inject
+        // `selfExtensionPath` if an untrusted project's `.pi/settings.json` is skipped.
+        additionalExtensionPaths: runtimeAdditionalExtensionPaths,
+        ...(options.additionalSkillPaths ? { additionalSkillPaths: options.additionalSkillPaths } : {}),
+        ...(options.additionalPromptTemplatePaths
+          ? { additionalPromptTemplatePaths: options.additionalPromptTemplatePaths }
+          : {}),
+        ...(options.additionalThemePaths ? { additionalThemePaths: options.additionalThemePaths } : {}),
+        ...(parsed.noExtensions !== undefined ? { noExtensions: parsed.noExtensions } : {}),
+        ...(parsed.noMcp ? { disabledBuiltinExtensions: ["mcp"] } : {}),
+        ...(parsed.noSkills !== undefined ? { noSkills: parsed.noSkills } : {}),
+        ...(parsed.noPromptTemplates !== undefined ? { noPromptTemplates: parsed.noPromptTemplates } : {}),
+        ...(parsed.noThemes !== undefined ? { noThemes: parsed.noThemes } : {}),
+        ...(parsed.noContextFiles !== undefined ? { noContextFiles: parsed.noContextFiles } : {}),
+        ...(parsed.systemPrompt !== undefined ? { systemPrompt: parsed.systemPrompt } : {}),
+        ...(parsed.appendSystemPrompt !== undefined ? { appendSystemPrompt: parsed.appendSystemPrompt } : {}),
+        extensionFactories,
+      },
+    });
+
+    const { settingsManager, modelRuntime, resourceLoader } = services;
+    const diagnostics: AgentSessionRuntimeDiagnostic[] = [
+      ...projectTrustDiagnostics,
+      ...services.diagnostics,
+      ...resourceLoader.getExtensions().errors.map(({ path: extPath, error }) => ({
+        type: "error" as const,
+        message: `Failed to load extension "${extPath}": ${error}`,
+      })),
+      ...(resourceLoader.getExtensions().warnings ?? []).map(({ path: extPath, warning }) => ({
+        type: "warning" as const,
+        message: `Extension package "${extPath}": ${warning}`,
+      })),
+    ];
+
+    const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
+    const { scopedModels, diagnostics: modelScopeDiagnostics } =
+      modelPatterns && modelPatterns.length > 0
+        ? await resolveModelScopeWithDiagnostics(modelPatterns, modelRuntime, {
+            signal: AbortSignal.timeout(15_000),
+          })
+        : { scopedModels: [], diagnostics: [] };
+    diagnostics.push(...modelScopeDiagnostics);
+
+    const hasExistingSession = sessionManager.buildSessionContext().messages.length > 0;
+    let selectedModel: Model<any> | undefined;
+    let selectedThinking: ThinkingLevel | undefined;
+    let cliThinkingFromModel = false;
+
+    if (parsed.provider && !parsed.model) {
+      diagnostics.push({
+        type: "error",
+        message: `--provider requires --model (for example: --provider ${parsed.provider} --model <pattern>)`,
+      });
+    }
+    if (parsed.model) {
+      const resolved = resolveCliModel({
+        ...(parsed.provider !== undefined ? { cliProvider: parsed.provider } : {}),
+        cliModel: parsed.model,
+        ...(parsed.thinking !== undefined ? { cliThinking: parsed.thinking } : {}),
+        inlineApiKey: Boolean(parsed.apiKey),
+        modelRuntime,
+      });
+      if (resolved.warning) diagnostics.push({ type: "warning", message: resolved.warning });
+      if (resolved.error) diagnostics.push({ type: "error", message: resolved.error });
+      if (resolved.model) {
+        selectedModel = resolved.model;
+        if (!parsed.thinking && resolved.thinkingLevel) {
+          selectedThinking = resolved.thinkingLevel;
+          cliThinkingFromModel = true;
+        }
+      }
+    }
+    if (!selectedModel && scopedModels.length > 0 && !hasExistingSession) {
+      const savedProvider = settingsManager.getDefaultProvider();
+      const savedModelId = settingsManager.getDefaultModel();
+      const savedModel =
+        savedProvider && savedModelId ? modelRuntime.getModel(savedProvider, savedModelId) : undefined;
+      const savedInScope = savedModel
+        ? scopedModels.find((sm) => modelsAreEqual(sm.model, savedModel))
+        : undefined;
+      const chosen = savedInScope ?? scopedModels[0]!;
+      selectedModel = chosen.model;
+      if (!parsed.thinking && chosen.thinkingLevel) {
+        selectedThinking = chosen.thinkingLevel;
+      }
+    }
+    if (parsed.thinking) {
+      selectedThinking = parsed.thinking;
+    }
+    if (parsed.apiKey) {
+      if (!selectedModel) {
+        diagnostics.push({
+          type: "error",
+          message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
+        });
+      } else {
+        await modelRuntime.setRuntimeApiKey(selectedModel.provider, parsed.apiKey);
+      }
+    }
+
+    const noTools: "all" | "builtin" | undefined = parsed.noTools
+      ? "all"
+      : parsed.noBuiltinTools
+        ? "builtin"
+        : undefined;
+
+    const storageHandle = await openInteractiveDurableStorage({
+      agentDir,
+      sessionId: sessionManager.getSessionId(),
+      persisted: sessionManager.isPersisted(),
+    });
+    if (storageHandle.warning) {
+      diagnostics.push({ type: "warning", message: storageHandle.warning });
+    }
+
+    try {
+      const created = await createDurableInteractiveSession({
+        services,
+        sessionManager,
+        storage: storageHandle.storage,
+        ...(storageHandle.fabricJournalDirectory
+          ? { fabricJournalDirectory: storageHandle.fabricJournalDirectory }
+          : {}),
+        ...(selectedModel ? { model: selectedModel } : {}),
+        ...(selectedThinking ? { thinkingLevel: selectedThinking } : {}),
+        ...(scopedModels.length > 0
+          ? {
+              scopedModels: scopedModels.map((sm) => ({
+                model: sm.model,
+                ...(sm.thinkingLevel !== undefined ? { thinkingLevel: sm.thinkingLevel } : {}),
+              })),
+            }
+          : {}),
+        ...(parsed.tools ? { tools: [...parsed.tools] } : {}),
+        ...(parsed.excludeTools ? { excludeTools: [...parsed.excludeTools] } : {}),
+        ...(noTools ? { noTools } : {}),
+        ...(sessionStartEvent ? { sessionStartEvent } : {}),
+      });
+
+      const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;
+      if (created.session.model && cliThinkingOverride) {
+        created.session.setThinkingLevel(created.session.thinkingLevel);
+      }
+      if (created.modelFallbackMessage && created.session.model) {
+        diagnostics.push({ type: "warning", message: created.modelFallbackMessage });
+      }
+
+      activeClose = async () => {
+        try {
+          await created.closeDurable();
+        } finally {
+          await storageHandle.close();
+        }
+      };
+
+      return {
+        session: created.session,
+        extensionsResult: created.extensionsResult,
+        ...(created.modelFallbackMessage !== undefined
+          ? { modelFallbackMessage: created.modelFallbackMessage }
+          : {}),
+        services,
+        diagnostics,
+      };
+    } catch (error) {
+      await storageHandle.close();
+      throw error;
+    }
+  };
+
+  const runtime = await createAgentSessionRuntime(createRuntime, {
+    cwd: options.sessionManager.getCwd(),
+    agentDir: options.agentDir,
+    sessionManager: options.sessionManager,
+  });
+
+  // InteractiveMode.shutdown() calls `await runtime.dispose()` immediately before
+  // `process.exit(0)`, and session replacements call `teardownCurrent()`. Hook
+  // both so the pi-durable Harness closes and checkpoints SQLite WAL cleanly.
+  const runtimeInternal = runtime as unknown as {
+    teardownCurrent?: (reason: unknown, targetSessionFile?: string) => Promise<void>;
+  };
+  if (typeof runtimeInternal.teardownCurrent === "function") {
+    const originalTeardown = runtimeInternal.teardownCurrent.bind(runtimeInternal);
+    runtimeInternal.teardownCurrent = async (reason: unknown, targetSessionFile?: string) => {
+      try {
+        await originalTeardown(reason, targetSessionFile);
+      } finally {
+        await closeActiveDurable();
+      }
+    };
+  }
+  const originalDispose = runtime.dispose.bind(runtime);
+  runtime.dispose = async () => {
+    try {
+      await originalDispose();
+    } finally {
+      await closeActiveDurable();
+    }
+  };
+
+  return { runtime, closeActiveDurable };
+}
+
+/**
+ * Launch Pi's native `InteractiveMode` backed by `DurableAgent` + per-session
+ * `pi-durable` SQLite WAL storage, with `pi-fabric` and every user Pi extension
+ * loaded natively (100% identical Pi UI, thinking traces, editor overlays,
+ * `/fabric` dashboard, `/hide-models`, and crash-recoverable durable turns).
  */
 export async function runInteractivePiCli(rawArgv: string[]): Promise<number> {
   installWorkerSdkHooks(import.meta.url);
 
-  const { piArgv, cwdOverride, agentDirOverride, noExtensions, explicitFabricExtension } = extractInteractiveArgs(rawArgv);
+  const { piArgv, cwdOverride, agentDirOverride, noExtensions, explicitFabricExtension } =
+    extractInteractiveArgs(rawArgv);
+  if (cwdOverride) process.chdir(cwdOverride);
+
+  if (agentDirOverride) {
+    process.env.PI_CODING_AGENT_DIR = agentDirOverride;
+  } else if (process.env.PI_FABRIC_AGENT_DIR?.trim() && !process.env.PI_CODING_AGENT_DIR?.trim()) {
+    process.env.PI_CODING_AGENT_DIR = path.resolve(expandHome(process.env.PI_FABRIC_AGENT_DIR.trim()));
+  }
+
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const { setCapabilityOverrides, takeProgramResumeToken } = await import("@earendil-works/pi-tui");
+
+  // Advertise the pinned worker SDK's ExtensionRunner so Fabric's tool-capture
+  // interceptor recognizes it across module realms.
+  const holder = globalThis as typeof globalThis & { [HOST_RUNNERS_SYMBOL]?: Set<unknown> };
+  (holder[HOST_RUNNERS_SYMBOL] ??= new Set()).add(sdk.ExtensionRunner);
+
+  const programResumeToken = takeProgramResumeToken();
+  const parsed = sdk.parseArgs(piArgv);
+  if (parsed.diagnostics.length > 0) {
+    for (const diagnostic of parsed.diagnostics) {
+      process.stderr.write(`${diagnostic.type === "error" ? "Error" : "Warning"}: ${diagnostic.message}\n`);
+    }
+    if (parsed.diagnostics.some((diagnostic) => diagnostic.type === "error")) {
+      return 1;
+    }
+  }
+  if (parsed.offline || process.env.PI_OFFLINE === "1") {
+    process.env.PI_OFFLINE = "1";
+    process.env.PI_SKIP_VERSION_CHECK = "1";
+  }
+
+  const cwd = process.cwd();
+  const agentDir = sdk.getAgentDir();
+  const startupSettingsManager = sdk.SettingsManager.create(cwd, agentDir);
+  if (parsed.useTheme !== undefined) {
+    startupSettingsManager.applyOverrides({ theme: parsed.useTheme });
+  }
+
+  const envSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
+  const sessionDir =
+    (parsed.sessionDir ? path.resolve(cwd, expandHome(parsed.sessionDir)) : undefined) ??
+    (envSessionDir ? path.resolve(expandHome(envSessionDir)) : undefined) ??
+    startupSettingsManager.getSessionDir();
+
+  let sessionManager: SessionManager;
+  if (parsed.noSession) {
+    sessionManager = sdk.SessionManager.inMemory(
+      cwd,
+      parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined,
+    );
+  } else if (parsed.fork) {
+    const resolved = await resolveSessionPathArg(parsed.fork, cwd, sessionDir, sdk.SessionManager);
+    if (resolved.type === "not_found") {
+      process.stderr.write(`Error: No session found matching '${resolved.arg}'\n`);
+      return 1;
+    }
+    sessionManager = sdk.SessionManager.forkFrom(
+      resolved.path,
+      cwd,
+      sessionDir,
+      parsed.sessionId ? { id: parsed.sessionId } : undefined,
+    );
+  } else if (parsed.session) {
+    const resolved = await resolveSessionPathArg(parsed.session, cwd, sessionDir, sdk.SessionManager);
+    if (resolved.type === "not_found") {
+      process.stderr.write(`Error: No session found matching '${resolved.arg}'\n`);
+      return 1;
+    }
+    sessionManager = sdk.SessionManager.open(resolved.path, sessionDir);
+  } else if (parsed.resume) {
+    const selectedPath = await pickSessionInteractively(cwd, sessionDir, agentDir, startupSettingsManager, sdk);
+    if (!selectedPath) return 0;
+    sessionManager = sdk.SessionManager.open(selectedPath, sessionDir);
+  } else if (parsed.continue) {
+    sessionManager = sdk.SessionManager.continueRecent(cwd, sessionDir);
+  } else if (parsed.sessionId) {
+    const existing = sdk.SessionManager.findById(cwd, parsed.sessionId, sessionDir);
+    sessionManager = existing
+      ? sdk.SessionManager.open(existing, sessionDir)
+      : sdk.SessionManager.create(cwd, sessionDir, { id: parsed.sessionId });
+  } else {
+    sessionManager = sdk.SessionManager.create(cwd, sessionDir);
+  }
+
+  if (parsed.name?.trim()) {
+    sessionManager.appendSessionInfo(parsed.name.trim());
+  }
+
+  const resolveCliPaths = (values: string[] | undefined): string[] | undefined =>
+    values?.map((value) => (isLocalPathSpec(value) ? path.resolve(cwd, expandHome(value)) : value));
+
+  const additionalExtensionPaths = resolveCliPaths(parsed.extensions) ?? [];
+  const sessionCwd = sessionManager.getCwd();
+  const additionalSkillPaths = resolveCliPaths(parsed.skills);
+  const additionalPromptTemplatePaths = resolveCliPaths(parsed.promptTemplates);
+  const additionalThemePaths = resolveCliPaths(parsed.themes);
+
+  const { runtime, closeActiveDurable } = await createDurableInteractiveRuntime({
+    cwd: sessionCwd,
+    agentDir,
+    sessionManager,
+    parsed,
+    additionalExtensionPaths,
+    ensureFabricExtension: !noExtensions && !explicitFabricExtension,
+    ...(additionalSkillPaths ? { additionalSkillPaths } : {}),
+    ...(additionalPromptTemplatePaths ? { additionalPromptTemplatePaths } : {}),
+    ...(additionalThemePaths ? { additionalThemePaths } : {}),
+    packageCommandOutput: "capture",
+  });
+
+  try {
+    const { services, session, modelFallbackMessage } = runtime;
+    const { settingsManager } = services;
+    setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
+
+    const startupDiagnostics = runtime.takeUnreportedDiagnostics();
+    const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
+    if (hasRuntimeErrors) {
+      for (const diagnostic of startupDiagnostics) {
+        process.stderr.write(`${diagnostic.type === "error" ? "Error" : "Warning"}: ${diagnostic.message}\n`);
+      }
+      await runtime.dispose();
+      return 1;
+    }
+
+    const { initialMessage, initialImages, remainingMessages } = await prepareInitialMessage(
+      parsed.fileArgs,
+      parsed.messages,
+      cwd,
+      sdk.detectSupportedImageMimeTypeFromFile,
+    );
+
+    sdk.initTheme(settingsManager.getTheme(), true);
+    const autoTrustOnReloadCwd =
+      parsed.projectTrustOverride === undefined && !sdk.hasTrustRequiringProjectResources(sessionCwd)
+        ? sessionCwd
+        : undefined;
+
+    const interactiveMode = new sdk.InteractiveMode(runtime, {
+      startupDiagnostics,
+      ...(!session.model && modelFallbackMessage ? { modelFallbackMessage } : {}),
+      ...(autoTrustOnReloadCwd !== undefined ? { autoTrustOnReloadCwd } : {}),
+      ...(initialMessage !== undefined ? { initialMessage } : {}),
+      ...(initialImages !== undefined ? { initialImages } : {}),
+      initialMessages: remainingMessages,
+      ...(parsed.verbose !== undefined ? { verbose: parsed.verbose } : {}),
+      ...(parsed.tuiMode !== undefined ? { tuiMode: parsed.tuiMode } : {}),
+      ...(parsed.useTheme !== undefined ? { initialThemeSetting: parsed.useTheme } : {}),
+      ...(programResumeToken !== undefined ? { programResumeToken } : {}),
+      programResumeFlags: parsed.resumeFlags,
+    });
+
+    await interactiveMode.run();
+    return typeof process.exitCode === "number" ? process.exitCode : 0;
+  } finally {
+    await closeActiveDurable();
+  }
+}
+
+/**
+ * Direct passthrough to Pi's native `main()` for CLI subcommands (`auth`,
+ * `config`, `install`, `mcp`, `--list-models`, `--export`) and the explicit
+ * `--compat-pi` escape hatch (non-durable vanilla Pi session).
+ */
+export async function runCompatPiCli(rawArgv: string[]): Promise<number> {
+  installWorkerSdkHooks(import.meta.url);
+
+  const { piArgv, cwdOverride, agentDirOverride, noExtensions, explicitFabricExtension } =
+    extractInteractiveArgs(rawArgv);
   if (cwdOverride) process.chdir(cwdOverride);
 
   const [{ ExtensionRunner, getAgentDir, main }] = await Promise.all([
     import("@earendil-works/pi-coding-agent"),
   ]);
 
-  // Advertise the pinned worker SDK's ExtensionRunner so Fabric's tool-capture
-  // interceptor recognizes it across module realms.
   const holder = globalThis as typeof globalThis & { [HOST_RUNNERS_SYMBOL]?: Set<unknown> };
   (holder[HOST_RUNNERS_SYMBOL] ??= new Set()).add(ExtensionRunner);
 
   const effectiveAgentDir =
     agentDirOverride ??
-    (process.env.PI_FABRIC_AGENT_DIR?.trim() ? path.resolve(expandHome(process.env.PI_FABRIC_AGENT_DIR.trim())) : undefined) ??
+    (process.env.PI_FABRIC_AGENT_DIR?.trim()
+      ? path.resolve(expandHome(process.env.PI_FABRIC_AGENT_DIR.trim()))
+      : undefined) ??
     getAgentDir();
 
   const finalArgv = [...piArgv];
-  if (!agentDirOverride && process.env.PI_FABRIC_AGENT_DIR?.trim() && !process.env.PI_CODING_AGENT_DIR?.trim()) {
+  if (agentDirOverride) {
+    finalArgv.unshift("--agent-dir", agentDirOverride);
+  } else if (process.env.PI_FABRIC_AGENT_DIR?.trim() && !process.env.PI_CODING_AGENT_DIR?.trim()) {
     finalArgv.unshift("--agent-dir", effectiveAgentDir);
   }
 
-  // Ensure pi-fabric's extension is loaded in standalone `npx pi-fabric` installs
-  // without duplicating it when already declared in user or project settings.
   const alreadyConfigured =
     explicitFabricExtension ||
     settingsDeclaresPiFabric(path.join(effectiveAgentDir, "settings.json")) ||
@@ -170,6 +925,3 @@ export async function runInteractivePiCli(rawArgv: string[]): Promise<number> {
   await main(finalArgv);
   return typeof process.exitCode === "number" ? process.exitCode : 0;
 }
-
-/** Backwards-compatible alias kept for callers importing `runCompatPiCli`. */
-export const runCompatPiCli = runInteractivePiCli;

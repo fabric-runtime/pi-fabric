@@ -106,8 +106,13 @@ export async function runFabricCli(argv: string[]): Promise<number> {
     (first !== undefined && PI_PASSTHROUGH_COMMANDS.has(first)) ||
     hasFlag(argv, ["--list-models", "--export"]);
 
-  const explicitHeadless = !piPassthrough && hasFlag(argv, ["-p", "--print", "--mode"]);
-  const nonInteractiveStdio = !piPassthrough && (!process.stdin.isTTY || !process.stdout.isTTY);
+  if (piPassthrough) {
+    const { runCompatPiCli } = await import("./compat-pi.js");
+    return runCompatPiCli(argv);
+  }
+
+  const explicitHeadless = hasFlag(argv, ["-p", "--print", "--mode"]);
+  const nonInteractiveStdio = !process.stdin.isTTY || !process.stdout.isTTY;
 
   if (explicitHeadless || nonInteractiveStdio) {
     const { parseFabricCliArgs, formatCliUsage } = await import("./args.js");
@@ -138,8 +143,8 @@ export async function runFabricCli(argv: string[]): Promise<number> {
     return runHeadlessCli(parsed);
   }
 
-  // Default interactive TTY mode: full native Pi InteractiveMode with pi-fabric
-  // and all user Pi extensions enabled.
+  // Default interactive TTY mode: full native Pi InteractiveMode backed by
+  // per-session pi-durable SQLite storage with pi-fabric and all Pi extensions.
   const { runInteractivePiCli } = await import("./compat-pi.js");
   return runInteractivePiCli(argv);
 }

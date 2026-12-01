@@ -71,15 +71,38 @@ const toolFences = (): AsyncLocalStorage<ToolFence | undefined> => {
 };
 type Listener = (event: AgentEvent, signal: AbortSignal) => void | Promise<void>;
 
+export type DurableAgentOptions = AgentOptions & {
+  models: Models;
+  storage: Storage;
+  runId: string;
+  fabricJournalDirectory?: string;
+  /**
+   * Reuse `runId` as the idempotency key for the first prompt so crashed one-shot
+   * workers deduplicate their initial prompt on restart. Defaults to `true`;
+   * multi-turn interactive sessions set `false` so reopened sessions never collide
+   * with turn 1's request id.
+   */
+  dedupeFirstRequest?: boolean;
+  /**
+   * Hold recovered durable tasks at startup until `releaseDeferredStartup()` (or
+   * the first `prompt()`/`continue()`) is called, allowing interactive hosts to
+   * reconcile committed history first and bind extensions/UI before resuming.
+   */
+  deferTaskStartup?: boolean;
+};
+
 /** A public-API Agent facade over restartable pi-durable tasks. */
 export class DurableAgent extends Agent {
-  private readonly durableOptions: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string };
+  private readonly durableOptions: DurableAgentOptions;
   private readonly observers = new Set<Listener>();
   private readonly registry = createRegistry();
   private engine?: Harness;
   private root?: Conversation;
   private opening?: Promise<void>;
   private releaseStartup!: (ready: boolean) => void;
+  private startupReleased = false;
+  private initialUnfinishedRun = false;
+  private readonly closeController = new AbortController();
   private readonly startup = new Promise<boolean>(resolve => { this.releaseStartup = resolve; });
   /** Reconcile committed history without replaying events, before any recovered task runs. */
   recoverHistory?: (messages: AgentMessage[]) => void | Promise<void>;
@@ -109,7 +132,7 @@ export class DurableAgent extends Agent {
   private readonly runTask;
 
   /** `fabricJournalDirectory` lets an interrupted fabric_exec resume from a crash journal. */
-  constructor(options: AgentOptions & { models: Models; storage: Storage; runId: string; fabricJournalDirectory?: string }) {
+  constructor(options: DurableAgentOptions) {
     super(options);
     if (!options.runId) throw new Error("DurableAgent requires a non-empty runId");
     this.durableOptions = options;
@@ -401,23 +424,63 @@ export class DurableAgent extends Agent {
     this.registry.install({ name: "fabric-agent", tasks: [this.runTask, this.toolTask] });
   }
 
+  private finishStartup(ready: boolean): void {
+    if (this.startupReleased) return;
+    this.startupReleased = true;
+    this.releaseStartup(ready);
+  }
+
+  private async awaitStartup(signal?: AbortSignal): Promise<void> {
+    const closeSignal = this.closeController.signal;
+    if (closeSignal.aborted) throw new DOMException("Aborted", "AbortError");
+    signal?.throwIfAborted();
+    let onAbort!: () => void;
+    const aborted = new Promise<"aborted">(resolve => {
+      onAbort = () => resolve("aborted");
+      closeSignal.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    const outcome = await Promise.race([
+      this.startup.then(ready => (ready ? "ready" as const : "failed" as const)),
+      aborted,
+    ]).finally(() => {
+      closeSignal.removeEventListener("abort", onAbort);
+      signal?.removeEventListener("abort", onAbort);
+    });
+    if (outcome === "aborted") {
+      signal?.throwIfAborted();
+      throw new DOMException("Aborted", "AbortError");
+    }
+    if (outcome === "failed") throw new Error("DurableAgent recovery failed");
+  }
+
   private scopedTask<I, S extends { phase: string }, R>(definition: Parameters<typeof defineTask<I, S, R>>[0]) {
+    const signalOf = (args: unknown[]): AbortSignal | undefined =>
+      (args[1] as { signal?: AbortSignal } | undefined)?.signal;
     const phases = Object.fromEntries(Object.entries(definition.phases).map(([name, handler]) => [name,
       async (...args: unknown[]) => {
-        if (!await this.startup) throw new Error("DurableAgent recovery failed");
+        await this.awaitStartup(signalOf(args));
         return this.requestScope(handler as (...args: unknown[]) => unknown, ...args);
       },
     ])) as typeof definition.phases;
     const abort = definition.abort;
     return defineTask<I, S, R>({ ...definition, phases, ...(abort ? { abort: async (...args) => {
-      if (!await this.startup) throw new Error("DurableAgent recovery failed");
+      await this.awaitStartup(signalOf(args));
       return this.requestScope(abort, ...args);
     } } : {}) });
   }
   private failureMessage(errorMessage: string, aborted: boolean): AssistantMessage {
-    return { role: "assistant", content: [], api: this.state.model.api, provider: this.state.model.provider, model: this.state.model.id,
+    return {
+      role: "assistant",
+      content: [],
+      api: this.state.model?.api ?? "openai-responses",
+      provider: this.state.model?.provider ?? "unknown",
+      model: this.state.model?.id ?? "unknown",
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-      stopReason: aborted ? "aborted" : "error", errorMessage, timestamp: Date.now() };
+      stopReason: aborted ? "aborted" : "error",
+      errorMessage,
+      timestamp: Date.now(),
+    };
   }
   private context(): AgentContext { return { messages: this.state.messages.slice(), tools: this.state.tools.slice() }; }
   private async executionContext(): Promise<AgentContext> {
@@ -505,6 +568,7 @@ export class DurableAgent extends Agent {
       this.root = await harness.root(BACKGROUND_CONTEXT);
       const ledger = await harness.snapshot(Ledger, this.root.id, BACKGROUND_CONTEXT);
       if (ledger?.runId && ledger.runId !== this.durableOptions.runId) throw new Error("DurableAgent storage belongs to a different runId");
+      this.initialUnfinishedRun = Boolean(ledger?.active);
       const history = (await this.root.context(BACKGROUND_CONTEXT)).entries;
       const messages: AgentMessage[] = [];
       for (const entry of history) {
@@ -533,8 +597,20 @@ export class DurableAgent extends Agent {
       const legacy = harness as unknown as { subscribeCommits?: (listener: typeof advance) => unknown };
       if (typeof legacy.subscribeCommits === "function") legacy.subscribeCommits(advance);
       else harness.observeCommits({ advance, end: () => {} });
-      this.releaseStartup(true);
-    })().catch(error => { this.releaseStartup(false); throw error; });
+      if (!this.durableOptions.deferTaskStartup) this.finishStartup(true);
+    })().catch(error => { this.finishStartup(false); throw error; });
+  }
+  /**
+   * Eagerly open durable storage, reconcile any committed messages missing from
+   * the Pi session file, and report whether an interrupted durable run exists.
+   */
+  async prepareRecovery(): Promise<{ hasUnfinishedRun: boolean }> {
+    await this.open();
+    return { hasUnfinishedRun: this.initialUnfinishedRun };
+  }
+  /** Release any recovered durable tasks held by `deferTaskStartup`. */
+  releaseDeferredStartup(): void {
+    this.finishStartup(true);
   }
   /** Resolves only after all controls accepted so far have committed. */
   awaitControls(): Promise<void> { return this.admission; }
@@ -571,12 +647,14 @@ export class DurableAgent extends Agent {
   private start(messages: AgentMessage[]) {
     if (this.active) return Promise.reject(new Error("Agent is already processing a prompt"));
     if (this.closeRequested) return Promise.reject(new Error("DurableAgent is closed"));
-    const request = this.requestId ?? (this.firstRequest && messages.length ? this.durableOptions.runId : randomUUID()); this.requestId = undefined; this.firstRequest = false;
+    const dedupeFirst = this.durableOptions.dedupeFirstRequest !== false;
+    const request = this.requestId ?? (dedupeFirst && this.firstRequest && messages.length ? this.durableOptions.runId : randomUUID()); this.requestId = undefined; this.firstRequest = false;
     this.requestScope = AsyncLocalStorage.snapshot();
     // open() may already be rebuilding `emitted` for a queued control; only a new task below resets it.
     this.active = true; this.failure = undefined; this.controller = new AbortController();
     const run = (async () => {
       await this.open();
+      this.finishStartup(true);
       await this.admission;
       let id!: TaskId<null>;
       await this.root!.commit(async tx => {
@@ -687,6 +765,7 @@ export class DurableAgent extends Agent {
       // Even a rejected open (for example a foreign runId) must release Harness.
       const drained = await Promise.allSettled([this.opening, this.admission]);
       this.closing = true;
+      this.closeController.abort();
       if (this.engine) await this.engine.close(BACKGROUND_CONTEXT);
       await this.delivery;
       const rejected = drained.find(result => result.status === "rejected");
