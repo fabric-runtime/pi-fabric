@@ -834,3 +834,38 @@ describe("agents.wait observation-only timeoutMs", () => {
     }
   });
 });
+
+describe("agents.timeoutMs default documentation parity", () => {
+  const defaultHours = DEFAULT_FABRIC_CONFIG.agents.timeoutMs / 3_600_000;
+  const expectedDefaultPhrase = `${defaultHours} hours by default`;
+
+  it("describes the actual DEFAULT_FABRIC_CONFIG.agents.timeoutMs in agent launch schemas", () => {
+    expect(Number.isInteger(defaultHours)).toBe(true);
+    expect(DEFAULT_FABRIC_CONFIG.agents.timeoutMs).toBe(24 * 3_600_000);
+
+    for (const actionName of ["run", "spawn", "handoff", "create"]) {
+      const descriptor = AGENTS_ACTION_DESCRIPTORS.find((entry) => entry.name === actionName);
+      expect(descriptor, `missing descriptor ${actionName}`).toBeDefined();
+      const timeoutSchema = (
+        descriptor!.inputSchema as { properties?: Record<string, { description?: string }> }
+      ).properties?.timeoutMs;
+      expect(timeoutSchema?.description, `${actionName}.timeoutMs description`).toContain(expectedDefaultPhrase);
+      expect(timeoutSchema?.description, `${actionName}.timeoutMs stale wording`).not.toMatch(/60 minutes/i);
+    }
+  });
+
+  it("keeps TypeScript skills, Python skills, and configuration docs aligned with DEFAULT_FABRIC_CONFIG.agents.timeoutMs", () => {
+    const docPaths = [
+      "skillsets/typescript/fabric-exec/SKILL.md",
+      "skillsets/typescript/fabric-exec/references/agents.md",
+      "skillsets/python/fabric-exec/SKILL.md",
+      "skillsets/python/fabric-exec/references/agents.md",
+      "docs/configuration.md",
+    ];
+    for (const relative of docPaths) {
+      const content = fs.readFileSync(relative, "utf8");
+      expect(content, `${relative} should match DEFAULT_FABRIC_CONFIG.agents.timeoutMs`).toContain(expectedDefaultPhrase);
+      expect(content, `${relative} should not state stale 60 minutes default`).not.toMatch(/agents\.timeoutMs[^.\n]*60 minutes/i);
+    }
+  });
+});

@@ -1,4 +1,8 @@
-import { MAX_AGENT_WAIT_TIMEOUT_MS } from "../agents/constants.js";
+import {
+  DEFAULT_AGENT_TIMEOUT_MS,
+  formatAgentTimeoutDuration,
+  MAX_AGENT_WAIT_TIMEOUT_MS,
+} from "../agents/constants.js";
 import { observationAction } from "../core/observation-actions.js";
 import { FABRIC_ACTOR_HOST_EVENTS } from "../actors/types.js";
 import {
@@ -73,7 +77,7 @@ const runProperties = {
   timeoutMs: {
     type: "number",
     description:
-      "Optional longer wall-clock limit in milliseconds. Omit to use agents.timeoutMs (60 minutes by default); values below the configured default are ignored.",
+      `Optional longer wall-clock limit in milliseconds. Omit to use agents.timeoutMs (${formatAgentTimeoutDuration(DEFAULT_AGENT_TIMEOUT_MS)} by default, the policy ceiling); values below the configured default are ignored.`,
   },
   extensions: { type: "boolean" },
   recursive: { type: "boolean" },

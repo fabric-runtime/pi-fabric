@@ -16,6 +16,22 @@ export const MAX_AGENT_TIMEOUT_MS = 24 * 3_600_000;
 export const DEFAULT_AGENT_TIMEOUT_MS = MAX_AGENT_TIMEOUT_MS;
 export const MAX_AGENT_WAIT_TIMEOUT_MS = MAX_AGENT_TIMEOUT_MS;
 
+export const formatAgentTimeoutDuration = (ms: number): string => {
+  if (ms % 3_600_000 === 0) {
+    const hours = ms / 3_600_000;
+    return `${hours} ${hours === 1 ? "hour" : "hours"}`;
+  }
+  if (ms % 60_000 === 0) {
+    const minutes = ms / 60_000;
+    return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+  }
+  if (ms % 1_000 === 0) {
+    const seconds = ms / 1_000;
+    return `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+  }
+  return `${ms} ms`;
+};
+
 export const assertAgentWaitTimeoutMs = (value: unknown): number | undefined => {
   if (value === undefined) return undefined;
   if (
