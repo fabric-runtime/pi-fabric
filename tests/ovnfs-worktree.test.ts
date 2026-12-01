@@ -231,7 +231,9 @@ describe("ovnfs worktree backend", () => {
     const manager = new WorktreeManager();
     const lease = await manager.create(ID, repo, "fallback", false, { backend: "auto" });
     expect(lease.backend).toBeUndefined();
-    expect(lease.path).toBe(path.join(repo, ".pi", "fabric", "worktrees", ID));
+    expect(fs.realpathSync.native(lease.path)).toBe(
+      fs.realpathSync.native(path.join(repo, ".pi", "fabric", "worktrees", ID)),
+    );
     await manager.cleanup(ID, true);
   });
 });

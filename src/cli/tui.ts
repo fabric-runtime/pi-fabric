@@ -195,17 +195,24 @@ class OverlayPanel implements Component {
  */
 export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: string): Promise<number> {
   const client = await FabricDaemonClient.ensureConnected(clientOptionsFromArgs(parsed));
-  const theme = loadFabricCliTheme(parsed.agentDir);
-  const { applyImmutable } = await import("@earendil-works/chord/delta");
-
-  const terminal = new ProcessTerminal();
-  const tui = new TuiMainScreen(terminal, true);
-
+  let theme: FabricCliTheme;
+  let applyImmutable: typeof import("@earendil-works/chord/delta").applyImmutable;
+  let terminal: ProcessTerminal;
+  let tui: TuiMainScreen;
   let currentSummary: DaemonConversationSummary;
-  if (attachId) {
-    currentSummary = await client.getConversation(attachId);
-  } else {
-    currentSummary = await openCliConversation(client, parsed);
+  try {
+    theme = loadFabricCliTheme(parsed.agentDir);
+    ({ applyImmutable } = await import("@earendil-works/chord/delta"));
+    terminal = new ProcessTerminal();
+    tui = new TuiMainScreen(terminal, true);
+    if (attachId) {
+      currentSummary = await client.getConversation(attachId);
+    } else {
+      currentSummary = await openCliConversation(client, parsed);
+    }
+  } catch (error) {
+    client.close();
+    throw error;
   }
 
   let currentView: ConversationView | undefined;
@@ -1229,21 +1236,30 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
     return undefined;
   });
 
-  tui.start();
-  await attachConversation(currentSummary);
+  try {
+    tui.start();
+    await attachConversation(currentSummary);
 
-  if (parsed.resume && !parsed.resumeTarget) {
-    await handleSlashCommand("/resume");
-  }
+    if (parsed.resume && !parsed.resumeTarget) {
+      await handleSlashCommand("/resume");
+    }
 
-  const initialPrompt = parsed.promptParts.join(" ").trim();
-  if (initialPrompt || parsed.fileAttachments.length > 0) {
-    const content = buildPromptContent(initialPrompt, parsed.fileAttachments, currentSummary.cwd);
-    await client.submit({
-      conversationId: currentSummary.id,
-      content,
-      whenBusy: "followUp",
-    });
+    const initialPrompt = parsed.promptParts.join(" ").trim();
+    if (initialPrompt || parsed.fileAttachments.length > 0) {
+      const content = buildPromptContent(initialPrompt, parsed.fileAttachments, currentSummary.cwd);
+      await client.submit({
+        conversationId: currentSummary.id,
+        content,
+        whenBusy: "followUp",
+      });
+    }
+  } catch (error) {
+    closed = true;
+    loader.stop();
+    tui.stop();
+    await activeWatch?.stop().catch(() => undefined);
+    client.close();
+    throw error;
   }
 
   return exitPromise;

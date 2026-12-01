@@ -96,6 +96,18 @@ Requires Node.js 24+ and Pi 1.0.0+. Monty's optional native package installs on 
 pi install npm:pi-fabric
 ```
 
+To run the standalone **`pi-fabric` durable CLI / TUI** directly from your shell (backed by the same shared sharded `pi-durable` daemon that `pi` uses, with no separate package required):
+
+```bash
+npx pi-fabric            # or: bunx pi-fabric
+# or install globally onto PATH:
+npm install -g pi-fabric # or: bun add -g pi-fabric
+pi-fabric --help
+pi-fabric daemon status
+```
+
+See [shared durable daemon & standalone CLI](docs/shared-daemon.md) for sharding, two-tier routing, automatic Pi extension bridging, `--mode json|rpc`, `--compat-pi`, and `pi-fabric/daemon` embedder seams.
+
 Fabric does not bundle third-party chat model provider extensions. Install third-party providers separately; see [provider configuration](docs/configuration.md#third-party-model-providers).
 
 <details>
