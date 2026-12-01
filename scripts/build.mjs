@@ -54,8 +54,9 @@ const primaryEntryPoints = [
   "src/memory/file-worker.ts",
   "src/memory/worker-provider.ts",
   "src/providers/memory-provider.ts",
-  // Standalone `pi-fabric` bin; never reachable from the extension entry.
+  // Standalone `pi-fabric` bin and shared interactive UI host bootstrap; never reachable from the extension entry.
   "src/cli/index.ts",
+  "src/cli/host/bootstrap.ts",
 ];
 
 // Every package-local dynamic import is also an entry point. Its stable output
@@ -79,6 +80,9 @@ const lazyEntryPoints = [
   "src/cli/headless.ts",
   "src/cli/tui.ts",
   "src/cli/compat-pi.ts",
+  "src/cli/host/client.ts",
+  "src/cli/host/server.ts",
+  "src/cli/host/socket-terminal.ts",
   // Shared sharded pi-durable daemon modules; loaded lazily on first daemon/agent use.
   "src/daemon/client.ts",
   "src/daemon/eligibility.ts",

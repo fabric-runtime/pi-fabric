@@ -144,9 +144,15 @@ export async function runFabricCli(argv: string[]): Promise<number> {
   }
 
   // Default interactive TTY mode: full native Pi InteractiveMode backed by
-  // per-session pi-durable SQLite storage with pi-fabric and all Pi extensions.
-  const { runInteractivePiCli } = await import("./compat-pi.js");
-  return runInteractivePiCli(argv);
+  // per-session pi-durable SQLite storage, hosted in the shared warm Pi-Fabric
+  // UI host daemon so additional windows launch in ~100ms with minimal RSS.
+  // Pass --isolated to force an in-process standalone Pi host instead.
+  if (hasFlag(argv, ["--isolated"])) {
+    const { runInteractivePiCli } = await import("./compat-pi.js");
+    return runInteractivePiCli(argv);
+  }
+  const { runSharedInteractiveClient } = await import("./host/client.js");
+  return runSharedInteractiveClient(argv);
 }
 
 const invokedPath = process.argv[1];

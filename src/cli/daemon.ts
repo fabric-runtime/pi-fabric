@@ -6,6 +6,8 @@ import {
   type DaemonConversationKind,
   type DaemonConversationStatus,
 } from "../daemon/protocol.js";
+import { InteractiveHostClient } from "./host/client.js";
+import { type InteractiveHostStatusSnapshot } from "./host/protocol.js";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -172,23 +174,34 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
 
   if (sub === "stop") {
     const client = await FabricDaemonClient.connectExisting(pathOpts);
-    if (!client) {
-      if (opts.json) {
-        process.stdout.write(`${JSON.stringify({ stopped: true, wasRunning: false })}\n`);
-      } else {
-        process.stdout.write("pi-fabric daemon is not running.\n");
+    const uiHostClient = await InteractiveHostClient.connectExisting(
+      opts.agentDir ? { agentDir: opts.agentDir } : {},
+    );
+    const wasRunning = Boolean(client || uiHostClient);
+    if (client) {
+      try {
+        await client.shutdown();
+      } catch {
+        // Socket may close as server exits.
+      } finally {
+        client.close();
       }
-      return 0;
     }
-    try {
-      await client.shutdown();
-    } catch {
-      // Socket may close as server exits.
-    } finally {
-      client.close();
+    if (uiHostClient) {
+      try {
+        await uiHostClient.shutdownHost();
+      } catch {
+        // Socket may close as server exits.
+      } finally {
+        uiHostClient.close();
+      }
     }
     if (opts.json) {
-      process.stdout.write(`${JSON.stringify({ stopped: true, wasRunning: true })}\n`);
+      process.stdout.write(
+        `${JSON.stringify({ stopped: true, wasRunning, daemonWasRunning: Boolean(client), interactiveHostWasRunning: Boolean(uiHostClient) })}\n`,
+      );
+    } else if (!wasRunning) {
+      process.stdout.write("pi-fabric daemon is not running.\n");
     } else {
       process.stdout.write("pi-fabric daemon stopped.\n");
     }
@@ -198,20 +211,40 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
   if (sub === "status") {
     const paths = resolveDaemonPaths(pathOpts);
     const client = await FabricDaemonClient.connectExisting(pathOpts);
+    const uiHostClient = await InteractiveHostClient.connectExisting(
+      opts.agentDir ? { agentDir: opts.agentDir } : {},
+    );
+    let uiHostStatus: InteractiveHostStatusSnapshot | undefined;
+    if (uiHostClient) {
+      try {
+        uiHostStatus = await uiHostClient.status();
+      } catch {
+        // Ignore transient status failure.
+      } finally {
+        uiHostClient.close();
+      }
+    }
     if (!client) {
       if (opts.json) {
         process.stdout.write(
-          `${JSON.stringify({ running: false, socketPath: paths.socketPath, stateDir: paths.stateDir, buildHash: paths.buildHash }, null, 2)}\n`,
+          `${JSON.stringify({ running: false, socketPath: paths.socketPath, stateDir: paths.stateDir, buildHash: paths.buildHash, ...(uiHostStatus ? { interactiveHost: uiHostStatus } : {}) }, null, 2)}\n`,
         );
       } else {
         process.stdout.write(`pi-fabric daemon is not running (socket: ${paths.socketPath})\n`);
+        if (uiHostStatus) {
+          process.stdout.write(
+            `pi-fabric interactive UI host\n  PID:            ${uiHostStatus.pid}\n  Uptime:         ${formatDuration(uiHostStatus.uptimeMs)}\n  Socket:         ${uiHostStatus.socketPath}\n  Windows:        ${uiHostStatus.activeWindows} attached / ${uiHostStatus.detachedWindows} detached\n  RSS:            ${formatBytes(uiHostStatus.rssBytes)} (heap ${formatBytes(uiHostStatus.heapUsedBytes)})\n`,
+          );
+        }
       }
       return 0;
     }
     try {
       const status = await client.status();
       if (opts.json) {
-        process.stdout.write(`${JSON.stringify({ running: true, ...status }, null, 2)}\n`);
+        process.stdout.write(
+          `${JSON.stringify({ running: true, ...status, ...(uiHostStatus ? { interactiveHost: uiHostStatus } : {}) }, null, 2)}\n`,
+        );
         return 0;
       }
       const lines = [
@@ -229,6 +262,17 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       for (const shard of status.shards) {
         lines.push(
           `    shard-${shard.shardId}: pid=${shard.pid}${shard.inProcess ? " (in-process)" : ""} rss=${formatBytes(shard.rssBytes)} heap=${formatBytes(shard.heapUsedBytes)} convs=${shard.activeConversations}/${shard.totalConversations}`,
+        );
+      }
+      if (uiHostStatus) {
+        lines.push(
+          ``,
+          `pi-fabric interactive UI host`,
+          `  PID:            ${uiHostStatus.pid}`,
+          `  Uptime:         ${formatDuration(uiHostStatus.uptimeMs)}`,
+          `  Socket:         ${uiHostStatus.socketPath}`,
+          `  Windows:        ${uiHostStatus.activeWindows} attached / ${uiHostStatus.detachedWindows} detached`,
+          `  RSS:            ${formatBytes(uiHostStatus.rssBytes)} (heap ${formatBytes(uiHostStatus.heapUsedBytes)})`,
         );
       }
       process.stdout.write(`${lines.join("\n")}\n`);

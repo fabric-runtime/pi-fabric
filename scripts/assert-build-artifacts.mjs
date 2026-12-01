@@ -42,6 +42,7 @@ const stable = [
   "memory/worker-provider.js",
   "providers/memory-provider.js",
   "cli/index.js",
+  "cli/host/bootstrap.js",
 ];
 const lazy = [
   "extension-copy.js",
@@ -57,6 +58,9 @@ const lazy = [
   "cli/headless.js",
   "cli/tui.js",
   "cli/compat-pi.js",
+  "cli/host/client.js",
+  "cli/host/server.js",
+  "cli/host/socket-terminal.js",
   "daemon/client.js",
   "daemon/eligibility.js",
   "daemon/extension-classifier.js",
@@ -226,6 +230,7 @@ for (const file of staticClosure([
   join(dist, "durable/worker.js"),
   join(dist, "daemon/bootstrap.js"),
   join(dist, "daemon/shard-bootstrap.js"),
+  join(dist, "cli/host/bootstrap.js"),
 ])) {
   for (const match of readFileSync(file, "utf8").matchAll(staticImport)) {
     if (!match[1].startsWith(".") && !match[1].startsWith("node:")) {
@@ -301,6 +306,8 @@ const sdkHookedEntries = new Set([
   "daemon/shard.js",
   "daemon/shard-worker.js",
   "cli/compat-pi.js",
+  "cli/host/bootstrap.js",
+  "cli/host/server.js",
 ]);
 const hostGraph = staticClosure(entries
   .filter((file) => !sdkHookedEntries.has(file))
@@ -344,6 +351,7 @@ for (const file of [
   ...staticClosure([join(dist, "cli/daemon.js")]),
   ...staticClosure([join(dist, "cli/headless.js")]),
   ...staticClosure([join(dist, "cli/tui.js")]),
+  ...staticClosure([join(dist, "cli/host/client.js")]),
 ]) {
   if (file === join(dist, "index.js") || readFileSync(file, "utf8").includes("src/fabric-runtime-state.ts")) {
     throw new Error(`pi-fabric CLI statically reaches the extension graph: ${file}`);
@@ -368,7 +376,7 @@ for (const file of entries) {
   const checked = spawnSync(process.execPath, ["--check", join(dist, file)], { encoding: "utf8" });
   if (checked.status !== 0) throw new Error(checked.stderr || `Syntax check failed: ${file}`);
 }
-const processBootEntries = new Set(["worker.js", "durable/worker.js", "daemon/bootstrap.js", "daemon/shard-bootstrap.js"]);
+const processBootEntries = new Set(["worker.js", "durable/worker.js", "daemon/bootstrap.js", "daemon/shard-bootstrap.js", "cli/host/bootstrap.js"]);
 await Promise.all(
   stable.filter((file) => !processBootEntries.has(file)).map((file) =>
     import(pathToFileURL(join(dist, file)).href),

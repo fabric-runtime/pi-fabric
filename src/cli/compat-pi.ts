@@ -4,12 +4,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { modelsAreEqual, type ImageContent, type Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { Terminal } from "@earendil-works/pi-tui";
 import type {
   AgentSessionRuntime,
   AgentSessionRuntimeDiagnostic,
   Args,
   CreateAgentSessionRuntimeFactory,
   LoadExtensionsResult,
+  ModelRuntime,
   ProjectTrustContext,
   ProjectTrustEventResult,
   ProjectTrustStore,
@@ -89,7 +91,10 @@ function resolveSelfExtensionPath(): string {
   return fileURLToPath(new URL("../extension-bootstrap.ts", import.meta.url));
 }
 
-function extractInteractiveArgs(rawArgv: string[]): {
+export function extractInteractiveArgs(
+  rawArgv: string[],
+  baseCwd = process.cwd(),
+): {
   piArgv: string[];
   cwdOverride?: string;
   agentDirOverride?: string;
@@ -104,15 +109,20 @@ function extractInteractiveArgs(rawArgv: string[]): {
 
   for (let i = 0; i < rawArgv.length; i++) {
     const arg = rawArgv[i]!;
-    if (arg === "--compat-pi") continue;
+    if (arg === "--compat-pi" || arg === "--isolated") continue;
+    if (arg === "--attach-ui") {
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--attach-ui=")) continue;
     if (arg === "--cwd") {
       const next = rawArgv[++i];
-      if (next) cwdOverride = path.resolve(expandHome(next));
+      if (next) cwdOverride = path.resolve(baseCwd, expandHome(next));
       continue;
     }
     if (arg.startsWith("--cwd=")) {
       const value = arg.slice("--cwd=".length);
-      if (value) cwdOverride = path.resolve(expandHome(value));
+      if (value) cwdOverride = path.resolve(baseCwd, expandHome(value));
       continue;
     }
     if (arg === "-ne" || arg === "--no-extensions") {
@@ -121,22 +131,22 @@ function extractInteractiveArgs(rawArgv: string[]): {
       continue;
     }
     if (arg === "--agent-dir" && rawArgv[i + 1]) {
-      agentDirOverride = path.resolve(expandHome(rawArgv[++i]!));
+      agentDirOverride = path.resolve(baseCwd, expandHome(rawArgv[++i]!));
       continue;
     }
     if (arg.startsWith("--agent-dir=")) {
-      agentDirOverride = path.resolve(expandHome(arg.slice("--agent-dir=".length)));
+      agentDirOverride = path.resolve(baseCwd, expandHome(arg.slice("--agent-dir=".length)));
       continue;
     }
     if ((arg === "-e" || arg === "--extension") && rawArgv[i + 1]) {
       const value = rawArgv[i + 1]!;
-      if (isPiFabricSpec(value, process.cwd())) explicitFabricExtension = true;
+      if (isPiFabricSpec(value, baseCwd)) explicitFabricExtension = true;
       piArgv.push(arg, rawArgv[++i]!);
       continue;
     }
     if (arg.startsWith("--extension=")) {
       const value = arg.slice("--extension=".length);
-      if (isPiFabricSpec(value, process.cwd())) explicitFabricExtension = true;
+      if (isPiFabricSpec(value, baseCwd)) explicitFabricExtension = true;
       piArgv.push(arg);
       continue;
     }
@@ -154,7 +164,7 @@ function extractInteractiveArgs(rawArgv: string[]): {
 
 const stripUtf8Bom = (text: string): string => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
-async function prepareInitialMessage(
+export async function prepareInitialMessage(
   fileArgs: readonly string[],
   messages: string[],
   cwd: string,
@@ -226,12 +236,13 @@ async function flushStdout(): Promise<void> {
   }
 }
 
-async function pickSessionInteractively(
+export async function pickSessionInteractively(
   cwd: string,
   sessionDir: string | undefined,
   agentDir: string,
   settingsManager: SettingsManager,
   sdk: typeof import("@earendil-works/pi-coding-agent"),
+  options?: { terminal?: Terminal; exitProcessOnCancel?: boolean },
 ): Promise<string | null> {
   const {
     KeybindingsManager: TuiKeybindingsManager,
@@ -245,14 +256,15 @@ async function pickSessionInteractively(
   // Transient picker: do not start a persistent fs.watch theme watcher.
   sdk.initTheme(settingsManager.getTheme(), false);
   setKeybindings(new TuiKeybindingsManager(TUI_KEYBINDINGS));
-  const terminal = new ProcessTerminal();
+  const terminal = options?.terminal ?? new ProcessTerminal();
+  const isLocalProcessTerminal = options?.terminal === undefined;
   const ui = new TuiMainScreen(terminal, settingsManager.getShowHardwareCursor(), agentDir);
   ui.setClearOnShrink(settingsManager.getClearOnShrink());
   return new Promise<string | null>((resolve) => {
     let resolved = false;
     const stopUi = async (): Promise<void> => {
       ui.stop();
-      await flushStdout();
+      if (isLocalProcessTerminal) await flushStdout();
     };
     const done = (selected: string | null) => {
       if (resolved) return;
@@ -267,7 +279,13 @@ async function pickSessionInteractively(
       () => {
         if (resolved) return;
         resolved = true;
-        void stopUi().then(() => process.exit(0));
+        void stopUi().then(() => {
+          if (options?.exitProcessOnCancel !== false && isLocalProcessTerminal) {
+            process.exit(0);
+          } else {
+            resolve(null);
+          }
+        });
       },
       () => ui.requestRender(),
       { showRenameHint: false },
@@ -283,6 +301,92 @@ async function pickSessionInteractively(
     ui.setFocus(selector.getSessionList());
     ui.start();
   });
+}
+
+export async function openInteractiveSessionManager(options: {
+  parsed: Args;
+  cwd: string;
+  agentDir: string;
+  sessionDir: string | undefined;
+  settingsManager: SettingsManager;
+  sdk: typeof import("@earendil-works/pi-coding-agent");
+  terminal?: Terminal;
+  exitProcessOnCancel?: boolean;
+}): Promise<{ kind: "ready"; sessionManager: SessionManager } | { kind: "cancelled" } | { kind: "error"; message: string }> {
+  const { parsed, cwd, agentDir, sessionDir, settingsManager, sdk } = options;
+  let sessionManager: SessionManager;
+  if (parsed.noSession) {
+    sessionManager = sdk.SessionManager.inMemory(
+      cwd,
+      parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined,
+    );
+  } else if (parsed.fork) {
+    const resolved = await resolveSessionPathArg(parsed.fork, cwd, sessionDir, sdk.SessionManager);
+    if (resolved.type === "not_found") {
+      return { kind: "error", message: `No session found matching '${resolved.arg}'` };
+    }
+    sessionManager = sdk.SessionManager.forkFrom(
+      resolved.path,
+      cwd,
+      sessionDir,
+      parsed.sessionId ? { id: parsed.sessionId } : undefined,
+    );
+  } else if (parsed.session) {
+    const resolved = await resolveSessionPathArg(parsed.session, cwd, sessionDir, sdk.SessionManager);
+    if (resolved.type === "not_found") {
+      return { kind: "error", message: `No session found matching '${resolved.arg}'` };
+    }
+    sessionManager = sdk.SessionManager.open(resolved.path, sessionDir);
+  } else if (parsed.resume) {
+    const selectedPath = await pickSessionInteractively(cwd, sessionDir, agentDir, settingsManager, sdk, {
+      ...(options.terminal ? { terminal: options.terminal } : {}),
+      ...(options.exitProcessOnCancel !== undefined ? { exitProcessOnCancel: options.exitProcessOnCancel } : {}),
+    });
+    if (!selectedPath) return { kind: "cancelled" };
+    sessionManager = sdk.SessionManager.open(selectedPath, sessionDir);
+  } else if (parsed.continue) {
+    sessionManager = sdk.SessionManager.continueRecent(cwd, sessionDir);
+  } else if (parsed.sessionId) {
+    const existing = sdk.SessionManager.findById(cwd, parsed.sessionId, sessionDir);
+    sessionManager = existing
+      ? sdk.SessionManager.open(existing, sessionDir)
+      : sdk.SessionManager.create(cwd, sessionDir, { id: parsed.sessionId });
+  } else {
+    sessionManager = sdk.SessionManager.create(cwd, sessionDir);
+  }
+
+  if (parsed.name?.trim()) {
+    sessionManager.appendSessionInfo(parsed.name.trim());
+  }
+  return { kind: "ready", sessionManager };
+}
+
+function shellQuoteArg(arg: string): string {
+  return /^[a-zA-Z0-9._/:=-]+$/.test(arg) ? arg : JSON.stringify(arg);
+}
+
+/** Format a copyable `pi-fabric --session <id>` resume command without relying on daemon `process.stdout.isTTY`. */
+export function formatHostedResumeCommand(
+  sessionManager: SessionManager,
+  agentDir: string,
+  defaultAgentDir: string,
+): string | undefined {
+  if (!sessionManager.isPersisted()) return undefined;
+  const sessionFile = sessionManager.getSessionFile();
+  if (!sessionFile || !fs.existsSync(sessionFile)) return undefined;
+  const args = ["pi-fabric"];
+  if (path.resolve(agentDir) !== path.resolve(defaultAgentDir)) {
+    args.push("--agent-dir", path.resolve(agentDir));
+  }
+  if (!sessionManager.usesDefaultSessionDir()) {
+    args.push("--session-dir", sessionManager.getSessionDir());
+  }
+  args.push("--session", sessionManager.getSessionId());
+  return args.map(shellQuoteArg).join(" ");
+}
+
+export function resolveCliPathsFromCwd(cwd: string, values: string[] | undefined): string[] | undefined {
+  return values?.map((value) => (isLocalPathSpec(value) ? path.resolve(cwd, expandHome(value)) : value));
 }
 
 function canonicalizeCwdForTrust(cwd: string): string {
@@ -385,6 +489,8 @@ export interface CreateDurableInteractiveRuntimeOptions {
   agentDir: string;
   sessionManager: SessionManager;
   parsed: Args;
+  /** Optional shared ModelRuntime reused across windows in the shared interactive host daemon. */
+  sharedModelRuntime?: ModelRuntime;
   additionalExtensionPaths?: string[];
   /** Inject `selfExtensionPath` per session cwd whenever global/project settings do not already configure `pi-fabric`. */
   ensureFabricExtension?: boolean;
@@ -481,6 +587,8 @@ export async function createDurableInteractiveRuntime(
     const services = await createAgentSessionServices({
       cwd,
       agentDir,
+      // Reuse the host daemon's shared ModelRuntime unless this window sets a per-window --api-key override.
+      ...(options.sharedModelRuntime && !parsed.apiKey ? { modelRuntime: options.sharedModelRuntime } : {}),
       settingsManager: runtimeSettingsManager,
       modelRuntimeSignal: AbortSignal.timeout(15_000),
       extensionFlagValues: parsed.unknownFlags,
@@ -766,58 +874,26 @@ export async function runInteractivePiCli(rawArgv: string[]): Promise<number> {
     (envSessionDir ? path.resolve(expandHome(envSessionDir)) : undefined) ??
     startupSettingsManager.getSessionDir();
 
-  let sessionManager: SessionManager;
-  if (parsed.noSession) {
-    sessionManager = sdk.SessionManager.inMemory(
-      cwd,
-      parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined,
-    );
-  } else if (parsed.fork) {
-    const resolved = await resolveSessionPathArg(parsed.fork, cwd, sessionDir, sdk.SessionManager);
-    if (resolved.type === "not_found") {
-      process.stderr.write(`Error: No session found matching '${resolved.arg}'\n`);
-      return 1;
-    }
-    sessionManager = sdk.SessionManager.forkFrom(
-      resolved.path,
-      cwd,
-      sessionDir,
-      parsed.sessionId ? { id: parsed.sessionId } : undefined,
-    );
-  } else if (parsed.session) {
-    const resolved = await resolveSessionPathArg(parsed.session, cwd, sessionDir, sdk.SessionManager);
-    if (resolved.type === "not_found") {
-      process.stderr.write(`Error: No session found matching '${resolved.arg}'\n`);
-      return 1;
-    }
-    sessionManager = sdk.SessionManager.open(resolved.path, sessionDir);
-  } else if (parsed.resume) {
-    const selectedPath = await pickSessionInteractively(cwd, sessionDir, agentDir, startupSettingsManager, sdk);
-    if (!selectedPath) return 0;
-    sessionManager = sdk.SessionManager.open(selectedPath, sessionDir);
-  } else if (parsed.continue) {
-    sessionManager = sdk.SessionManager.continueRecent(cwd, sessionDir);
-  } else if (parsed.sessionId) {
-    const existing = sdk.SessionManager.findById(cwd, parsed.sessionId, sessionDir);
-    sessionManager = existing
-      ? sdk.SessionManager.open(existing, sessionDir)
-      : sdk.SessionManager.create(cwd, sessionDir, { id: parsed.sessionId });
-  } else {
-    sessionManager = sdk.SessionManager.create(cwd, sessionDir);
+  const opened = await openInteractiveSessionManager({
+    parsed,
+    cwd,
+    agentDir,
+    sessionDir,
+    settingsManager: startupSettingsManager,
+    sdk,
+  });
+  if (opened.kind === "cancelled") return 0;
+  if (opened.kind === "error") {
+    process.stderr.write(`Error: ${opened.message}\n`);
+    return 1;
   }
+  const sessionManager = opened.sessionManager;
 
-  if (parsed.name?.trim()) {
-    sessionManager.appendSessionInfo(parsed.name.trim());
-  }
-
-  const resolveCliPaths = (values: string[] | undefined): string[] | undefined =>
-    values?.map((value) => (isLocalPathSpec(value) ? path.resolve(cwd, expandHome(value)) : value));
-
-  const additionalExtensionPaths = resolveCliPaths(parsed.extensions) ?? [];
+  const additionalExtensionPaths = resolveCliPathsFromCwd(cwd, parsed.extensions) ?? [];
   const sessionCwd = sessionManager.getCwd();
-  const additionalSkillPaths = resolveCliPaths(parsed.skills);
-  const additionalPromptTemplatePaths = resolveCliPaths(parsed.promptTemplates);
-  const additionalThemePaths = resolveCliPaths(parsed.themes);
+  const additionalSkillPaths = resolveCliPathsFromCwd(cwd, parsed.skills);
+  const additionalPromptTemplatePaths = resolveCliPathsFromCwd(cwd, parsed.promptTemplates);
+  const additionalThemePaths = resolveCliPathsFromCwd(cwd, parsed.themes);
 
   const { runtime, closeActiveDurable } = await createDurableInteractiveRuntime({
     cwd: sessionCwd,

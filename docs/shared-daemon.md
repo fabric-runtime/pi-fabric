@@ -81,21 +81,28 @@ Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
 
 ## Standalone `pi-fabric` CLI & TUI
 
-Bare interactive `pi-fabric` launches Pi's native `InteractiveMode` backed by
-per-session `pi-durable` SQLite WAL storage (`<agentDir>/durable-sessions/`),
-with `pi-fabric` and every user Pi extension loaded natively (editor overlays,
-`/fabric` dashboard, thinking traces, `/hide-models`, themes, and keybindings),
-while routing spawned agents and persistent actors through the shared sharded
-`pi-durable` daemon. Headless modes (`-p`, `--mode json|rpc`), `daemon`,
-`attach`, and `--thin-tui` talk directly over the daemon socket without
-importing `@earendil-works/pi-coding-agent` (`--compat-pi` delegates directly to
-non-durable vanilla Pi):
+Bare interactive `pi-fabric` connects a lightweight zero-SDK raw-TTY proxy
+client to a shared warm **Interactive UI Host Daemon** (`src/cli/host/`). Inside
+that shared daemon, every window runs Pi's native `InteractiveMode` over a
+virtual `SocketTerminal` backed by per-session `pi-durable` SQLite WAL storage
+(`<agentDir>/durable-sessions/`), sharing V8, `@earendil-works/pi-coding-agent`,
+`ModelRuntime`, and the warm Pi extension cache across windows while preserving
+100% of Pi's native UI and every user Pi extension (editor overlays, `/fabric`
+dashboard, thinking traces, `/hide-models`, `/resume`, `Ctrl+Z`, `Ctrl+G`,
+themes, and keybindings). Spawned agents and persistent actors route through the
+shared sharded `pi-durable` daemon. Pass `--isolated` (or
+`PI_FABRIC_SHARED_HOST=0`) to run interactive Pi in-process, or `--compat-pi` to
+delegate directly to non-durable vanilla Pi. Headless modes (`-p`,
+`--mode json|rpc`), `daemon`, `attach`, and `--thin-tui` talk directly over the
+daemon socket without importing `@earendil-works/pi-coding-agent`:
 
 ```sh
-# Interactive Pi UI with pi-fabric + all Pi extensions (shared daemon for agents/actors)
+# Shared warm interactive Pi host (full native Pi UI + extensions + pi-durable)
 pi-fabric
 pi-fabric -c                          # continue latest session in cwd
 pi-fabric -r                          # interactive session picker
+pi-fabric --attach-ui <window-id>     # reattach to a detached interactive window
+pi-fabric --isolated                  # force standalone in-process interactive Pi
 pi-fabric auth login                  # Pi CLI commands forward directly
 
 # Lightweight zero-SDK daemon socket TUI & attach

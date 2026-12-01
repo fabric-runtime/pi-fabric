@@ -1,0 +1,990 @@
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+import type { AgentSessionRuntime, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import {
+  ownerHeartbeatFields,
+  startOwnerHeartbeat,
+  writeJsonAtomic,
+} from "../../core/atomic-write.js";
+import {
+  createDurableInteractiveRuntime,
+  extractInteractiveArgs,
+  formatHostedResumeCommand,
+  openInteractiveSessionManager,
+  prepareInitialMessage,
+  resolveCliPathsFromCwd,
+} from "../compat-pi.js";
+import {
+  DEFAULT_INTERACTIVE_HOST_IDLE_EXIT_MS,
+  encodeHostWireMessage,
+  HostNdjsonDecoder,
+  INTERACTIVE_HOST_ENV_IDLE_MS,
+  INTERACTIVE_HOST_OWNER_FORMAT,
+  INTERACTIVE_HOST_PROTOCOL_VERSION,
+  resolveInteractiveHostPaths,
+  type ClientToHostMessage,
+  type HostToClientMessage,
+  type InteractiveHostOwnerRecord,
+  type InteractiveHostPaths,
+  type InteractiveHostStatusSnapshot,
+  type InteractiveHostWindowSummary,
+} from "./protocol.js";
+import { SocketTerminal } from "./socket-terminal.js";
+
+const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
+
+class HostedWindowClosedError extends Error {
+  constructor() {
+    super("Hosted interactive window closed");
+    this.name = "HostedWindowClosedError";
+  }
+}
+
+interface PendingEditorRequest {
+  resolve: (result: { status: "complete" | "cancelled" | "error"; content?: string; message?: string }) => void;
+}
+
+interface HostedInteractiveWindow {
+  windowId: string;
+  agentDir: string;
+  cwd: string;
+  createdAt: number;
+  terminal: SocketTerminal;
+  runtime: AgentSessionRuntime;
+  closeActiveDurable: () => Promise<void>;
+  shutdown: (options?: { fromSignal?: boolean; exitCode?: number; stderr?: string }) => Promise<void>;
+  requestRender: () => void;
+  socket: net.Socket | undefined;
+  detached: boolean;
+  onResumed?: ((columns: number, rows: number) => void) | undefined;
+  pendingEditor?: { id: number; pending: PendingEditorRequest } | undefined;
+}
+
+export interface InteractiveHostServerOptions {
+  agentDir?: string;
+  runtimeDir?: string;
+  buildHash?: string;
+  /** Idle auto-exit delay after last window closes (0 disables). Defaults to 10 minutes. */
+  idleExitMs?: number;
+  /** Optional ModelRuntime factory override for offline tests and benchmarks. */
+  modelRuntimeFactory?: (agentDir: string) => Promise<ModelRuntime>;
+  /** Skip pre-warming default agentDir ModelRuntime on boot (useful in tests with custom agent dirs). */
+  skipPrewarm?: boolean;
+}
+
+function tokensEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function expandHome(input: string): string {
+  if (input === "~") return os.homedir();
+  if (input.startsWith("~/") || input.startsWith("~\\")) return path.join(os.homedir(), input.slice(2));
+  return input;
+}
+
+function ensurePrivateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    const stat = fs.lstatSync(dir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Interactive host runtime directory must be a real directory: ${dir}`);
+    }
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // Best-effort permission hardening.
+    }
+  }
+}
+
+/**
+ * Shared Pi-Fabric Interactive Host Daemon.
+ *
+ * Hosts multiple live native Pi `InteractiveMode` sessions inside one warm
+ * Node.js process — sharing V8, `@earendil-works/pi-coding-agent`, `pi-tui`,
+ * `ModelRuntime` (1,800+ models), and the warm Pi extension module cache — while
+ * rendering each window over its own `SocketTerminal` Unix socket and backing
+ * every session with `DurableAgent` + per-session `pi-durable` SQLite WAL.
+ */
+export class InteractiveHostServer {
+  readonly paths: InteractiveHostPaths;
+  readonly token: string;
+  readonly startedAt: number;
+  readonly #idleExitMs: number;
+  readonly #modelRuntimeFactory?: (agentDir: string) => Promise<ModelRuntime>;
+
+  #server: net.Server | undefined;
+  #stopHeartbeat: (() => void) | undefined;
+  #idleTimer: NodeJS.Timeout | undefined;
+  #closing: Promise<void> | undefined;
+  #closed = false;
+
+  #sdkPromise: Promise<typeof import("@earendil-works/pi-coding-agent")> | undefined;
+  #tuiPromise: Promise<typeof import("@earendil-works/pi-tui")> | undefined;
+  #themeInitialized = false;
+
+  readonly #sharedModelRuntimes = new Map<string, Promise<ModelRuntime>>();
+  readonly #activeWindows = new Map<string, HostedInteractiveWindow>();
+  readonly #detachedWindows = new Map<string, HostedInteractiveWindow>();
+  readonly #connections = new Set<net.Socket>();
+  #nextEditorReqId = 1;
+
+  private constructor(
+    paths: InteractiveHostPaths,
+    token: string,
+    startedAt: number,
+    options: InteractiveHostServerOptions,
+  ) {
+    this.paths = paths;
+    this.token = token;
+    this.startedAt = startedAt;
+    const envIdle = process.env[INTERACTIVE_HOST_ENV_IDLE_MS];
+    const parsedEnvIdle = envIdle !== undefined ? Number.parseInt(envIdle, 10) : Number.NaN;
+    this.#idleExitMs =
+      options.idleExitMs ??
+      (Number.isFinite(parsedEnvIdle) && parsedEnvIdle >= 0
+        ? parsedEnvIdle
+        : DEFAULT_INTERACTIVE_HOST_IDLE_EXIT_MS);
+    if (options.modelRuntimeFactory) {
+      this.#modelRuntimeFactory = options.modelRuntimeFactory;
+    }
+  }
+
+  static async start(options: InteractiveHostServerOptions = {}): Promise<InteractiveHostServer> {
+    process.setMaxListeners(0);
+    const paths = resolveInteractiveHostPaths({
+      ...(options.agentDir ? { agentDir: options.agentDir } : {}),
+      ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
+      ...(options.buildHash ? { buildHash: options.buildHash } : {}),
+    });
+    ensurePrivateDir(paths.runtimeDir);
+
+    const token = randomBytes(32).toString("hex");
+    const server = new InteractiveHostServer(paths, token, Date.now(), options);
+    await server.#boot(options.skipPrewarm === true);
+    return server;
+  }
+
+  async #loadSdk(): Promise<typeof import("@earendil-works/pi-coding-agent")> {
+    return (this.#sdkPromise ??= (async () => {
+      const sdk = await import("@earendil-works/pi-coding-agent");
+      const holder = globalThis as typeof globalThis & { [HOST_RUNNERS_SYMBOL]?: Set<unknown> };
+      (holder[HOST_RUNNERS_SYMBOL] ??= new Set()).add(sdk.ExtensionRunner);
+      return sdk;
+    })());
+  }
+
+  async #loadTui(): Promise<typeof import("@earendil-works/pi-tui")> {
+    return (this.#tuiPromise ??= import("@earendil-works/pi-tui"));
+  }
+
+  async #getSharedModelRuntime(agentDir: string): Promise<ModelRuntime> {
+    const key = path.resolve(agentDir);
+    let pending = this.#sharedModelRuntimes.get(key);
+    if (!pending) {
+      pending = (async () => {
+        if (this.#modelRuntimeFactory) {
+          return this.#modelRuntimeFactory(key);
+        }
+        const sdk = await this.#loadSdk();
+        const runtime = await sdk.ModelRuntime.create({
+          authPath: path.join(key, "auth.json"),
+          modelsPath: path.join(key, "models.json"),
+          signal: AbortSignal.timeout(15_000),
+        });
+        await runtime.refresh({ allowNetwork: false });
+        return runtime;
+      })().catch((error) => {
+        this.#sharedModelRuntimes.delete(key);
+        throw error;
+      });
+      this.#sharedModelRuntimes.set(key, pending);
+    }
+    return pending;
+  }
+
+  async #boot(skipPrewarm: boolean): Promise<void> {
+    // Load Pi SDK + TUI eagerly on daemon boot so Window #1 and Window #2+ start fast.
+    await Promise.all([this.#loadSdk(), this.#loadTui()]);
+    if (!skipPrewarm) {
+      // Pre-warm the default agentDir ModelRuntime in the background so the socket
+      // accepts connections immediately while the model catalog warms.
+      void this.#getSharedModelRuntime(this.paths.agentDir).catch(() => undefined);
+    }
+
+    if (process.platform !== "win32") {
+      try {
+        if (fs.existsSync(this.paths.socketPath)) fs.unlinkSync(this.paths.socketPath);
+      } catch {
+        // Ignore stale socket unlink error; listen() reports real conflicts.
+      }
+    }
+
+    const netServer = net.createServer((socket) => this.#onConnection(socket));
+    this.#server = netServer;
+
+    await new Promise<void>((resolve, reject) => {
+      netServer.once("error", reject);
+      netServer.listen(this.paths.socketPath, () => {
+        netServer.off("error", reject);
+        resolve();
+      });
+    });
+
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(this.paths.socketPath, 0o600);
+      } catch {
+        // Best-effort socket permissions.
+      }
+    }
+
+    const readyAt = Date.now();
+    const buildOwner = (heartbeatAt: number): InteractiveHostOwnerRecord => ({
+      format: INTERACTIVE_HOST_OWNER_FORMAT,
+      protocolVersion: INTERACTIVE_HOST_PROTOCOL_VERSION,
+      pid: process.pid,
+      token: this.token,
+      socketPath: this.paths.socketPath,
+      buildHash: this.paths.buildHash,
+      agentDir: this.paths.agentDir,
+      startedAt: this.startedAt,
+      readyAt,
+      ...ownerHeartbeatFields(heartbeatAt),
+    });
+
+    writeJsonAtomic(this.paths.ownerPath, buildOwner(readyAt), { mode: 0o600, space: 2, newline: true });
+    this.#stopHeartbeat = startOwnerHeartbeat((heartbeatAt) => {
+      if (this.#closed) return;
+      writeJsonAtomic(this.paths.ownerPath, buildOwner(heartbeatAt), { mode: 0o600, space: 2, newline: true });
+    });
+
+    this.#armIdleTimer();
+  }
+
+  status(): InteractiveHostStatusSnapshot {
+    const mem = process.memoryUsage();
+    const windows: InteractiveHostWindowSummary[] = [];
+    for (const win of this.#activeWindows.values()) {
+      windows.push({
+        windowId: win.windowId,
+        sessionId: win.runtime.session.sessionId,
+        ...(win.runtime.session.sessionFile ? { sessionFile: win.runtime.session.sessionFile } : {}),
+        cwd: win.runtime.cwd,
+        attached: true,
+        createdAt: win.createdAt,
+        columns: win.terminal.columns,
+        rows: win.terminal.rows,
+      });
+    }
+    for (const win of this.#detachedWindows.values()) {
+      windows.push({
+        windowId: win.windowId,
+        sessionId: win.runtime.session.sessionId,
+        ...(win.runtime.session.sessionFile ? { sessionFile: win.runtime.session.sessionFile } : {}),
+        cwd: win.runtime.cwd,
+        attached: false,
+        createdAt: win.createdAt,
+        columns: win.terminal.columns,
+        rows: win.terminal.rows,
+      });
+    }
+    return {
+      pid: process.pid,
+      protocolVersion: INTERACTIVE_HOST_PROTOCOL_VERSION,
+      buildHash: this.paths.buildHash,
+      socketPath: this.paths.socketPath,
+      agentDir: this.paths.agentDir,
+      startedAt: this.startedAt,
+      uptimeMs: Math.max(0, Date.now() - this.startedAt),
+      rssBytes: mem.rss,
+      heapUsedBytes: mem.heapUsed,
+      activeWindows: this.#activeWindows.size,
+      detachedWindows: this.#detachedWindows.size,
+      sharedModelRuntimes: this.#sharedModelRuntimes.size,
+      windows,
+    };
+  }
+
+  #clearIdleTimer(): void {
+    if (this.#idleTimer) {
+      clearTimeout(this.#idleTimer);
+      this.#idleTimer = undefined;
+    }
+  }
+
+  #armIdleTimer(): void {
+    this.#clearIdleTimer();
+    if (this.#closed || this.#idleExitMs <= 0) return;
+    if (this.#activeWindows.size > 0 || this.#detachedWindows.size > 0) return;
+    this.#idleTimer = setTimeout(() => {
+      if (this.#activeWindows.size === 0 && this.#detachedWindows.size === 0) {
+        void this.close();
+      }
+    }, this.#idleExitMs);
+    this.#idleTimer.unref?.();
+  }
+
+  #send(socket: net.Socket | undefined, message: HostToClientMessage): void {
+    if (!socket || socket.destroyed || !socket.writable) return;
+    try {
+      socket.write(encodeHostWireMessage(message));
+    } catch {
+      // Client socket dropped mid-write; close handler handles teardown.
+    }
+  }
+
+  #onConnection(socket: net.Socket): void {
+    this.#connections.add(socket);
+    const decoder = new HostNdjsonDecoder<ClientToHostMessage>();
+    let authenticated = false;
+    let attachedWindow: HostedInteractiveWindow | undefined;
+    let attachInFlight = false;
+    let pendingTerminal: SocketTerminal | undefined;
+    let disconnectedBeforeReady = false;
+
+    const authTimer = setTimeout(() => {
+      if (!authenticated) {
+        this.#send(socket, { type: "error", message: "Authentication timeout" });
+        socket.destroy();
+      }
+    }, 5_000);
+    authTimer.unref?.();
+
+    socket.on("data", (chunk: Buffer) => {
+      let messages: ClientToHostMessage[];
+      try {
+        messages = decoder.push(chunk);
+      } catch (error) {
+        this.#send(socket, { type: "error", message: error instanceof Error ? error.message : String(error) });
+        socket.destroy();
+        return;
+      }
+
+      for (const msg of messages) {
+        if (!authenticated) {
+          if (msg.type !== "auth") {
+            this.#send(socket, { type: "error", message: "Expected auth message first" });
+            socket.destroy();
+            return;
+          }
+          if (msg.protocolVersion !== INTERACTIVE_HOST_PROTOCOL_VERSION || !tokensEqual(msg.token, this.token)) {
+            this.#send(socket, { type: "error", message: "Invalid interactive host credentials or protocol version" });
+            socket.destroy();
+            return;
+          }
+          authenticated = true;
+          clearTimeout(authTimer);
+          this.#send(socket, {
+            type: "auth_ok",
+            pid: process.pid,
+            buildHash: this.paths.buildHash,
+            startedAt: this.startedAt,
+          });
+          continue;
+        }
+
+        if (msg.type === "status") {
+          this.#send(socket, { type: "status_result", reqId: msg.reqId, status: this.status() });
+          continue;
+        }
+        if (msg.type === "shutdown_host") {
+          this.#send(socket, { type: "shutdown_ok", reqId: msg.reqId });
+          setImmediate(() => {
+            void this.close();
+          });
+          continue;
+        }
+
+        if (msg.type === "attach") {
+          if (attachedWindow || attachInFlight) {
+            this.#send(socket, { type: "error", message: "Connection is already attached to a window" });
+            continue;
+          }
+          attachInFlight = true;
+          this.#clearIdleTimer();
+          void this.#handleAttach(socket, msg, {
+            onTerminalCreated: (terminal) => {
+              pendingTerminal = terminal;
+            },
+            isDisconnected: () => disconnectedBeforeReady,
+          })
+            .then((win) => {
+              attachInFlight = false;
+              pendingTerminal = undefined;
+              if (!win) return;
+              if (disconnectedBeforeReady) {
+                void win.shutdown({ fromSignal: true });
+                return;
+              }
+              attachedWindow = win;
+            })
+            .catch((error: unknown) => {
+              attachInFlight = false;
+              pendingTerminal = undefined;
+              const message = error instanceof Error ? error.message : String(error);
+              this.#send(socket, { type: "exit", code: 1, stderr: `pi-fabric: ${message}` });
+              this.#armIdleTimer();
+            });
+          continue;
+        }
+
+        if (msg.type === "input") {
+          (attachedWindow?.terminal ?? pendingTerminal)?.feedInput(msg.data);
+          continue;
+        }
+
+        if (msg.type === "resize") {
+          (attachedWindow?.terminal ?? pendingTerminal)?.updateSize(msg.columns, msg.rows);
+          continue;
+        }
+
+        if (msg.type === "signal") {
+          if (attachedWindow) {
+            void attachedWindow.shutdown({ fromSignal: true });
+          } else {
+            disconnectedBeforeReady = true;
+          }
+          continue;
+        }
+
+        if (msg.type === "resumed") {
+          if (attachedWindow?.onResumed) {
+            const cb = attachedWindow.onResumed;
+            attachedWindow.onResumed = undefined;
+            cb(msg.columns, msg.rows);
+          } else {
+            attachedWindow?.terminal.updateSize(msg.columns, msg.rows);
+          }
+          continue;
+        }
+
+        if (msg.type === "editor_result") {
+          if (attachedWindow?.pendingEditor && attachedWindow.pendingEditor.id === msg.id) {
+            const { pending } = attachedWindow.pendingEditor;
+            attachedWindow.pendingEditor = undefined;
+            pending.resolve({
+              status: msg.status,
+              ...(msg.content !== undefined ? { content: msg.content } : {}),
+              ...(msg.message !== undefined ? { message: msg.message } : {}),
+            });
+          }
+          continue;
+        }
+
+        if (msg.type === "detach") {
+          if (attachedWindow) {
+            const win = attachedWindow;
+            attachedWindow = undefined;
+            win.detached = true;
+            win.socket = undefined;
+            win.terminal.detachClient();
+            this.#activeWindows.delete(win.windowId);
+            this.#detachedWindows.set(win.windowId, win);
+            this.#send(socket, {
+              type: "detached",
+              windowId: win.windowId,
+              sessionId: win.runtime.session.sessionId,
+            });
+            socket.end();
+          }
+          continue;
+        }
+      }
+    });
+
+    const cleanupConnection = () => {
+      clearTimeout(authTimer);
+      this.#connections.delete(socket);
+      disconnectedBeforeReady = true;
+      if (attachedWindow && !attachedWindow.detached) {
+        const win = attachedWindow;
+        attachedWindow = undefined;
+        win.socket = undefined;
+        win.terminal.detachClient();
+        if (win.pendingEditor) {
+          const { pending } = win.pendingEditor;
+          win.pendingEditor = undefined;
+          pending.resolve({ status: "cancelled", message: "Client disconnected" });
+        }
+        if (win.onResumed) {
+          win.onResumed = undefined;
+        }
+        void win.shutdown({ fromSignal: true });
+      }
+    };
+
+    socket.on("close", cleanupConnection);
+    socket.on("error", cleanupConnection);
+  }
+
+  async #handleAttach(
+    socket: net.Socket,
+    msg: Extract<ClientToHostMessage, { type: "attach" }>,
+    hooks: {
+      onTerminalCreated: (terminal: SocketTerminal) => void;
+      isDisconnected: () => boolean;
+    },
+  ): Promise<HostedInteractiveWindow | undefined> {
+    const t0 = performance.now();
+
+    // Reattach to an existing detached window if requested.
+    if (msg.windowId) {
+      const existing = this.#detachedWindows.get(msg.windowId);
+      if (!existing) {
+        this.#send(socket, {
+          type: "exit",
+          code: 1,
+          stderr: `Error: No detached interactive window found with id '${msg.windowId}'`,
+        });
+        return undefined;
+      }
+      this.#detachedWindows.delete(existing.windowId);
+      this.#activeWindows.set(existing.windowId, existing);
+      existing.detached = false;
+      existing.socket = socket;
+      existing.terminal.attachClient((out) => this.#send(existing.socket, out), msg.columns, msg.rows);
+      existing.requestRender();
+      this.#send(socket, {
+        type: "ready",
+        windowId: existing.windowId,
+        sessionId: existing.runtime.session.sessionId,
+        ...(existing.runtime.session.sessionFile ? { sessionFile: existing.runtime.session.sessionFile } : {}),
+        startupMs: Math.round((performance.now() - t0) * 100) / 100,
+        reattached: true,
+      });
+      return existing;
+    }
+
+    const sdk = await this.#loadSdk();
+    const { setCapabilityOverrides } = await this.#loadTui();
+
+    const baseCwd = path.resolve(msg.cwd);
+    const { piArgv, cwdOverride, agentDirOverride, noExtensions, explicitFabricExtension } =
+      extractInteractiveArgs(msg.argv, baseCwd);
+    const effectiveCwd = cwdOverride ?? baseCwd;
+    const effectiveAgentDir = agentDirOverride ?? this.paths.agentDir;
+
+    const parsed = sdk.parseArgs(piArgv);
+    if (parsed.diagnostics.length > 0) {
+      const lines = parsed.diagnostics.map(
+        (diagnostic) => `${diagnostic.type === "error" ? "Error" : "Warning"}: ${diagnostic.message}`,
+      );
+      if (parsed.diagnostics.some((diagnostic) => diagnostic.type === "error")) {
+        this.#send(socket, { type: "exit", code: 1, stderr: lines.join("\n") });
+        return undefined;
+      }
+    }
+    if (parsed.offline) {
+      process.env.PI_OFFLINE = "1";
+      process.env.PI_SKIP_VERSION_CHECK = "1";
+    }
+
+    const socketTerminal = new SocketTerminal({
+      columns: msg.columns,
+      rows: msg.rows,
+      ...(msg.terminalEnv ? { terminalEnv: msg.terminalEnv } : {}),
+      send: (out) => {
+        const target = winRef.current ? winRef.current.socket : socket;
+        this.#send(target, out);
+      },
+    });
+    const winRef: { current?: HostedInteractiveWindow } = {};
+    hooks.onTerminalCreated(socketTerminal);
+
+    const startupSettingsManager = sdk.SettingsManager.create(effectiveCwd, effectiveAgentDir);
+    if (parsed.useTheme !== undefined) {
+      startupSettingsManager.applyOverrides({ theme: parsed.useTheme });
+    }
+
+    const envSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
+    const sessionDir =
+      (parsed.sessionDir ? path.resolve(effectiveCwd, expandHome(parsed.sessionDir)) : undefined) ??
+      (envSessionDir ? path.resolve(expandHome(envSessionDir)) : undefined) ??
+      startupSettingsManager.getSessionDir();
+
+    const opened = await openInteractiveSessionManager({
+      parsed,
+      cwd: effectiveCwd,
+      agentDir: effectiveAgentDir,
+      sessionDir,
+      settingsManager: startupSettingsManager,
+      sdk,
+      terminal: socketTerminal,
+      exitProcessOnCancel: false,
+    });
+    if (opened.kind === "cancelled") {
+      this.#send(socket, { type: "exit", code: 0 });
+      return undefined;
+    }
+    if (opened.kind === "error") {
+      this.#send(socket, { type: "exit", code: 1, stderr: `Error: ${opened.message}` });
+      return undefined;
+    }
+
+    if (hooks.isDisconnected()) return undefined;
+
+    const sessionManager = opened.sessionManager;
+    const sessionCwd = sessionManager.getCwd();
+    const additionalExtensionPaths = resolveCliPathsFromCwd(effectiveCwd, parsed.extensions) ?? [];
+    const additionalSkillPaths = resolveCliPathsFromCwd(effectiveCwd, parsed.skills);
+    const additionalPromptTemplatePaths = resolveCliPathsFromCwd(effectiveCwd, parsed.promptTemplates);
+    const additionalThemePaths = resolveCliPathsFromCwd(effectiveCwd, parsed.themes);
+
+    const sharedModelRuntime = parsed.apiKey
+      ? undefined
+      : await this.#getSharedModelRuntime(effectiveAgentDir);
+
+    const { runtime, closeActiveDurable } = await createDurableInteractiveRuntime({
+      cwd: sessionCwd,
+      agentDir: effectiveAgentDir,
+      sessionManager,
+      parsed,
+      ...(sharedModelRuntime ? { sharedModelRuntime } : {}),
+      additionalExtensionPaths,
+      ensureFabricExtension: !noExtensions && !explicitFabricExtension,
+      ...(additionalSkillPaths ? { additionalSkillPaths } : {}),
+      ...(additionalPromptTemplatePaths ? { additionalPromptTemplatePaths } : {}),
+      ...(additionalThemePaths ? { additionalThemePaths } : {}),
+      packageCommandOutput: "capture",
+    });
+
+    const { services, session, modelFallbackMessage } = runtime;
+    const { settingsManager } = services;
+    setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
+
+    const startupDiagnostics = runtime.takeUnreportedDiagnostics();
+    const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
+    if (hasRuntimeErrors) {
+      const stderr = startupDiagnostics
+        .map((diagnostic) => `${diagnostic.type === "error" ? "Error" : "Warning"}: ${diagnostic.message}`)
+        .join("\n");
+      await runtime.dispose().catch(() => undefined);
+      await closeActiveDurable().catch(() => undefined);
+      this.#send(socket, { type: "exit", code: 1, stderr });
+      return undefined;
+    }
+
+    const { initialMessage, initialImages, remainingMessages } = await prepareInitialMessage(
+      parsed.fileArgs,
+      parsed.messages,
+      effectiveCwd,
+      sdk.detectSupportedImageMimeTypeFromFile,
+    );
+
+    if (!this.#themeInitialized) {
+      sdk.initTheme(settingsManager.getTheme(), true);
+      this.#themeInitialized = true;
+    }
+
+    const autoTrustOnReloadCwd =
+      parsed.projectTrustOverride === undefined && !sdk.hasTrustRequiringProjectResources(sessionCwd)
+        ? sessionCwd
+        : undefined;
+
+    const interactiveMode = new sdk.InteractiveMode(runtime, {
+      terminal: socketTerminal,
+      startupDiagnostics,
+      ...(!session.model && modelFallbackMessage ? { modelFallbackMessage } : {}),
+      ...(autoTrustOnReloadCwd !== undefined ? { autoTrustOnReloadCwd } : {}),
+      ...(initialMessage !== undefined ? { initialMessage } : {}),
+      ...(initialImages !== undefined ? { initialImages } : {}),
+      initialMessages: remainingMessages,
+      ...(parsed.verbose !== undefined ? { verbose: parsed.verbose } : {}),
+      ...(parsed.tuiMode !== undefined ? { tuiMode: parsed.tuiMode } : {}),
+      ...(parsed.useTheme !== undefined ? { initialThemeSetting: parsed.useTheme } : {}),
+      ...(msg.programResumeToken !== undefined ? { programResumeToken: msg.programResumeToken } : {}),
+      programResumeFlags: parsed.resumeFlags,
+    });
+
+    const windowId = randomUUID().slice(0, 12);
+    let rejectWindowClosed!: (error: Error) => void;
+    const windowClosedPromise = new Promise<never>((_resolve, reject) => {
+      rejectWindowClosed = reject;
+    });
+    // Suppress unhandled rejection if shutdown fires before getUserInput() awaits it.
+    windowClosedPromise.catch(() => undefined);
+
+    type HostedModeInternal = {
+      isShuttingDown: boolean;
+      onInputCallback?: ((text: string) => void) | undefined;
+      ui: {
+        start(): void;
+        stop(): void;
+        requestRender(force?: boolean): void;
+        setSuspendSignalHandler(handler: (() => void) | undefined): void;
+      };
+      editor: {
+        getText(): string;
+        getExpandedText?: () => string;
+        setText(text: string): void;
+      };
+      settingsManager: { getExternalEditorCommand(): string | undefined };
+      sessionManager: typeof sessionManager;
+      programResume?: { clear(): void; reportAgain(): void };
+      showStatus(message: string): void;
+      showError(message: string): void;
+      init(): Promise<void>;
+      run(): Promise<void>;
+      stop(mode?: string): void;
+      getUserInput(): Promise<string>;
+      getModelScopeNotice?: () => string | undefined;
+      registerSignalHandlers?: () => void;
+      unregisterSignalHandlers?: () => void;
+      shutdown?: (options?: { fromSignal?: boolean }) => Promise<void>;
+      handleFatalRuntimeError?: (prefix: string, error: unknown) => Promise<void>;
+      handleCtrlZ?: () => void;
+      handleOpenExternalEditor?: () => Promise<void>;
+    };
+
+    const mode = interactiveMode as unknown as HostedModeInternal;
+
+    // 1. Daemon owns process signals; never install per-window process SIGTERM/SIGHUP/uncaughtException handlers.
+    mode.registerSignalHandlers = () => {};
+    mode.unregisterSignalHandlers = () => {};
+    mode.ui.setSuspendSignalHandler = () => {};
+
+    // 2. Route main-screen model scope notice to this window's SocketTerminal instead of daemon console.log.
+    if (typeof mode.getModelScopeNotice === "function") {
+      const origModelScopeNotice = mode.getModelScopeNotice.bind(mode);
+      let printedScopeNotice = false;
+      mode.getModelScopeNotice = () => {
+        const notice = origModelScopeNotice();
+        if (notice && !printedScopeNotice) {
+          printedScopeNotice = true;
+          socketTerminal.write(`${notice}\n`);
+        }
+        return undefined;
+      };
+    }
+
+    // 3. Make getUserInput() abort cleanly on window close so run() exits and releases all references for GC.
+    const origGetUserInput = mode.getUserInput.bind(mode);
+    mode.getUserInput = () => Promise.race([origGetUserInput(), windowClosedPromise]);
+
+    // 4. Per-window shutdown: stop TUI, dispose AgentSessionRuntime + DurableAgent + SQLite WAL/lease,
+    //    and tell ONLY this proxy client to exit (never process.exit() the shared daemon!).
+    let shutdownPromise: Promise<void> | undefined;
+    const shutdownWindow = (opts?: { fromSignal?: boolean; exitCode?: number; stderr?: string }): Promise<void> => {
+      if (shutdownPromise) return shutdownPromise;
+      shutdownPromise = (async () => {
+        mode.isShuttingDown = true;
+        mode.onInputCallback = undefined;
+        rejectWindowClosed(new HostedWindowClosedError());
+
+        const win = winRef.current;
+        if (win) {
+          this.#activeWindows.delete(win.windowId);
+          this.#detachedWindows.delete(win.windowId);
+          if (win.pendingEditor) {
+            const { pending } = win.pendingEditor;
+            win.pendingEditor = undefined;
+            pending.resolve({ status: "cancelled", message: "Window closing" });
+          }
+          win.onResumed = undefined;
+        }
+
+        const exitCode = opts?.exitCode ?? 0;
+        let resumeCommand: string | undefined;
+
+        try {
+          if (opts?.fromSignal) {
+            await runtime.dispose().catch(() => undefined);
+            await closeActiveDurable().catch(() => undefined);
+            try {
+              mode.stop();
+            } catch {
+              // Terminal may already be detached.
+            }
+          } else {
+            await socketTerminal.drainInput(200, 35).catch(() => undefined);
+            mode.programResume?.clear();
+            try {
+              mode.stop();
+            } catch {
+              // Ignore stop errors on closing terminal.
+            }
+            await runtime.dispose().catch(() => undefined);
+            await closeActiveDurable().catch(() => undefined);
+            resumeCommand = formatHostedResumeCommand(
+              runtime.session.sessionManager,
+              effectiveAgentDir,
+              sdk.getAgentDir(),
+            );
+          }
+        } finally {
+          socketTerminal.flush();
+          const targetSocket = win?.socket;
+          if (targetSocket && !targetSocket.destroyed) {
+            this.#send(targetSocket, {
+              type: "exit",
+              code: exitCode,
+              ...(opts?.stderr ? { stderr: opts.stderr } : {}),
+              ...(resumeCommand ? { resumeCommand } : {}),
+            });
+            targetSocket.end();
+          }
+          if (win) win.socket = undefined;
+          socketTerminal.detachClient();
+          this.#armIdleTimer();
+        }
+      })();
+      return shutdownPromise;
+    };
+
+    mode.shutdown = (opts) => shutdownWindow(opts);
+
+    // 5. Isolate fatal runtime errors to this window rather than crashing the shared daemon.
+    mode.handleFatalRuntimeError = async (prefix: string, error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      try {
+        mode.showError(`${prefix}: ${message}`);
+      } catch {
+        // Ignore UI errors during fatal teardown.
+      }
+      await shutdownWindow({ exitCode: 1, stderr: `${prefix}: ${message}` });
+    };
+
+    // 6. Forward Ctrl+Z suspend to the proxy client's real local TTY.
+    mode.handleCtrlZ = () => {
+      if (process.platform === "win32") {
+        mode.showStatus("Suspend to background is not supported on Windows");
+        return;
+      }
+      const win = winRef.current;
+      if (!win?.socket) return;
+      mode.ui.stop();
+      win.onResumed = (columns, rows) => {
+        socketTerminal.updateSize(columns, rows);
+        mode.ui.start();
+        mode.programResume?.reportAgain();
+        mode.ui.requestRender(true);
+      };
+      socketTerminal.flush();
+      this.#send(win.socket, { type: "suspend" });
+    };
+
+    // 7. Forward Ctrl+G external editor to the proxy client's real local TTY.
+    mode.handleOpenExternalEditor = async () => {
+      const win = winRef.current;
+      if (!win?.socket) return;
+      const editorCmd = mode.settingsManager.getExternalEditorCommand();
+      const content = mode.editor.getExpandedText?.() ?? mode.editor.getText();
+      const reqId = this.#nextEditorReqId++;
+      mode.ui.stop();
+      socketTerminal.flush();
+      try {
+        const result = await new Promise<{
+          status: "complete" | "cancelled" | "error";
+          content?: string;
+          message?: string;
+        }>((resolve) => {
+          win.pendingEditor = { id: reqId, pending: { resolve } };
+          this.#send(win.socket, {
+            type: "open_editor",
+            id: reqId,
+            ...(editorCmd ? { command: editorCmd } : {}),
+            content,
+            cwd: runtime.session.sessionManager.getCwd(),
+          });
+        });
+        if (result.status === "complete" && result.content !== undefined) {
+          mode.editor.setText(result.content);
+        } else if (result.message) {
+          mode.showStatus(result.message);
+        }
+      } finally {
+        if (!mode.isShuttingDown && win.socket) {
+          mode.ui.start();
+          mode.ui.requestRender(true);
+        }
+      }
+    };
+
+    const hostedWindow: HostedInteractiveWindow = {
+      windowId,
+      agentDir: effectiveAgentDir,
+      cwd: sessionCwd,
+      createdAt: Date.now(),
+      terminal: socketTerminal,
+      runtime,
+      closeActiveDurable,
+      shutdown: shutdownWindow,
+      requestRender: () => mode.ui.requestRender(true),
+      socket,
+      detached: false,
+    };
+    winRef.current = hostedWindow;
+    this.#activeWindows.set(windowId, hostedWindow);
+
+    // Emit `ready` as soon as InteractiveMode.init() completes (UI rendered & extensions bound).
+    const origInit = mode.init.bind(mode);
+    mode.init = async () => {
+      await origInit();
+      socketTerminal.flush();
+      this.#send(hostedWindow.socket, {
+        type: "ready",
+        windowId,
+        sessionId: runtime.session.sessionId,
+        ...(runtime.session.sessionFile ? { sessionFile: runtime.session.sessionFile } : {}),
+        startupMs: Math.round((performance.now() - t0) * 100) / 100,
+      });
+    };
+
+    // Launch InteractiveMode.run() in the background for this window.
+    void mode
+      .run()
+      .catch((error: unknown) => {
+        if (error instanceof HostedWindowClosedError) return;
+        const message = error instanceof Error ? error.message : String(error);
+        return shutdownWindow({ exitCode: 1, stderr: `pi-fabric: ${message}` });
+      });
+
+    return hostedWindow;
+  }
+
+  close(): Promise<void> {
+    if (this.#closing) return this.#closing;
+    this.#closing = (async () => {
+      this.#closed = true;
+      this.#clearIdleTimer();
+      this.#stopHeartbeat?.();
+      this.#stopHeartbeat = undefined;
+
+      const allWindows = [...this.#activeWindows.values(), ...this.#detachedWindows.values()];
+      await Promise.allSettled(allWindows.map((win) => win.shutdown({ fromSignal: true })));
+
+      for (const socket of [...this.#connections]) {
+        socket.destroy();
+      }
+      this.#connections.clear();
+
+      if (this.#server) {
+        const srv = this.#server;
+        this.#server = undefined;
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+
+      if (process.platform !== "win32") {
+        try {
+          if (fs.existsSync(this.paths.socketPath)) fs.unlinkSync(this.paths.socketPath);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      try {
+        if (fs.existsSync(this.paths.ownerPath)) fs.unlinkSync(this.paths.ownerPath);
+      } catch {
+        // Best-effort cleanup.
+      }
+    })();
+    return this.#closing;
+  }
+}
