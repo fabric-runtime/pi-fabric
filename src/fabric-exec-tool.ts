@@ -90,7 +90,7 @@ import {
 } from "./ui/row-balance.js";
 import { observeAnimationRows, type SpinnerTimerState, updateSpinner } from "./ui/spinner.js";
 import type { FabricToolDisplayController } from "./ui/tool-display.js";
-import { boundModelOutput, modelOutputBudget } from "./output-budget.js";
+import { boundModelOutput, modelOutputBudget, outputFormatBudget } from "./output-budget.js";
 import { formatFabricValue } from "./ui/structured.js";
 import { countNewlines } from "./util.js";
 
@@ -979,11 +979,12 @@ export const createFabricExecTool = (
           result.success,
         );
         const outputWillTruncate = fullRawOutput.length > outputBudget;
+        const nonValueChars = fullRawOutput.length - fullFormattedValue.text.length;
         const formattedValue = outputWillTruncate
           ? formatFabricValue(
               result.value,
               selectedResultFormat,
-              outputBudget,
+              outputFormatBudget(outputBudget, nonValueChars),
             )
           : fullFormattedValue;
         const sections = [...result.logs];

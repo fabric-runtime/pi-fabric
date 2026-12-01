@@ -107,8 +107,8 @@ import { FabricToolDisplayController } from "./ui/tool-display.js";
 import { configureHighlighting } from "./ui/highlight.js";
 import { registerHandoffCompletionRenderer } from "./ui/handoff-completion.js";
 import { FabricTerminalTitle, installTerminalTitle } from "./ui/terminal-title.js";
+import { boundModelOutput, outputFormatBudget } from "./output-budget.js";
 import { formatFabricValue } from "./ui/structured.js";
-import { truncateMiddle } from "./util.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureLoadedFileIdentity } from "./build-identity.js";
@@ -1004,15 +1004,21 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       outerToolResult,
       context,
     );
-    const formatted = formatFabricValue(
-      handoff,
-      pending.resultFormat,
-      state.config.executor.maxOutputChars,
-    );
-    const output = truncateMiddle(
+    const maxOutputChars = state.config.executor.maxOutputChars;
+    const fullFormatted = formatFabricValue(handoff, pending.resultFormat);
+    const fullRawOutput = fullFormatted.text || "(no output)";
+    const formatted = fullRawOutput.length > maxOutputChars
+      ? formatFabricValue(
+          handoff,
+          pending.resultFormat,
+          outputFormatBudget(maxOutputChars),
+        )
+      : fullFormatted;
+    const output = (await boundModelOutput(
       formatted.text || "(no output)",
-      state.config.executor.maxOutputChars,
-    );
+      maxOutputChars,
+      fullRawOutput,
+    )).text;
     // Directive lands after truncation so it survives maxOutputChars, and
     // gates on "still armed" so one-shot trajectory handoffs stay silent.
     const text = withTrajectoryRearmDirective(
