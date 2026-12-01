@@ -3,8 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Type } from "typebox";
+import { toTla } from "gdp-wired/tla";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { defineExtension, MemoryStorage } from "@earendil-works/pi-durable";
+import { approvalChart, daemonKernels, idleChart, uiPromptChart } from "../proofs/daemon.js";
 import { AgentManager } from "../src/agents/manager.js";
 import { registerAgentRunner } from "../src/agents/runner-registry.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
@@ -294,6 +296,59 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     });
     expect(stepDaemonUiPrompt("Pending", { type: "Timeout" })).toEqual({ phase: "Cancelled", action: "Abort" });
     expect(stepDaemonUiPrompt("Pending", { type: "Cancel" })).toEqual({ phase: "Cancelled", action: "Abort" });
+  });
+
+  it("emits idiomatic TLA+ specs for all three daemon statecharts with gdp-wired@0.65.0 toTla", () => {
+    const kernels = daemonKernels();
+    const stepLawsOf = (id: string) => {
+      const k = kernels.find((entry) => entry.id === id);
+      return k && "stepLaws" in k ? (k.stepLaws ?? []) : [];
+    };
+
+    const approvalTla = toTla(approvalChart(), {
+      module: "DaemonApprovalGate",
+      enumStyle: "strings",
+      guardActions: true,
+      stepLaws: stepLawsOf("daemonApprovalStep"),
+      stepLawMode: "auto",
+    });
+    expect(approvalTla.tla).toContain("MODULE DaemonApprovalGate");
+    expect(approvalTla.tla).toContain('"Pending"');
+    expect(approvalTla.tla).toContain('"Approved"');
+    expect(approvalTla.tla).toContain('"Denied"');
+    expect(approvalTla.actions).toEqual(expect.arrayContaining(["Request", "Approve", "Deny", "Expire"]));
+
+    const idleTla = toTla(idleChart(), {
+      module: "DaemonIdleLifecycle",
+      params: { idleExitMs: 5 },
+      enumStyle: "strings",
+      guardActions: true,
+      stepLaws: stepLawsOf("daemonIdleStep"),
+      stepLawMode: "auto",
+    });
+    expect(idleTla.tla).toContain("MODULE DaemonIdleLifecycle");
+    expect(idleTla.tla).toContain('"Running"');
+    expect(idleTla.tla).toContain('"IdleArmed"');
+    expect(idleTla.tla).toContain('"Closing"');
+    expect(idleTla.tla).toContain("UNCHANGED <<");
+    expect(idleTla.actions).toEqual(
+      expect.arrayContaining(["ClientConnect", "ClientDisconnect", "RunStart", "RunEnd", "Tick", "Shutdown"]),
+    );
+
+    const uiPromptTla = toTla(uiPromptChart(), {
+      module: "DaemonUiPromptGate",
+      enumStyle: "strings",
+      guardActions: true,
+      stepLaws: stepLawsOf("daemonUiPromptStep"),
+      stepLawMode: "auto",
+    });
+    expect(uiPromptTla.tla).toContain("MODULE DaemonUiPromptGate");
+    expect(uiPromptTla.tla).toContain('"Pending"');
+    expect(uiPromptTla.tla).toContain('"Resolved"');
+    expect(uiPromptTla.tla).toContain('"Cancelled"');
+    expect(uiPromptTla.actions).toEqual(
+      expect.arrayContaining(["Request", "Answer", "Cancel", "ClientDisconnect", "Timeout"]),
+    );
   });
 });
 
