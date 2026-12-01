@@ -100,6 +100,10 @@ describe("pi-fabric CLI argument parsing", () => {
     expect(compat.compatPi).toBe(true);
     expect(compat.resume).toBe(true);
     expect(compat.resumeTarget).toBe("abc123");
+
+    const thin = parseFabricCliArgs(["--thin-tui", "-c"]);
+    expect(thin.thinTui).toBe(true);
+    expect(thin.continueLast).toBe(true);
   });
 });
 
@@ -227,6 +231,15 @@ describe("pi-fabric CLI end-to-end against shared daemon", () => {
     const modelsReply = rpcLines.find((r) => r.id === "3");
     expect(modelsReply?.success).toBe(true);
     expect(Array.isArray(modelsReply?.data?.models)).toBe(true);
+
+    // 6. `pi-fabric daemon abort <id>` & `daemon abort --all`
+    const abortOne = await runCliProcess(["daemon", "abort", "cli-session-1", "--json", ...pathFlags]);
+    expect(abortOne.code, abortOne.stderr).toBe(0);
+    expect(JSON.parse(abortOne.stdout).aborted).toEqual(["cli-session-1"]);
+
+    const abortAll = await runCliProcess(["daemon", "abort", "--all", "--json", ...pathFlags]);
+    expect(abortAll.code, abortAll.stderr).toBe(0);
+    expect(Array.isArray(JSON.parse(abortAll.stdout).aborted)).toBe(true);
   });
 
   it("spawns, inspects, and gracefully stops a real detached daemon process via CLI", async () => {

@@ -25,13 +25,15 @@ const boundedUiAgents = (
     if (activeStatuses.has(agent.status)) selected.set(agent.id, agent);
   }
   const addNewest = (agents: FabricUiAgent[]): void => {
-    for (let index = agents.length - 1; index >= 0 && selected.size < MAX_UI_AGENTS; index--) {
-      const agent = agents[index];
+    if (selected.size >= MAX_UI_AGENTS || agents.length === 0) return;
+    const ordered = orderAgentsByCreation(agents);
+    for (let index = ordered.length - 1; index >= 0 && selected.size < MAX_UI_AGENTS; index--) {
+      const agent = ordered[index];
       if (agent) selected.set(agent.id, agent);
     }
   };
-  addNewest(orderAgentsByCreation(local));
-  addNewest(orderAgentsByCreation(remote));
+  addNewest(local);
+  addNewest(remote);
   return orderAgentsByCreation([...selected.values()]);
 };
 
@@ -154,6 +156,13 @@ export const createDashboardSnapshot = (
     if (leftLaunch !== rightLaunch) return leftLaunch ? -1 : 1;
     return left.call.startedAt - right.call.startedAt;
   });
+  // Index exact entityId matches in O(1) while preserving first-match order;
+  // only prefix matches fall back to scanning agentLinks.
+  const exactLinkByEntityId = new Map<string, { runId: string; call: FabricActivityRun["calls"][number] }>();
+  for (const link of agentLinks) {
+    const id = link.call.entityId;
+    if (id && !exactLinkByEntityId.has(id)) exactLinkByEntityId.set(id, link);
+  }
   const agentFromRecord = (
     record: AgentRunRecord | AgentHandleInfo,
     nestingDepth: number,
@@ -162,7 +171,8 @@ export const createDashboardSnapshot = (
   ): FabricUiAgent => {
     const linked = parentId
       ? undefined
-      : agentLinks.find(
+      : exactLinkByEntityId.get(record.id) ??
+        agentLinks.find(
           ({ call }) =>
             call.entityId &&
             (record.id.startsWith(call.entityId) || call.entityId.startsWith(record.id)),

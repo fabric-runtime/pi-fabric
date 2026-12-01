@@ -5,13 +5,16 @@ import { fileURLToPath } from "node:url";
 import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
 
 /**
- * `pi-fabric` out-of-process CLI. A standalone entry: it never imports the
- * extension graph, and each command or mode module loads only when invoked.
+ * `pi-fabric` out-of-process CLI. A standalone entry: it never statically imports
+ * the extension graph or Pi SDK, and each command or mode module loads lazily:
  *
- * - Bare TTY invocation launches the instant-boot durable TUI on the shared daemon.
- * - `-p` / `--mode text|json|rpc` / piped stdin runs headlessly over the shared daemon.
- * - `daemon`, `attach`, `mesh`, and `decisions` dispatch to dedicated subcommand modules.
- * - `--compat-pi` launches Pi's full legacy `InteractiveMode` on `pi-durable`.
+ * - Bare TTY invocation launches Pi's native `InteractiveMode` with `pi-fabric`
+ *   and all user extensions enabled, while routing spawned agents and persistent
+ *   actors through the shared sharded `pi-durable` daemon.
+ * - `-p` / `--mode text|json|rpc` / piped stdin runs headlessly directly over the
+ *   shared daemon socket without importing `@earendil-works/pi-coding-agent`.
+ * - `daemon`, `attach`, `--thin-tui`, `mesh`, and `decisions` dispatch to
+ *   dedicated lightweight modules.
  */
 type FabricCliCommand = (argv: string[]) => Promise<number>;
 
@@ -20,6 +23,8 @@ const commands: Record<string, () => Promise<FabricCliCommand>> = {
   decisions: async () => (await import("./decisions.js")).runDecisionsCli,
   daemon: async () => (await import("./daemon.js")).runDaemonCli,
 };
+
+const PI_PASSTHROUGH_COMMANDS = new Set(["auth", "config", "install", "remove", "update", "list", "mcp"]);
 
 function readPackageVersion(): string {
   try {
@@ -31,54 +36,98 @@ function readPackageVersion(): string {
   }
 }
 
-export async function runFabricCli(argv: string[]): Promise<number> {
-  const { parseFabricCliArgs, formatCliUsage } = await import("./args.js");
-  let parsed;
-  try {
-    parsed = parseFabricCliArgs(argv);
-  } catch (error) {
-    process.stderr.write(`pi-fabric: ${error instanceof Error ? error.message : String(error)}\n`);
-    return 2;
+function hasFlag(argv: readonly string[], names: readonly string[]): boolean {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") break;
+    for (const name of names) {
+      if (arg === name || arg.startsWith(`${name}=`)) return true;
+    }
   }
+  return false;
+}
 
-  if (parsed.subcommand === "help") {
-    process.stdout.write(`${formatCliUsage()}\n`);
-    return 0;
-  }
-  if (parsed.subcommand === "version") {
+export async function runFabricCli(argv: string[]): Promise<number> {
+  const first = argv[0];
+
+  // Fast-path standalone subcommands & metadata (zero Pi SDK import).
+  if (first === "-v" || first === "--version") {
     process.stdout.write(`${readPackageVersion()}\n`);
     return 0;
   }
-  if (parsed.subcommand === "mesh" || parsed.subcommand === "decisions" || parsed.subcommand === "daemon") {
-    const load = commands[parsed.subcommand]!;
-    return (await load())(parsed.subcommandArgv);
+  if (first === "-h" || first === "--help" || first === "help") {
+    const { formatCliUsage } = await import("./args.js");
+    process.stdout.write(`${formatCliUsage()}\n`);
+    return 0;
   }
-  if (parsed.subcommand === "attach") {
-    const targetId = parsed.subcommandArgv[0];
+  if (first === "mesh" || first === "decisions" || first === "daemon") {
+    const load = commands[first]!;
+    return (await load())(argv.slice(1));
+  }
+  if (first === "attach") {
+    const targetId = argv[1];
     if (!targetId) {
       process.stderr.write("Usage: pi-fabric attach <conversation-id>\n");
       return 2;
     }
-    const extraParsed = parseFabricCliArgs(parsed.subcommandArgv.slice(1));
+    const { parseFabricCliArgs } = await import("./args.js");
+    let extraParsed;
+    try {
+      extraParsed = parseFabricCliArgs(argv.slice(2));
+    } catch (error) {
+      process.stderr.write(`pi-fabric: ${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
     installWorkerSdkHooks(import.meta.url);
     const { runDurableTui } = await import("./tui.js");
     return runDurableTui(extraParsed, targetId);
   }
 
-  if (parsed.compatPi) {
-    const { runCompatPiCli } = await import("./compat-pi.js");
-    return runCompatPiCli(parsed);
+  // Opt-in lightweight zero-SDK daemon socket TUI.
+  if (hasFlag(argv, ["--thin-tui"])) {
+    const { parseFabricCliArgs } = await import("./args.js");
+    let parsed;
+    try {
+      parsed = parseFabricCliArgs(argv);
+    } catch (error) {
+      process.stderr.write(`pi-fabric: ${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
+    installWorkerSdkHooks(import.meta.url);
+    const { runDurableTui } = await import("./tui.js");
+    return runDurableTui(parsed);
   }
 
-  const hasPromptOrFiles = parsed.promptParts.length > 0 || parsed.fileAttachments.length > 0;
-  const explicitHeadless = parsed.print || parsed.mode !== undefined;
-  if (explicitHeadless) {
-    const { runHeadlessCli } = await import("./headless.js");
-    return runHeadlessCli(parsed);
-  }
+  // Pi CLI subcommands (`auth`, `config`, `install`, `mcp`, `--list-models`, `--compat-pi`)
+  // always delegate straight to Pi's native `main()`.
+  const explicitCompatPi = hasFlag(argv, ["--compat-pi"]);
+  const piPassthrough =
+    explicitCompatPi ||
+    (first !== undefined && PI_PASSTHROUGH_COMMANDS.has(first)) ||
+    hasFlag(argv, ["--list-models", "--export"]);
 
-  if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    if (hasPromptOrFiles) {
+  const explicitHeadless = !piPassthrough && hasFlag(argv, ["-p", "--print", "--mode"]);
+  const nonInteractiveStdio = !piPassthrough && (!process.stdin.isTTY || !process.stdout.isTTY);
+
+  if (explicitHeadless || nonInteractiveStdio) {
+    const { parseFabricCliArgs, formatCliUsage } = await import("./args.js");
+    let parsed;
+    try {
+      parsed = parseFabricCliArgs(argv);
+    } catch (error) {
+      process.stderr.write(`pi-fabric: ${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
+    if (parsed.subcommand === "help") {
+      process.stdout.write(`${formatCliUsage()}\n`);
+      return 0;
+    }
+    if (parsed.subcommand === "version") {
+      process.stdout.write(`${readPackageVersion()}\n`);
+      return 0;
+    }
+    const hasPromptOrFiles = parsed.promptParts.length > 0 || parsed.fileAttachments.length > 0;
+    if (!explicitHeadless && hasPromptOrFiles) {
       const unknown = parsed.promptParts[0] ?? parsed.fileAttachments[0] ?? "";
       process.stderr.write(
         `pi-fabric: unknown command ${JSON.stringify(unknown)} (pass -p/--print to run a headless prompt)\n${formatCliUsage()}\n`,
@@ -89,9 +138,10 @@ export async function runFabricCli(argv: string[]): Promise<number> {
     return runHeadlessCli(parsed);
   }
 
-  installWorkerSdkHooks(import.meta.url);
-  const { runDurableTui } = await import("./tui.js");
-  return runDurableTui(parsed);
+  // Default interactive TTY mode: full native Pi InteractiveMode with pi-fabric
+  // and all user Pi extensions enabled.
+  const { runInteractivePiCli } = await import("./compat-pi.js");
+  return runInteractivePiCli(argv);
 }
 
 const invokedPath = process.argv[1];

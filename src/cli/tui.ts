@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Op } from "@earendil-works/chord/delta";
 import {
@@ -47,6 +49,8 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: "new", description: "Start a new durable conversation in cwd" },
   { name: "resume", description: "Switch to another conversation in the shared daemon" },
   { name: "agents", description: "Inspect and jump to any running/recent daemon agent or actor" },
+  { name: "back", description: "Return to the previous conversation" },
+  { name: "abort", description: "Abort the current or specified daemon conversation", argumentHint: "[id]" },
   { name: "fork", description: "Fork the current conversation from a prior entry", argumentHint: "[entryId]" },
   { name: "tree", description: "Show transcript entries in this conversation" },
   { name: "compact", description: "Compact conversation history durably", argumentHint: "[instructions]" },
@@ -75,6 +79,18 @@ function formatTokens(n: number): string {
 function formatBytes(bytes: number): string {
   const mb = bytes / (1024 * 1024);
   return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GiB` : `${mb.toFixed(1)} MiB`;
+}
+
+function readShowThinkingDefault(agentDir?: string): boolean {
+  try {
+    const dir = agentDir ?? path.join(os.homedir(), ".pi", "agent");
+    const raw = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as {
+      hideThinkingBlock?: boolean;
+    };
+    return raw.hideThinkingBlock !== true;
+  } catch {
+    return true;
+  }
 }
 
 function clipLines(text: string, maxLines: number): { shown: string; hidden: number } {
@@ -300,9 +316,10 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   }
 
   let currentView: ConversationView | undefined;
+  let previousConversationId: string | undefined;
   let olderEntries: RenderedEntry[] = [];
   let cachedStatus: DaemonStatusSnapshot | undefined;
-  let showThinking = false;
+  let showThinking = readShowThinkingDefault(parsed.agentDir);
   let expandTools = false;
   let systemNotice: string | undefined;
   let systemNoticeLevel: "info" | "warning" | "error" = "warning";
@@ -511,8 +528,10 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
                 const clipped = clipLines(transformed, expandTools ? 60 : 8);
                 transcriptContainer.addChild(new Text(theme.thinking(`thinking:\n${clipped.shown}`), 2, 0));
               }
-            } else if (extHiddenThinkingLabel) {
-              transcriptContainer.addChild(new Text(theme.dim(extHiddenThinkingLabel), 2, 0));
+            } else {
+              transcriptContainer.addChild(
+                new Text(theme.dim(extHiddenThinkingLabel ?? "Thinking hidden (Ctrl+T to show)"), 2, 0),
+              );
             }
           }
           if (text.trim()) {
@@ -836,6 +855,9 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   };
 
   const attachConversation = async (next: DaemonConversationSummary): Promise<void> => {
+    if (currentSummary && currentSummary.id !== next.id) {
+      previousConversationId = currentSummary.id;
+    }
     if (activeWatch) {
       await activeWatch.stop().catch(() => undefined);
       activeWatch = undefined;
@@ -1011,6 +1033,24 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
             await attachConversation(target);
           },
         );
+        return;
+      }
+
+      case "back": {
+        if (!previousConversationId) {
+          setNotice("No previous conversation to return to.");
+          return;
+        }
+        const target = await client.getConversation(previousConversationId);
+        await attachConversation(target);
+        setNotice(`Returned to ${target.kind} ${target.name} (${target.id.slice(0, 10)})`, "info");
+        return;
+      }
+
+      case "abort": {
+        const targetId = arg || currentSummary.id;
+        await client.abort(targetId);
+        setNotice(`Abort requested for ${targetId.slice(0, 12)}.`, "info");
         return;
       }
 

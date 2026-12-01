@@ -81,15 +81,23 @@ Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
 
 ## Standalone `pi-fabric` CLI & TUI
 
-The `pi-fabric` binary is a thin client over the shared daemon socket. It does
-not import `@earendil-works/pi-coding-agent` on the fast path, so it boots in
-milliseconds and feels like `pi` + `pi-fabric`:
+Bare interactive `pi-fabric` launches Pi's native `InteractiveMode` with
+`pi-fabric` and every user Pi extension loaded (editor overlays, `/fabric`
+dashboard, thinking traces, `/hide-models`, themes, and keybindings), while
+routing spawned agents and persistent actors through the shared sharded
+`pi-durable` daemon. Headless modes (`-p`, `--mode json|rpc`), `daemon`,
+`attach`, and `--thin-tui` talk directly over the daemon socket without
+importing `@earendil-works/pi-coding-agent`:
 
 ```sh
-# Interactive durable TUI (connects to / auto-starts the shared daemon)
+# Interactive Pi UI with pi-fabric + all Pi extensions (shared daemon for agents/actors)
 pi-fabric
-pi-fabric -c                          # continue latest conversation in cwd
-pi-fabric -r                          # interactive conversation picker
+pi-fabric -c                          # continue latest session in cwd
+pi-fabric -r                          # interactive session picker
+pi-fabric auth login                  # Pi CLI commands forward directly
+
+# Lightweight zero-SDK daemon socket TUI & attach
+pi-fabric --thin-tui
 pi-fabric attach <conversation-id>    # attach to any running session/agent/actor
 
 # Headless modes (zero pi-coding-agent import)
@@ -101,14 +109,12 @@ pi-fabric --mode rpc                  # Pi-compatible JSON-RPC loop over stdio
 pi-fabric daemon start
 pi-fabric daemon status [--json]
 pi-fabric daemon ls [--cwd ...] [--kind session|agent|actor] [--json]
+pi-fabric daemon abort <id|--all>
 pi-fabric daemon logs [--lines 100]
 pi-fabric daemon stop
-
-# Legacy full Pi InteractiveMode escape hatch (third-party Pi ExtensionAPI extensions)
-pi-fabric --compat-pi
 ```
 
-### TUI shortcuts & commands
+### Thin TUI (`--thin-tui` / `attach`) shortcuts & commands
 
 - **Shortcuts**: `Enter` send/steer, `Alt+Enter` queue follow-up, `Esc` abort,
   `Ctrl+C` clear input or detach (leaving active turns running in the daemon),

@@ -25,17 +25,19 @@ function formatDuration(ms: number): string {
 
 function daemonUsage(): string {
   return [
-    "Usage: pi-fabric daemon <start|stop|status|ls|logs> [options]",
+    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort> [options]",
     "",
     "Subcommands:",
-    "  start    Ensure the shared sharded pi-durable daemon is running",
-    "  stop     Gracefully shut down the shared daemon and all shards",
-    "  status   Show daemon PID, uptime, sockets, shards, RSS, and conversation counts",
-    "  ls       List conversations across all shards",
-    "  logs     Show recent daemon log output",
+    "  start            Ensure the shared sharded pi-durable daemon is running",
+    "  stop             Gracefully shut down the shared daemon and all shards",
+    "  status           Show daemon PID, uptime, sockets, shards, RSS, and conversation counts",
+    "  ls               List conversations across all shards",
+    "  logs             Show recent daemon log output",
+    "  abort <id|--all> Abort a running daemon conversation (or all active runs)",
     "",
     "Options:",
     "  --json                        Emit JSON output",
+    "  --all                         Abort every active conversation (abort)",
     "  --max-shards <n>              Max shard processes (start)",
     "  --idle-exit-ms <ms>           Idle shutdown delay in ms, 0 disables (start)",
     "  --context-retention-ms <ms>   Inactive conversation eviction window (start)",
@@ -53,6 +55,8 @@ function daemonUsage(): string {
 
 interface DaemonSubOptions {
   json: boolean;
+  all: boolean;
+  targetId?: string;
   maxShards?: number;
   idleExitMs?: number;
   contextRetentionMs?: number;
@@ -68,7 +72,7 @@ interface DaemonSubOptions {
 }
 
 function parseDaemonOptions(argv: string[]): DaemonSubOptions {
-  const opts: DaemonSubOptions = { json: false, limit: 50, lines: 50 };
+  const opts: DaemonSubOptions = { json: false, all: false, limit: 50, lines: 50 };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     const take = (): string => {
@@ -79,6 +83,9 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
     switch (arg) {
       case "--json":
         opts.json = true;
+        break;
+      case "--all":
+        opts.all = true;
         break;
       case "--max-shards":
         opts.maxShards = Number.parseInt(take(), 10);
@@ -117,6 +124,10 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
         opts.runtimeDir = path.resolve(take());
         break;
       default:
+        if (!arg.startsWith("-") && opts.targetId === undefined) {
+          opts.targetId = arg;
+          break;
+        }
         throw new Error(`Unknown daemon option: ${arg}`);
     }
   }
@@ -276,6 +287,47 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
     const tail = lines.slice(-Math.max(1, opts.lines)).join("\n");
     process.stdout.write(`${tail}\n`);
     return 0;
+  }
+
+  if (sub === "abort") {
+    const abortAll = opts.all || opts.targetId === "all";
+    if (!abortAll && !opts.targetId) {
+      process.stderr.write("Usage: pi-fabric daemon abort <conversation-id|--all>\n");
+      return 2;
+    }
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify({ aborted: [], running: false })}\n`);
+      } else {
+        process.stdout.write("pi-fabric daemon is not running.\n");
+      }
+      return 0;
+    }
+    try {
+      const aborted: string[] = [];
+      if (abortAll) {
+        const { conversations } = await client.listConversations({ limit: 500 });
+        const active = conversations.filter((c) => c.status === "running" || c.status === "sleeping");
+        for (const c of active) {
+          await client.abort(c.id).catch(() => undefined);
+          aborted.push(c.id);
+        }
+      } else {
+        await client.abort(opts.targetId!);
+        aborted.push(opts.targetId!);
+      }
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify({ aborted })}\n`);
+      } else if (aborted.length === 0) {
+        process.stdout.write("No active daemon conversations to abort.\n");
+      } else {
+        process.stdout.write(`Abort requested for ${aborted.length} conversation(s): ${aborted.map((id) => id.slice(0, 12)).join(", ")}\n`);
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
   }
 
   process.stderr.write(`pi-fabric daemon: unknown subcommand ${JSON.stringify(sub)}\n${daemonUsage()}\n`);

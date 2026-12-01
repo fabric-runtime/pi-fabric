@@ -10,6 +10,7 @@ export interface ParsedFabricCliArgs {
   mode?: "text" | "json" | "rpc";
   print: boolean;
   compatPi: boolean;
+  thinTui: boolean;
   continueLast: boolean;
   resume: boolean;
   resumeTarget?: string;
@@ -54,6 +55,7 @@ export function parseFabricCliArgs(argv: string[]): ParsedFabricCliArgs {
     subcommandArgv: [],
     print: false,
     compatPi: false,
+    thinTui: false,
     continueLast: false,
     resume: false,
     noSession: false,
@@ -102,6 +104,10 @@ export function parseFabricCliArgs(argv: string[]): ParsedFabricCliArgs {
     }
     if (arg === "--compat-pi") {
       result.compatPi = true;
+      continue;
+    }
+    if (arg === "--thin-tui") {
+      result.thinTui = true;
       continue;
     }
     if (arg === "-c" || arg === "--continue") {
@@ -294,12 +300,20 @@ export function formatCliUsage(): string {
     "       pi-fabric <command> [options]",
     "",
     "Commands:",
-    "  daemon <start|stop|status|ls|logs>   Manage the shared sharded pi-durable daemon",
-    "  attach <conversation-id>             Attach the interactive TUI to a running conversation",
-    "  mesh <subcommand>                    Inspect or publish to the Fabric project mesh",
-    "  decisions <subcommand>               Manage routed human decisions",
+    "  daemon <start|stop|status|ls|logs|abort>  Manage the shared sharded pi-durable daemon",
+    "  attach <conversation-id>                  Attach the lightweight TUI to a running daemon conversation",
+    "  mesh <subcommand>                         Inspect or publish to the Fabric project mesh",
+    "  decisions <subcommand>                    Manage routed human decisions",
+    "  auth | config | install | update | mcp    Forwarded directly to Pi's CLI",
     "",
-    "Interactive & Headless Options:",
+    "Interactive Mode (default in a TTY):",
+    "  Runs Pi's full InteractiveMode UI with pi-fabric and all Pi extensions",
+    "  (thinking traces, editor overlays, /fabric, /hide-models, themes, etc.),",
+    "  routing spawned agents and persistent actors through the shared daemon.",
+    "  All standard Pi flags (-c, -r, -m, --thinking, --offline, etc.) apply.",
+    "  --thin-tui                           Use the lightweight zero-SDK daemon socket TUI instead",
+    "",
+    "Headless Daemon Options (zero Pi SDK import):",
     "  -p, --print                          Run one prompt non-interactively and print the answer",
     "  --mode <text|json|rpc>               Headless output/protocol mode (text, NDJSON, or Pi RPC)",
     "  -c, --continue                       Continue the most recent conversation in cwd",
