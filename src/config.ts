@@ -234,6 +234,25 @@ interface FabricPrewalkConfig {
   thinking?: FabricThinking;
 }
 
+export type FabricSharedDaemonMode = "auto" | "always" | "off";
+
+export interface FabricSharedDaemonConfig {
+  /** "auto" (default): prioritize shared pi-durable daemon when eligible; "always": force daemon; "off": per-agent worker processes. */
+  mode: FabricSharedDaemonMode;
+  /** Lazily start the user-scoped daemon on first eligible pi-durable spawn. */
+  autoStart: boolean;
+  /** Maximum shard worker processes (1..32; Shard 0 runs in-process). */
+  maxShards: number;
+  /** Idle shutdown grace period in milliseconds (0 disables idle exit). */
+  idleExitMs: number;
+  /** Idle conversation context eviction window in milliseconds. */
+  contextRetentionMs: number;
+  /** Unobserved document eviction window in milliseconds. */
+  documentRetentionMs: number;
+  /** Automatically bridge compatible Pi ExtensionAPI extensions (providers, tools, hooks) inside the shared daemon. */
+  bridgePiExtensions?: boolean;
+}
+
 export interface FabricAgentConfig {
   enabled: boolean;
   runner: FabricAgentRunner;
@@ -266,6 +285,8 @@ export interface FabricAgentConfig {
    * directory, with a worker-role entry, so a relaunch keeps extension state.
    */
   durableWorkerSession?: boolean;
+  /** Shared sharded pi-durable daemon configuration (replaces per-agent Pi processes). */
+  sharedDaemon?: FabricSharedDaemonConfig;
   notifyOnComplete: boolean;
   budgetUsd: number;
   maxTokensPerChild: number;
@@ -615,6 +636,15 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     retainRuns: false,
     durableWorkerRecovery: false,
     durableWorkerSession: false,
+    sharedDaemon: {
+      mode: "auto",
+      autoStart: true,
+      maxShards: 8,
+      idleExitMs: 120_000,
+      contextRetentionMs: 60_000,
+      documentRetentionMs: 60_000,
+      bridgePiExtensions: true,
+    },
     notifyOnComplete: true,
     budgetUsd: 0,
     maxTokensPerChild: 0,
@@ -1309,13 +1339,13 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         agents.maxConcurrent,
         DEFAULT_FABRIC_CONFIG.agents.maxConcurrent,
         1,
-        32,
+        4_096,
       ),
       maxPerExecution: boundedInteger(
         agents.maxPerExecution,
         DEFAULT_FABRIC_CONFIG.agents.maxPerExecution,
         1,
-        1_000,
+        10_000,
       ),
       maxDepth: boundedInteger(
         agents.maxDepth,
@@ -1341,6 +1371,23 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         agents.durableWorkerSession,
         DEFAULT_FABRIC_CONFIG.agents.durableWorkerSession ?? false,
       ),
+      sharedDaemon: (() => {
+        const raw = objectValue(agents.sharedDaemon);
+        const defaults = DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
+        const mode: FabricSharedDaemonMode =
+          raw.mode === "always" || raw.mode === "off" || raw.mode === "auto"
+            ? raw.mode
+            : defaults.mode;
+        return {
+          mode,
+          autoStart: booleanValue(raw.autoStart, defaults.autoStart),
+          maxShards: boundedInteger(raw.maxShards, defaults.maxShards, 1, 32),
+          idleExitMs: boundedInteger(raw.idleExitMs, defaults.idleExitMs, 0, 86_400_000),
+          contextRetentionMs: boundedInteger(raw.contextRetentionMs, defaults.contextRetentionMs, 0, 86_400_000),
+          documentRetentionMs: boundedInteger(raw.documentRetentionMs, defaults.documentRetentionMs, 0, 86_400_000),
+          bridgePiExtensions: booleanValue(raw.bridgePiExtensions, defaults.bridgePiExtensions ?? true),
+        };
+      })(),
       notifyOnComplete: booleanValue(
         agents.notifyOnComplete,
         DEFAULT_FABRIC_CONFIG.agents.notifyOnComplete,

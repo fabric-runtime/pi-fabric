@@ -106,7 +106,7 @@ describe("Fabric configuration", () => {
       fullCodeMode: false,
       executor: { timeoutMs: 1, memoryLimitBytes: Number.MAX_SAFE_INTEGER },
       approvals: { write: "auto", agent: "invalid", model: "anthropic/classifier" },
-      agents: { maxConcurrent: 100, maxPerExecution: 5_000, transport: "herdr" },
+      agents: { maxConcurrent: 5_000, maxPerExecution: 20_000, transport: "herdr" },
       capture: {
         keepVisible: ["fabric_exec", "custom", "custom"],
         defaultRisk: "invalid",
@@ -128,8 +128,17 @@ describe("Fabric configuration", () => {
     expect(config.approvals.write).toBe("auto");
     expect(config.approvals.agent).toBe("allow");
     expect(config.approvals.model).toBe("anthropic/classifier");
-    expect(config.agents.maxConcurrent).toBe(32);
-    expect(config.agents.maxPerExecution).toBe(1_000);
+    expect(config.agents.maxConcurrent).toBe(4_096);
+    expect(config.agents.maxPerExecution).toBe(10_000);
+    expect(config.agents.sharedDaemon).toEqual({
+      mode: "auto",
+      autoStart: true,
+      maxShards: 8,
+      idleExitMs: 120_000,
+      contextRetentionMs: 60_000,
+      documentRetentionMs: 60_000,
+      bridgePiExtensions: true,
+    });
     expect(config.agents.transport).toBe("herdr");
     expect(config.capture.keepVisible).toEqual(["fabric_exec", "custom"]);
     expect(config.capture.defaultRisk).toBe("execute");

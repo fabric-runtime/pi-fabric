@@ -1,9 +1,13 @@
 # Durable Pi runner
 
-`agents.runner` defaults to **`pi-durable`**: an isolated Pi SDK process with a real
-`AgentSession`, native RPC, and a `DurableAgent` backed by the published durable
-Harness. Pinned worker dependencies ship with Fabric; registration and idle hooks
-do not load the worker or engines.
+`agents.runner` defaults to **`pi-durable`**: eligible runs automatically route
+to the [shared sharded `pi-durable` daemon](./shared-daemon.md) (`agents.sharedDaemon`),
+sharing SQLite WAL shards, `ModelRuntime`, and QuickJS WASM across `pi` and
+`pi-fabric` processes. Runs that need third-party Pi `ExtensionAPI` extensions,
+`launchWrapper`, or isolated recovery fall back seamlessly to an isolated Pi SDK
+process with a real `AgentSession`, native RPC, and a `DurableAgent` backed by
+the published durable Harness. Pinned worker dependencies ship with Fabric;
+registration and idle hooks do not load the worker, daemon, or engines.
 No manual setup is required. Main's outer Pi session is unchanged.
 
 The subprocess owns a pinned SDK installed as `pi-fabric-worker-sdk` (an npm

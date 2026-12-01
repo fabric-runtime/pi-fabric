@@ -20,6 +20,8 @@ const primaryEntryPoints = [
   "src/runners.ts",
   // Opt-in durable Pi adapter; never reachable from the extension entry.
   "src/durable.ts",
+  // Public `pi-fabric/daemon`: shared sharded pi-durable daemon server, client, and pluggable hooks.
+  "src/daemon.ts",
   // Public `pi-fabric/durable-host`: embeds a durable AgentSession in a host process.
   // Imports the Pi SDK by name (the host's peer); never reachable from the extension entry.
   "src/durable-host.ts",
@@ -35,6 +37,9 @@ const primaryEntryPoints = [
   "src/worker.ts",
   // Full Pi-compatible durable process host; never in extension registration.
   "src/durable/worker.ts",
+  // Shared sharded pi-durable daemon coordinator and forked shard worker; never in extension registration.
+  "src/daemon/bootstrap.ts",
+  "src/daemon/shard-bootstrap.ts",
   "src/residency/host.ts",
   "src/residency/launcher.ts",
   "src/residency/pi-entry.ts",
@@ -69,6 +74,21 @@ const lazyEntryPoints = [
   "src/memory/history-paging.ts",
   "src/cli/mesh.ts",
   "src/cli/decisions.ts",
+  "src/cli/args.ts",
+  "src/cli/daemon.ts",
+  "src/cli/headless.ts",
+  "src/cli/tui.ts",
+  "src/cli/compat-pi.ts",
+  // Shared sharded pi-durable daemon modules; loaded lazily on first daemon/agent use.
+  "src/daemon/client.ts",
+  "src/daemon/eligibility.ts",
+  "src/daemon/extension-classifier.ts",
+  "src/daemon/hosted-runner.ts",
+  "src/daemon/pi-extension-bridge.ts",
+  "src/daemon/runner-factory.ts",
+  "src/daemon/server.ts",
+  "src/daemon/shard.ts",
+  "src/daemon/shard-worker.ts",
   "src/thinking-control.ts",
   "src/compaction/owner.ts",
   "src/compaction/claim-events.ts",

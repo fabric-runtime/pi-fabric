@@ -24,6 +24,9 @@ const stable = [
   "core/provider-operations.js",
   "worker.js",
   "durable/worker.js",
+  "daemon.js",
+  "daemon/bootstrap.js",
+  "daemon/shard-bootstrap.js",
   "durable-host.js",
   "durable-extension.js",
   "durable-extension-wasm.js",
@@ -49,6 +52,20 @@ const lazy = [
   "memory/extractive-history.js",
   "cli/mesh.js",
   "cli/decisions.js",
+  "cli/args.js",
+  "cli/daemon.js",
+  "cli/headless.js",
+  "cli/tui.js",
+  "cli/compat-pi.js",
+  "daemon/client.js",
+  "daemon/eligibility.js",
+  "daemon/extension-classifier.js",
+  "daemon/hosted-runner.js",
+  "daemon/pi-extension-bridge.js",
+  "daemon/runner-factory.js",
+  "daemon/server.js",
+  "daemon/shard.js",
+  "daemon/shard-worker.js",
   "commands/fabric-handler.js",
   "topology/peer-settle.js",
   "core/prompt-guidance.js",
@@ -204,7 +221,12 @@ const staticClosure = (roots) => {
 };
 
 // Bootstrap diagnostics must survive missing runtime dependencies.
-for (const file of staticClosure([join(dist, "worker.js"), join(dist, "durable/worker.js")])) {
+for (const file of staticClosure([
+  join(dist, "worker.js"),
+  join(dist, "durable/worker.js"),
+  join(dist, "daemon/bootstrap.js"),
+  join(dist, "daemon/shard-bootstrap.js"),
+])) {
   for (const match of readFileSync(file, "utf8").matchAll(staticImport)) {
     if (!match[1].startsWith(".") && !match[1].startsWith("node:")) {
       throw new Error(`Worker bootstrap imports an external package: ${match[1]}`);
@@ -267,8 +289,21 @@ for (const file of startupFiles) {
 const sdkSpecifier = (specifier) =>
   specifier === "@earendil-works/pi-coding-agent" || specifier?.startsWith("@earendil-works/pi-coding-agent/");
 const dynamicImport = /\bimport\(\s*["']([^"']+)["']\s*\)/g;
+const sdkHookedEntries = new Set([
+  "durable/worker.js",
+  "durable/worker-host.js",
+  "durable-host.js",
+  "daemon.js",
+  "daemon/bootstrap.js",
+  "daemon/shard-bootstrap.js",
+  "daemon/pi-extension-bridge.js",
+  "daemon/server.js",
+  "daemon/shard.js",
+  "daemon/shard-worker.js",
+  "cli/compat-pi.js",
+]);
 const hostGraph = staticClosure(entries
-  .filter((file) => file !== "durable/worker.js" && file !== "durable/worker-host.js" && file !== "durable-host.js")
+  .filter((file) => !sdkHookedEntries.has(file))
   .map((file) => join(dist, file)));
 for (const file of hostGraph) {
   const source = readFileSync(file, "utf8");
@@ -291,7 +326,7 @@ if ([...startupFiles].some(file => /class ProviderOperations|Fabric provider ope
 const initialSource = [...startupFiles]
   .map((file) => readFileSync(file, "utf8"))
   .join("\n");
-for (const forbidden of ["src/extension-copy.ts", "src/native-discovery.ts", "src/memory/extractive-history.ts", "src/memory/extractive-index.ts", "src/entropy/compiler.ts", "src/entropy/trial.ts", "src/fabric-runtime-state.ts", "src/core/model-resolution.ts", "src/core/host-sdk-runtime.ts", "src/prewalk/handoff.ts", "src/jev/client.ts", "src/ui/languages/bend.ts", "src/ui/settings.ts", "src/ui/conversation.ts", "src/ui/conversation-chrome.ts", "src/ui/image-overlays.ts", "src/ui/word-diff/line-emphasis.ts", "src/compaction/projections.ts", "src/commands/fabric-handler.ts", "src/core/system-guidance.ts", "src/audit/trace.ts", "src/ui/kitty-viewport.ts", "src/agents/agent-files.ts", "mcporter", "src/durable-host.ts", "src/durable/session.ts"]) {
+for (const forbidden of ["src/extension-copy.ts", "src/native-discovery.ts", "src/memory/extractive-history.ts", "src/memory/extractive-index.ts", "src/entropy/compiler.ts", "src/entropy/trial.ts", "src/fabric-runtime-state.ts", "src/core/model-resolution.ts", "src/core/host-sdk-runtime.ts", "src/prewalk/handoff.ts", "src/jev/client.ts", "src/ui/languages/bend.ts", "src/ui/settings.ts", "src/ui/conversation.ts", "src/ui/conversation-chrome.ts", "src/ui/image-overlays.ts", "src/ui/word-diff/line-emphasis.ts", "src/compaction/projections.ts", "src/commands/fabric-handler.ts", "src/core/system-guidance.ts", "src/audit/trace.ts", "src/ui/kitty-viewport.ts", "src/agents/agent-files.ts", "mcporter", "src/durable-host.ts", "src/durable/session.ts", "src/daemon.ts", "src/daemon/server.ts", "src/daemon/shard.ts"]) {
   if (initialSource.includes(forbidden)) {
     throw new Error(`Startup static graph contains lazy module marker: ${forbidden}`);
   }
@@ -301,7 +336,15 @@ const cliEntry = join(dist, "cli/index.js");
 if (!readFileSync(cliEntry, "utf8").startsWith("#!/usr/bin/env node\n")) {
   throw new Error("pi-fabric CLI entry lost its node shebang");
 }
-for (const file of [...staticClosure([cliEntry]), ...staticClosure([join(dist, "cli/mesh.js")]), ...staticClosure([join(dist, "cli/decisions.js")])]) {
+for (const file of [
+  ...staticClosure([cliEntry]),
+  ...staticClosure([join(dist, "cli/mesh.js")]),
+  ...staticClosure([join(dist, "cli/decisions.js")]),
+  ...staticClosure([join(dist, "cli/args.js")]),
+  ...staticClosure([join(dist, "cli/daemon.js")]),
+  ...staticClosure([join(dist, "cli/headless.js")]),
+  ...staticClosure([join(dist, "cli/tui.js")]),
+]) {
   if (file === join(dist, "index.js") || readFileSync(file, "utf8").includes("src/fabric-runtime-state.ts")) {
     throw new Error(`pi-fabric CLI statically reaches the extension graph: ${file}`);
   }
@@ -325,8 +368,9 @@ for (const file of entries) {
   const checked = spawnSync(process.execPath, ["--check", join(dist, file)], { encoding: "utf8" });
   if (checked.status !== 0) throw new Error(checked.stderr || `Syntax check failed: ${file}`);
 }
+const processBootEntries = new Set(["worker.js", "durable/worker.js", "daemon/bootstrap.js", "daemon/shard-bootstrap.js"]);
 await Promise.all(
-  stable.filter((file) => file !== "worker.js" && file !== "durable/worker.js").map((file) =>
+  stable.filter((file) => !processBootEntries.has(file)).map((file) =>
     import(pathToFileURL(join(dist, file)).href),
   ),
 );

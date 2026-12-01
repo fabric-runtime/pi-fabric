@@ -412,9 +412,19 @@ export function createFabricExtension(options: FabricExtensionOptions = {}): Ext
           return [...providers].map(([provider, entry]) => ({ name: provider, description: entry.description ?? "", actions: Object.keys(entry.actions) }));
         case "fabric.$call":
           return runAction(args.ref, args.args, call?.seq, signal);
-        default:
-          // pi.*, agents.*, memory.*, mcp.*, jev.*, mesh.*, native.*, models and every other fabric.$ ref.
+        default: {
+          // Built-in guest namespaces (pi.*, agents.*, mesh.*, state.*, memory.*, ...)
+          // dispatch their refs directly rather than via fabric.$call. Route them to
+          // `runAction` only when the host explicitly granted that provider.
+          if (!ref.startsWith("fabric.$")) {
+            const dot = ref.indexOf(".");
+            if (dot > 0 && providers.has(ref.slice(0, dot))) {
+              return runAction(ref, args, call?.seq, signal);
+            }
+          }
+          // Every ungranted provider and unknown fabric.$ ref stays refused.
           throw new FabricDurableRefusal(`Not available in this durable host: ${ref}`);
+        }
       }
     };
     // Only refusals and a tool's own error text reach the program; any other host error (storage, a bug, an
