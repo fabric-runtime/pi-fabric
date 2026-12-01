@@ -561,6 +561,8 @@ export class ResidencyClient {
         }
       } else {
         const worktree = await registeredWorktree(gitRoot, metadata.handle.worktree);
+        // Git lists worktrees by real path, so check containment against the root's real path too:
+        // a root recorded through a symlink (macOS /var, /tmp) still owns its worktrees.
         const canonicalGitRoot = fs.existsSync(gitRoot) ? fs.realpathSync.native(gitRoot) : gitRoot;
         assertWorktreePathSafe(canonicalGitRoot, worktree);
         if (deleteBranch && metadata.handle.branch) {
