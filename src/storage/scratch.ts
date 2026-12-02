@@ -9,13 +9,18 @@ export const SCRATCH_RECENT_MS = 60 * 60 * 1_000;
 export const SCRATCH_ORPHAN_GRACE_MS = 6 * 60 * 60 * 1_000;
 export const SCRATCH_MAX_BYTES = 128 * 1024 * 1024;
 export const SCRATCH_MAX_ITEMS = 256;
-type ScratchKind = "output" | "shell" | "checkpoint";
+type ScratchKind = "output" | "shell" | "checkpoint" | "audit";
 const prefixes: Record<ScratchKind, string> = {
-  output: "pi-fabric-output-", shell: "pi-fabric-shell-", checkpoint: "pi-native-reader-",
+  output: "pi-fabric-output-",
+  shell: "pi-fabric-shell-",
+  checkpoint: "pi-native-reader-",
+  audit: "pi-fabric-audit-",
 };
 const contents: Record<ScratchKind, Set<string>> = {
-  output: new Set(["output.txt"]), shell: new Set(["output.log", "child.pid"]),
+  output: new Set(["output.txt"]),
+  shell: new Set(["output.log", "child.pid"]),
   checkpoint: new Set(["checkpoint", "pending"]),
+  audit: new Set(["audits.json"]),
 };
 interface Owner {
   app: "pi-fabric-scratch";
@@ -73,6 +78,11 @@ const readOwner = (directory: string): Owner | undefined => {
     if (!path.basename(directory).startsWith(prefixes[owner.kind]) || !/^[A-Za-z0-9]{6}$/.test(suffix)) return;
     return owner;
   } catch { return; }
+};
+
+export const isOwnedScratchDirectory = (directory: string, kind: ScratchKind): boolean => {
+  if (!ownedStat(directory)?.isDirectory()) return false;
+  return readOwner(directory)?.kind === kind;
 };
 
 export const createScratch = (kind: ScratchKind, tempRoot = os.tmpdir()): string => {
