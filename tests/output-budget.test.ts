@@ -8,6 +8,7 @@ import {
   MAX_FAILURE_MODEL_OUTPUT_CHARS,
   modelOutputBudget,
 } from "../src/output-budget.js";
+import { truncateMiddle } from "../src/util.js";
 
 describe("modelOutputBudget", () => {
   it("caps failures without reducing successful or stricter configured budgets", () => {
@@ -86,5 +87,118 @@ describe("boundModelOutput", () => {
     expect(result.text.length).toBeLessThanOrEqual(1_000);
     expect(result.artifactPath).toBeUndefined();
     expect(result.text).toContain("characters omitted by Pi Fabric");
+  });
+
+  it("emits a loud truncation marker with exact counts and byte-for-byte recoverable spill", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "output-spill-exact-"));
+    const tmp = vi.spyOn(os, "tmpdir").mockReturnValue(tempRoot);
+    const full = `HEAD\n${"line-αβγ-0123456789\n".repeat(250)}TAIL`;
+    try {
+      const result = await boundModelOutput(full, 1_000);
+
+      expect(result.text.length).toBeLessThanOrEqual(1_000);
+      expect(result.artifactPath).toBeDefined();
+      expect(path.isAbsolute(result.artifactPath!)).toBe(true);
+      const match = /\[OUTPUT TRUNCATED: (\d+) chars shown, (\d+) omitted\. Full output \((\d+) chars\) saved to: ([^\]]+)\]/.exec(result.text);
+      expect(match).not.toBeNull();
+      const shown = Number(match![1]);
+      const omitted = Number(match![2]);
+      const total = Number(match![3]);
+      const spillPath = match![4]!;
+      expect(total).toBe(full.length);
+      expect(shown + omitted).toBe(full.length);
+      expect(omitted).toBe(result.omittedChars);
+      expect(spillPath).toBe(result.artifactPath);
+      const middleMatch = /\.\.\. (\d+) characters omitted by Pi Fabric \.\.\./.exec(result.text);
+      expect(middleMatch).not.toBeNull();
+      expect(Number(middleMatch![1])).toBe(omitted);
+      expect(fs.readFileSync(spillPath, "utf8")).toBe(full);
+    } finally {
+      tmp.mockRestore();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("creates no real spill file and no truncation marker when output fits within budget", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "output-no-spill-"));
+    const tmp = vi.spyOn(os, "tmpdir").mockReturnValue(tempRoot);
+    try {
+      const exact = "a".repeat(500);
+      const result = await boundModelOutput(exact, 500);
+      expect(result).toEqual({ text: exact, originalChars: 500, omittedChars: 0 });
+      expect(result.text).not.toContain("OUTPUT TRUNCATED");
+      expect(result.text).not.toContain("saved to:");
+      expect(fs.readdirSync(tempRoot)).toEqual([]);
+    } finally {
+      tmp.mockRestore();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("emits a loud spill-failure marker without throwing or losing the kept preview", async () => {
+    const full = `START-${"z".repeat(4_000)}-END`;
+    const writer = vi.fn(async () => { throw Object.assign(new Error("no space"), { code: "ENOSPC" }); });
+
+    const normal = await boundModelOutput(full, 1_000, full, writer);
+    expect(normal.text.length).toBeLessThanOrEqual(1_000);
+    expect(normal.artifactPath).toBeUndefined();
+    expect(normal.text).toContain("START-");
+    expect(normal.text).toContain("-END");
+    const match = /\[OUTPUT TRUNCATED: (\d+) of (\d+) chars shown, (\d+) omitted\. Spill to disk failed; full output could not be saved\.\]/.exec(normal.text);
+    expect(match).not.toBeNull();
+    expect(Number(match![2])).toBe(full.length);
+    expect(Number(match![1]) + Number(match![3])).toBe(full.length);
+    expect(Number(match![3])).toBe(normal.omittedChars);
+
+    // Even when a pre-trimmed preview fits in maxChars, a spill failure still emits the marker.
+    const preTrimmed = "section preview";
+    const preTrimmedResult = await boundModelOutput(preTrimmed, 1_000, full, writer);
+    expect(preTrimmedResult.text.length).toBeLessThanOrEqual(1_000);
+    expect(preTrimmedResult.text).toContain(preTrimmed);
+    expect(preTrimmedResult.text).toContain("[OUTPUT TRUNCATED:");
+    expect(preTrimmedResult.text).toContain("Spill to disk failed");
+
+    // Ultra-tight budgets degrade to a bounded marker instead of returning an empty string.
+    const tiny = await boundModelOutput(full, 40, full, writer);
+    expect(tiny.text.length).toBeGreaterThan(0);
+    expect(tiny.text.length).toBeLessThanOrEqual(40);
+    expect(tiny.text.startsWith("[OUTPUT TRUNCATED:")).toBe(true);
+    expect(tiny.omittedChars).toBe(full.length);
+  });
+
+  it("uses a compact loud marker on tight budgets and respects every budget around digit boundaries", async () => {
+    const full = "x".repeat(4_000);
+    const artifactPath = "/tmp/pi-fabric-output/output.txt";
+    const writer = vi.fn(async () => artifactPath);
+
+    const tight = await boundModelOutput(full, 100, full, writer);
+    expect(tight.text.length).toBeLessThanOrEqual(100);
+    expect(tight.text).toBe(`[OUTPUT TRUNCATED: 0/4000 chars (4000 omitted); saved to: ${artifactPath}]`);
+    expect(tight.omittedChars).toBe(4_000);
+
+    const budgets = [1, 10, 40, 80, 100, 115, 130, 160, 180, 200];
+    for (let b = 1130; b <= 1185; b += 1) budgets.push(b);
+    for (const budget of budgets) {
+      const bounded = await boundModelOutput(full, budget, full, writer);
+      expect(bounded.text.length).toBeLessThanOrEqual(budget);
+      const parsed = /\[OUTPUT TRUNCATED: (\d+) chars shown, (\d+) omitted\. Full output \(4000 chars\) saved to: /.exec(bounded.text);
+      if (parsed) {
+        expect(Number(parsed[1]) + Number(parsed[2])).toBe(4_000);
+        expect(Number(parsed[2])).toBe(bounded.omittedChars);
+      }
+    }
+  });
+});
+
+describe("truncateMiddle", () => {
+  it("reports the true omitted character count including marker width", () => {
+    const source = `A${"m".repeat(3_998)}Z`;
+    const truncated = truncateMiddle(source, 1_000);
+    expect(truncated.length).toBeLessThanOrEqual(1_000);
+    const match = /\n\n\.\.\. (\d+) characters omitted by Pi Fabric \.\.\.\n\n/.exec(truncated);
+    expect(match).not.toBeNull();
+    const reportedOmitted = Number(match![1]);
+    const keptChars = truncated.length - match![0].length;
+    expect(keptChars + reportedOmitted).toBe(source.length);
   });
 });
