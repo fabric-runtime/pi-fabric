@@ -188,6 +188,10 @@ environment too.
   const pane = getWindowEnv()?.TMUX_PANE ?? process.env.TMUX_PANE;
   ```
 
+The interactive client and the `--isolated` host set `process.title` to `pi`,
+as Pi's own CLI does, so tools that detect agents by the foreground process
+name recognise a `pi-fabric` window.
+
 ### Thin TUI (`--thin-tui` / `attach`) shortcuts & commands
 
 - **Shortcuts**: `Enter` send/steer, `Alt+Enter` queue follow-up, `Esc` abort,
