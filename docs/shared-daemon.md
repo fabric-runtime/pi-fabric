@@ -324,10 +324,10 @@ provider, `supercomputer` batch `20261201-213842-19syuu`, raw artifact in
 | --- | --- | --- | --- |
 | **Warm window attach latency (p50 / p95)** | **448.7 ms** / **458.7 ms** | **143.1 ms** / **191.1 ms** | **3.13× faster** warm attach (`242.9 ms` cold window #1) |
 | **Host RSS (idle -> 1 -> 5 -> 10 -> 20 windows)** | `188.6 MiB` / window (`3,771.6 MiB` for 20) | `140.2 -> 149.3 -> 162.6 -> 169.2 -> 181.9 MiB` | **`+2.09 MiB` / window** incremental on host; **1** shared `ModelRuntime` |
-| **Client RSS per window (pure-Node proxy)** | — | `47.6 MiB` (`25.1 ms` import) | Total for 20 windows: `1,133.9 MiB` (**3.33× less** than isolated) |
-| **2,000 durable agents + live hosted `SocketTerminal` UI** | — | Create: **1.86 s** (`1,074 agents/s`, p50 `48.8 ms`); 2,000 turns: **5.60 s** (`357 turns/s`, p50 `132.0 ms`); Peak RSS: **`242.7 MiB`** (`53.3 MiB` SQLite WAL) | Dashboard snapshot warm p50: **`1.58 ms`**; `FabricWidget` render p95: **`0.04 ms`**; live keystroke latency at 2k agents: **p50 `0.26 ms` / p95 `0.99 ms` / p99 `2.52 ms`** |
+| **Client RSS per window (pure-Node proxy)** | n/a | `47.6 MiB` (`25.1 ms` import) | Total for 20 windows: `1,133.9 MiB` (**3.33× less** than isolated) |
+| **2,000 durable agents + live hosted `SocketTerminal` UI** | n/a | Create: **1.86 s** (`1,074 agents/s`, p50 `48.8 ms`); 2,000 turns: **5.60 s** (`357 turns/s`, p50 `132.0 ms`); Peak RSS: **`242.7 MiB`** (`53.3 MiB` SQLite WAL) | Dashboard snapshot warm p50: **`1.58 ms`**; `FabricWidget` render p95: **`0.04 ms`**; live keystroke latency at 2k agents: **p50 `0.26 ms` / p95 `0.99 ms` / p99 `2.52 ms`** |
 
-### 2. 2,000 Simultaneous Interactive Windows — Native C11 `zig cc` Proxy + 8 UI Host Shards (`0.145.0`)
+### 2. 2,000 Simultaneous Interactive Windows: Native C11 `zig cc` Proxy + 8 UI Host Shards (`0.145.0`)
 
 Replacing the pure-Node proxy client (`47.8 MiB` RSS / `12.9 MiB` PSS each) with
 the zero-heap C11 native binary (`pi-fabric-tty-linux-x64`, `56.8 KiB` static
@@ -358,18 +358,18 @@ real Linux kernel `/proc/<pid>/smaps_rollup` PSS / Private Dirty and
 
 | Metric (2,000 simultaneous live windows) | Native C11 proxy (`--no-session`) | Native C11 proxy + per-session SQLite WAL (`--with-session`) | Pure-Node proxy (same 8 shards, projected from measured Node client) | Isolated Pi processes (projected from 6-window baseline) |
 | --- | --- | --- | --- | --- |
-| **Native proxy binary size** | `56.8 KiB` static musl ELF (`230 KiB` all 4 POSIX targets) | `56.8 KiB` static musl ELF | JS (`dist/cli/host/client.js`) | — |
-| **2,000 client processes — total PSS** | **`0.186 GiB`** (`190.2 MiB`) | **`0.186 GiB`** (`190.3 MiB`) | `25.19–25.20 GiB` (`95.6–95.7 GiB` RSS sum) | — |
-| **Avg PSS / Private Dirty per client** | **`97.4 KiB`** (`157.4 KiB` RSS) | **`97.4 KiB`** (`157.4 KiB` RSS) | `12.9 MiB` PSS (`47.8 MiB` RSS) | — |
-| **8 UI host shards — total PSS (RSS)** | **`1.309 GiB`** (`1.662 GiB` RSS; `+0.29 MiB`/win) | **`2.159 GiB`** (`2.523 GiB` RSS; `+0.72 MiB`/win) | `1.31–2.16 GiB` | — |
-| **Grand total physical RAM — PSS (RSS sum)** | **`1.495 GiB`** (`1.962 GiB` RSS) | **`2.345 GiB`** (`2.823 GiB` RSS) | `26.50–27.36 GiB` (`~97.2–98.2 GiB` RSS) | `~368–420+ GiB` |
+| **Native proxy binary size** | `56.8 KiB` static musl ELF (`230 KiB` all 4 POSIX targets) | `56.8 KiB` static musl ELF | JS (`dist/cli/host/client.js`) | n/a |
+| **2,000 client processes (total PSS)** | **`0.186 GiB`** (`190.2 MiB`) | **`0.186 GiB`** (`190.3 MiB`) | `25.19–25.20 GiB` (`95.6–95.7 GiB` RSS sum) | n/a |
+| **Avg PSS / Private Dirty per client** | **`97.4 KiB`** (`157.4 KiB` RSS) | **`97.4 KiB`** (`157.4 KiB` RSS) | `12.9 MiB` PSS (`47.8 MiB` RSS) | n/a |
+| **8 UI host shards (total PSS / RSS)** | **`1.309 GiB`** (`1.662 GiB` RSS; `+0.29 MiB`/win) | **`2.159 GiB`** (`2.523 GiB` RSS; `+0.72 MiB`/win) | `1.31–2.16 GiB` | n/a |
+| **Grand total physical RAM (PSS / RSS sum)** | **`1.495 GiB`** (`1.962 GiB` RSS) | **`2.345 GiB`** (`2.823 GiB` RSS) | `26.50–27.36 GiB` (`~97.2–98.2 GiB` RSS) | `~368–420+ GiB` |
 | **Effective physical RAM / window (PSS)** | **`0.77 MiB`** | **`1.20 MiB`** | `13.25–13.68 MiB` | `~188.6–210+ MiB` |
-| **Client RAM reduction vs Node proxy** | **`135.6×`** | **`135.6×`** | `1×` | — |
-| **Total RAM reduction vs Node proxy** | **`17.7×`** | **`11.7×`** | `1×` | — |
-| **8-shard boot time** | `478.0 ms` | `530.5 ms` | — | — |
-| **Open & render all 2,000 windows** | `31.62 s` (`63.25 windows/s`) | `52.51 s` (`38.09 windows/s`) | — | — |
-| **Live keystroke -> ANSI frame at 2,000 windows** | **p50 `0.68 ms` / p95 `3.96 ms` / p99 `4.09 ms`** | **p50 `1.25 ms` / p95 `5.00 ms` / p99 `6.17 ms`** | — | — |
-| **Close all 2,000 windows via `SIGTERM`** | `0.15 s` | `1.50 s` | — | — |
+| **Client RAM reduction vs Node proxy** | **`135.6×`** | **`135.6×`** | `1×` | n/a |
+| **Total RAM reduction vs Node proxy** | **`17.7×`** | **`11.7×`** | `1×` | n/a |
+| **8-shard boot time** | `478.0 ms` | `530.5 ms` | n/a | n/a |
+| **Open & render all 2,000 windows** | `31.62 s` (`63.25 windows/s`) | `52.51 s` (`38.09 windows/s`) | n/a | n/a |
+| **Live keystroke -> ANSI frame at 2,000 windows** | **p50 `0.68 ms` / p95 `3.96 ms` / p99 `4.09 ms`** | **p50 `1.25 ms` / p95 `5.00 ms` / p99 `6.17 ms`** | n/a | n/a |
+| **Close all 2,000 windows via `SIGTERM`** | `0.15 s` | `1.50 s` | n/a | n/a |
 
 On macOS Apple Silicon (live real PTY via `./dist/cli/pi-fabric`), the `exec`-ed
 `pi-fabric-tty-darwin-arm64` (`70.6 KiB`) process measures **`1.67 MiB` RSS**

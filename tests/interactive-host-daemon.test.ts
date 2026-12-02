@@ -313,16 +313,19 @@ describe("shared InteractiveHostServer + SocketTerminal", () => {
         });
       });
 
-    // Trigger Ctrl+Z (0x1a) -> host must emit { type: "suspend" } and accept { type: "resumed" }.
-    const suspendPromise = nextMessage((m) => m.type === "suspend", "suspend");
-    win.client.send({ type: "input", data: "\x1a" });
-    await suspendPromise;
+    // Trigger Ctrl+Z (0x1a) -> POSIX host must emit { type: "suspend" } and accept { type: "resumed" }.
+    // Windows does not support SIGTSTP suspend and shows an informational status notice instead.
+    if (process.platform !== "win32") {
+      const suspendPromise = nextMessage((m) => m.type === "suspend", "suspend");
+      win.client.send({ type: "input", data: "\x1a" });
+      await suspendPromise;
 
-    const resumedRawMode = nextMessage((m) => m.type === "raw_mode" && m.enabled, "raw_mode after resume");
-    win.client.send({ type: "resumed", columns: 130, rows: 42 });
-    await resumedRawMode;
-    expect(server.status().windows[0]?.columns).toBe(130);
-    expect(server.status().windows[0]?.rows).toBe(42);
+      const resumedRawMode = nextMessage((m) => m.type === "raw_mode" && m.enabled, "raw_mode after resume");
+      win.client.send({ type: "resumed", columns: 130, rows: 42 });
+      await resumedRawMode;
+      expect(server.status().windows[0]?.columns).toBe(130);
+      expect(server.status().windows[0]?.rows).toBe(42);
+    }
 
     // Trigger Ctrl+G (0x07) -> host must emit { type: "open_editor" } and accept { type: "editor_result" }.
     const editorPromise = nextMessage((m) => m.type === "open_editor", "open_editor");
