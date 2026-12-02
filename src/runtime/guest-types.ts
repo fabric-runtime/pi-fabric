@@ -764,6 +764,13 @@ interface FabricActorMessage {
 }
 // agentId/agent_id spellings repair to id during agent arg normalization.
 type FabricAgentTargetArgs = { id: string; agentId?: string; agent_id?: string };
+type FabricAgentWaitArgs = FabricAgentTargetArgs & {
+  /** Optional observation ceiling in milliseconds; timeout returns a live snapshot with timedOut: true without stopping the agent. */
+  timeoutMs?: number;
+};
+type FabricAgentWaitResult =
+  | (FabricAgentResult & { timedOut?: undefined })
+  | ((FabricAgentResult | FabricAgentHandle) & { timedOut: true });
 interface FabricAgentDefinition {
   name: string;
   description: string;
@@ -792,9 +799,11 @@ interface FabricAgentsApi {
     quietAfterMs?: number;
     description?: string;
   }): Promise<{ task: { id: string; status: string; observes: { kind: "participant"; id: string } } }>;
-  wait(args: FabricAgentTargetArgs): Promise<FabricAgentResult>;
+  wait(args: FabricAgentTargetArgs & { timeoutMs?: undefined }): Promise<FabricAgentResult>;
+  wait(args: FabricAgentWaitArgs): Promise<FabricAgentWaitResult>;
   /** Alias for wait. */
-  join(args: FabricAgentTargetArgs): Promise<FabricAgentResult>;
+  join(args: FabricAgentTargetArgs & { timeoutMs?: undefined }): Promise<FabricAgentResult>;
+  join(args: FabricAgentWaitArgs): Promise<FabricAgentWaitResult>;
   status(args: FabricAgentTargetArgs): Promise<FabricAgentResult | FabricAgentHandle | FabricMainAgentInfo | FabricActorInfo | FabricParticipantInfo>;
   list(args?: { scope?: FabricParticipantScope }): Promise<Array<FabricAgentResult | FabricAgentHandle | FabricParticipantInfo>>;
   members(args?: { scope?: FabricParticipantScope; kinds?: FabricParticipantKind[]; includeStale?: boolean }): Promise<FabricParticipantInfo[]>;

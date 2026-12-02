@@ -36,7 +36,9 @@ export function agentServiceDescriptors(capabilities: AgentServiceCapabilities =
   const descriptors: FabricActionDescriptor[] = [
     {...run, description: "Run one host-authorized Pi child and wait for its result or pause", inputSchema: runSchema},
     {...native("spawn"), description: "Admit one host-authorized Pi child, or residency durable for an independent host worker", inputSchema: spawnSchema},
-    ...["wait", "join", "status", "stop"].map((name) => ({...native(name), inputSchema: object({id}, ["id"])})),
+    {...native("wait"), description: "Wait for a previously spawned direct child and return its result or pause", inputSchema: object({id}, ["id"])},
+    {...native("join"), description: "Alias for agents.wait: wait for a previously spawned direct child with identical authorization and cancellation behavior", inputSchema: object({id}, ["id"])},
+    ...["status", "stop"].map((name) => ({...native(name), inputSchema: object({id}, ["id"])})),
     {...native("list"), description: "List only the authenticated caller's direct children", inputSchema: object({})},
   ];
   if (capabilities.steer) descriptors.push({...native("steer"), inputSchema: object({id, message: {type: "string", minLength: 1}}, ["id", "message"])});

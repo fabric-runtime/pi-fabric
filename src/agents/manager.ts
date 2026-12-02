@@ -60,7 +60,7 @@ import {
   type FabricTraceContextV1,
 } from "./trace-context.js";
 import type { FabricTokenUsagePayload } from "../lifecycle/types.js";
-import { AgentAdmission, assertAgentTask, beginAgentSettlement, createAgentLifecycle, finishAgentSettlement, terminalAgentStatuses, type AgentLifecycleState } from "./lifecycle.js";
+import { AgentAdmission, assertAgentTask, beginAgentSettlement, createAgentLifecycle, finishAgentSettlement, terminalAgentStatuses, toWaitTimeoutSnapshot, type AgentLifecycleState } from "./lifecycle.js";
 import { removeTree } from "./rm.js";
 import {
   adoptedWorkerHandle,
@@ -100,6 +100,8 @@ import type {
   AgentTransportHandle,
   AgentTransportLaunch,
   AgentUsage,
+  AgentWaitOptions,
+  AgentWaitResult,
 } from "./types.js";
 import { WorktreeManager, type AgentWorktreeResult } from "./worktree-manager.js";
 import { worktreeRollbackError } from "./clone-first-worktree.js";
@@ -147,6 +149,7 @@ import {
   AGENT_STARTUP_MAX_ATTEMPTS,
   AGENT_STARTUP_RETRY_BASE_DELAY_MS,
   AGENT_STATUS_POLL_INTERVAL_MS,
+  assertAgentWaitTimeoutMs,
 } from "./constants.js";
 const NESTED_SNAPSHOT_POLL_MS = 500;
 const TRANSPORT_EXIT_GRACE_MS = 1_000;
@@ -161,6 +164,61 @@ const MAX_RETAINED_RUN_HANDLES = 1_000;
 const MAX_LOG_SUMMARY_CHARS = 7_000;
 const MAX_LOG_DETAIL_CHARS = 900;
 const RETENTION_SWEEP_INTERVAL_MS = 15 * 60 * 1_000;
+
+const raceWait = <T>(
+  promise: Promise<T>,
+  deadline: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<{ settled: true; value: T } | { settled: false }> => {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error("Operation aborted"));
+  }
+  if (deadline === undefined && !signal) {
+    return promise.then((value) => ({ settled: true as const, value }));
+  }
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(signal?.reason ?? new Error("Operation aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (deadline !== undefined) {
+      const remaining = Math.max(0, deadline - Date.now());
+      timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve({ settled: false });
+      }, remaining);
+      timer.unref?.();
+    }
+    promise.then(
+      (value) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve({ settled: true, value });
+      },
+      (error) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+};
 
 export const effectiveAgentTimeoutMs = (
   configuredTimeoutMs: number,
@@ -678,6 +736,7 @@ export class AgentManager {
   readonly #budget: BudgetLedgerState | undefined;
   readonly #budgetOwned: boolean;
   readonly #uiListeners = new Set<() => void>();
+  readonly #activeWaiters = new Map<string, number>();
   #retentionTimer: NodeJS.Timeout | undefined;
   #retentionSweep: Promise<void> | undefined;
   #budgetSummaryCache: { at: number; value: FabricBudgetSummary } | undefined;
@@ -2145,30 +2204,121 @@ export class AgentManager {
     return this.wait(handle.id);
   }
 
-  async wait(id: string): Promise<AgentRunResult> {
-    const queued = this.#queued.get(id);
-    if (queued) {
-      queued.background = false;
-      const outcome = await queued.outcome;
-      if ("result" in outcome) {
-        this.#onResultConsumed?.(id);
-        return structuredClone(outcome.result);
-      }
-    }
-    const managed = this.#requireRun(id);
+  #enterWait(id: string): void {
+    this.#activeWaiters.set(id, (this.#activeWaiters.get(id) ?? 0) + 1);
+  }
+
+  #leaveWait(id: string): void {
+    const remaining = (this.#activeWaiters.get(id) ?? 1) - 1;
+    if (remaining <= 0) this.#activeWaiters.delete(id);
+    else this.#activeWaiters.set(id, remaining);
+  }
+
+  #consumeSettled(managed: ManagedAgent): AgentRunResult {
     managed.background = false;
-    if (!managed.settled) {
-      if (!managed.result) throw new Error(`Agent ${id} has no pending result`);
-      const result = await managed.result;
-      this.#onResultConsumed?.(id);
-      return result;
-    }
     const record = this.#readManagedRecord(managed);
     if (!record || !terminalStatuses.has(record.status)) {
-      throw new Error(`Agent ${id} settled without a result`);
+      throw new Error(`Agent ${managed.id} settled without a result`);
     }
-    this.#onResultConsumed?.(id);
+    this.#onResultConsumed?.(managed.id);
     return this.#withTransportMetadata(record, managed) as AgentRunResult;
+  }
+
+  #flushUnconsumedBackgroundCompletion(id: string): void {
+    if (this.#activeWaiters.has(id)) return;
+    const managed = this.#runs.get(id);
+    if (managed?.settled && managed.background && !managed.completionNotified) {
+      const record = this.#readManagedRecord(managed);
+      if (record && terminalStatuses.has(record.status)) {
+        this.#notifyBackgroundComplete(
+          managed,
+          this.#withTransportMetadata(record, managed) as AgentRunResult,
+        );
+      }
+      return;
+    }
+    const queued = this.#queued.get(id);
+    if (queued?.result && queued.background && !queued.completionNotified) {
+      this.#notifyBackgroundComplete(queued, queued.result);
+    }
+  }
+
+  async wait(id: string): Promise<AgentRunResult>;
+  async wait(
+    id: string,
+    options: { timeoutMs?: undefined; signal?: AbortSignal | undefined },
+  ): Promise<AgentRunResult>;
+  async wait(
+    id: string,
+    options: { timeoutMs: number; signal?: AbortSignal | undefined },
+  ): Promise<AgentWaitResult>;
+  async wait(id: string, options?: AgentWaitOptions): Promise<AgentWaitResult>;
+  async wait(id: string, options?: AgentWaitOptions): Promise<AgentWaitResult> {
+    const timeoutMs = assertAgentWaitTimeoutMs(options?.timeoutMs);
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw (signal.reason ?? new Error("Operation aborted"));
+    }
+    const initialQueued = this.#queued.get(id);
+    if (initialQueued?.result) {
+      initialQueued.background = false;
+      this.#onResultConsumed?.(id);
+      return structuredClone(initialQueued.result);
+    }
+    if (!initialQueued) {
+      const existing = this.#requireRun(id);
+      if (existing.settled) {
+        return this.#consumeSettled(existing);
+      }
+    }
+    const deadline = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+    this.#enterWait(id);
+    try {
+      const queued = this.#queued.get(id);
+      if (queued) {
+        if (queued.result) {
+          queued.background = false;
+          this.#onResultConsumed?.(id);
+          return structuredClone(queued.result);
+        }
+        const raced = await raceWait(queued.outcome, deadline, signal);
+        if (!raced.settled) {
+          if (queued.result) {
+            queued.background = false;
+            this.#onResultConsumed?.(id);
+            return structuredClone(queued.result);
+          }
+          const launched = this.#runs.get(id);
+          if (launched?.settled) {
+            return this.#consumeSettled(launched);
+          }
+          return toWaitTimeoutSnapshot(this.status(id));
+        }
+        if ("result" in raced.value) {
+          queued.background = false;
+          this.#onResultConsumed?.(id);
+          return structuredClone(raced.value.result);
+        }
+      }
+      const managed = this.#requireRun(id);
+      if (managed.settled) {
+        return this.#consumeSettled(managed);
+      }
+      if (!managed.result) throw new Error(`Agent ${id} has no pending result`);
+      const raced = await raceWait(managed.result, deadline, signal);
+      if (!raced.settled) {
+        if (managed.settled) {
+          return this.#consumeSettled(managed);
+        }
+        return toWaitTimeoutSnapshot(this.status(id));
+      }
+      managed.background = false;
+      this.#onResultConsumed?.(id);
+      return raced.value;
+    } finally {
+      this.#leaveWait(id);
+      this.#flushUnconsumedBackgroundCompletion(id);
+    }
   }
 
   markForeground(id: string): void {
@@ -3048,6 +3198,7 @@ export class AgentManager {
     if (
       managed.background &&
       !managed.completionNotified &&
+      !this.#activeWaiters.has(result.id) &&
       !this.#closing &&
       this.config.notifyOnComplete &&
       this.#onBackgroundComplete

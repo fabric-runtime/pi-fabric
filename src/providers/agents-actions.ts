@@ -1,3 +1,8 @@
+import {
+  DEFAULT_AGENT_TIMEOUT_MS,
+  formatAgentTimeoutDuration,
+  MAX_AGENT_WAIT_TIMEOUT_MS,
+} from "../agents/constants.js";
 import { observationAction } from "../core/observation-actions.js";
 import { FABRIC_ACTOR_HOST_EVENTS } from "../actors/types.js";
 import {
@@ -72,7 +77,7 @@ const runProperties = {
   timeoutMs: {
     type: "number",
     description:
-      "Optional longer wall-clock limit in milliseconds. Omit to use agents.timeoutMs (60 minutes by default); values below the configured default are ignored.",
+      `Optional longer wall-clock limit in milliseconds. Omit to use agents.timeoutMs (${formatAgentTimeoutDuration(DEFAULT_AGENT_TIMEOUT_MS)} by default, the policy ceiling); values below the configured default are ignored.`,
   },
   extensions: { type: "boolean" },
   recursive: { type: "boolean" },
@@ -252,6 +257,20 @@ const idSchema = {
   additionalProperties: false,
 };
 
+const waitSchema = {
+  ...idSchema,
+  properties: {
+    ...idSchema.properties,
+    timeoutMs: {
+      type: "integer",
+      minimum: 1,
+      maximum: MAX_AGENT_WAIT_TIMEOUT_MS,
+      description:
+        "Optional observation ceiling in milliseconds, not a child run deadline. If it elapses before settlement, returns the current live status snapshot with timedOut: true without stopping or cancelling the agent. Omit to wait until the agent settles.",
+    },
+  },
+};
+
 const parkResultSchema = (requested: "sleep" | "wake") => ({
   type: "object",
   properties: { id: { type: "string" }, requested: { const: requested } },
@@ -288,16 +307,16 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
   },
   {
     name: "wait",
-    description: "Wait for a previously spawned child agent and acknowledge its result, suppressing a duplicate completion notification",
+    description: "Wait for a previously spawned child agent and acknowledge its result, suppressing a duplicate completion notification. Optional timeoutMs bounds only this observation wait and returns a live snapshot with timedOut: true without stopping the agent.",
     effect: { kind: "emission", ordering: "commutative", resources: ["agents.completions"] },
-    inputSchema: idSchema,
+    inputSchema: waitSchema,
     risk: "read",
   },
   {
     name: "join",
-    description: "Alias for agents.wait: wait for a previously spawned child agent with the same progress and completion-notification behavior",
+    description: "Alias for agents.wait: wait for a previously spawned child agent with the same arguments, timeoutMs observation bound, progress, and completion-notification behavior",
     effect: { kind: "emission", ordering: "commutative", resources: ["agents.completions"] },
-    inputSchema: idSchema,
+    inputSchema: waitSchema,
     risk: "read",
   },
   {
