@@ -219,9 +219,9 @@ describe("fabric_exec output truncation spill", () => {
     const expectedFullLarge = formatFabricValue(largeHandoff, "auto").text;
 
     const pending = (id: string) => ({
-      kind: "trajectory",
+      kind: "explicit",
       resultFormat: "auto",
-      outerToolCallId: id,
+      toolCallId: id,
       args: { model: "mock/executor" },
     }) as unknown as PendingFabricHandoff;
 

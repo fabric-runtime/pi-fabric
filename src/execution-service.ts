@@ -1138,7 +1138,7 @@ export class FabricExecutionService {
       codemodeProfile,
       memoryLimitBytes: this.config.executor.memoryLimitBytes,
       maxCpuSliceMs: this.config.executor.maxCpuSliceMs === 0 ? Infinity : this.config.executor.maxCpuSliceMs,
-      maxLogChars: this.config.executor.maxOutputChars,
+      maxLogChars: Math.max(this.config.executor.maxOutputChars, 1_000_000),
       ...(options.hardTimeoutMs === undefined ? { minimumTimeoutMsForHostCall } : {}),
       ...(options.hardTimeoutMs === undefined && humanWaitRefs.size > 0 ? { isHumanWaitHostCall } : {}),
       ...(!python ? { piToolCanonicalFields } : {}),

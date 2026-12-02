@@ -9,6 +9,7 @@ import {
   isOwnedScratchDirectory,
   ownedStat,
 } from "../storage/scratch.js";
+import { safeSliceEnd } from "../util.js";
 import type { FabricAssessmentTraceV1 } from "./assessment.js";
 import {
   isFabricExecutionTraceV1,
@@ -23,6 +24,8 @@ const AUDIT_SIDECAR_VERSION = 1 as const;
 const AUDIT_SIDECAR_FILENAME = "audits.json";
 const AUDIT_SIDECAR_DIR_PATTERN = /^pi-fabric-audit-[A-Za-z0-9]{6}$/;
 const AUDIT_SIDECAR_PATH_MAX_CHARS = 4_096;
+const AUDIT_SIDECAR_PATH_MAX_JSON_BYTES = 4 * 1024;
+const INLINE_ERROR_SOFT_MAX_JSON_BYTES = 4 * 1024;
 /** Maximum byte size of a persisted audit sidecar file read back on card expand. */
 const AUDIT_SIDECAR_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -112,6 +115,27 @@ export interface FabricOmittedCalls {
 const serializedBytes = (value: unknown): number =>
   Buffer.byteLength(JSON.stringify(value), "utf8");
 
+/** Clip a string on a UTF-16 surrogate-safe boundary so JSON.stringify(result) fits in maxJsonBytes. */
+const clipStringToJsonBytes = (value: string, maxJsonBytes: number): string => {
+  if (maxJsonBytes <= 2) return "";
+  if (serializedBytes(value) <= maxJsonBytes) return value;
+  const suffix = "…";
+  if (serializedBytes(suffix) > maxJsonBytes) return "";
+  let lo = 0;
+  let hi = value.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const end = safeSliceEnd(value, mid);
+    if (serializedBytes(`${value.slice(0, end)}${suffix}`) <= maxJsonBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const finalEnd = safeSliceEnd(value, lo);
+  return `${value.slice(0, finalEnd)}${suffix}`;
+};
+
 /**
  * Pops `items` from the end until `details` serializes within the cap, with
  * the same result as measuring after every pop, but without re-serializing
@@ -172,7 +196,8 @@ const validAuditSidecarPath = (value: unknown): string | undefined => {
     value.length === 0 ||
     value.length > AUDIT_SIDECAR_PATH_MAX_CHARS ||
     value.includes("\0") ||
-    UNC_PATH_PREFIX.test(value)
+    UNC_PATH_PREFIX.test(value) ||
+    serializedBytes(value) > AUDIT_SIDECAR_PATH_MAX_JSON_BYTES
   ) {
     return undefined;
   }
@@ -302,6 +327,16 @@ export const createFabricPersistedExecutionDetails = (input: {
       assessment.counts.droppedOperations++;
     }, bytes);
   }
+  // Bound oversized top-level error messages before shedding trace operations so
+  // compaction and memory continuity survive large thrown errors.
+  if (
+    bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES &&
+    typeof details.error === "string" &&
+    serializedBytes(details.error) > INLINE_ERROR_SOFT_MAX_JSON_BYTES
+  ) {
+    details.error = clipStringToJsonBytes(details.error, INLINE_ERROR_SOFT_MAX_JSON_BYTES);
+    bytes = serializedBytes(details);
+  }
   bytes = dropUntilFits(details, details.trace.operations, () => {
     details.trace.counts.droppedOperations++;
   }, bytes);
@@ -309,9 +344,33 @@ export const createFabricPersistedExecutionDetails = (input: {
   bytes = dropUntilFits(details, details.trace.phases, () => {
     details.trace.counts.droppedValues++;
   }, bytes);
-  if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES) {
+  if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES && details.trace.error !== undefined) {
     delete details.trace.error;
     details.trace.counts.droppedValues++;
+    bytes = serializedBytes(details);
+  }
+  // Final hard-cap safeguard so inline details never exceed FABRIC_EXECUTION_DETAILS_MAX_BYTES.
+  if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES && typeof details.error === "string") {
+    const excess = bytes - FABRIC_EXECUTION_DETAILS_MAX_BYTES;
+    const currentErrorBytes = serializedBytes(details.error);
+    const targetErrorBytes = currentErrorBytes - excess;
+    const clipped = targetErrorBytes > 2 ? clipStringToJsonBytes(details.error, targetErrorBytes) : "";
+    if (clipped) details.error = clipped;
+    else delete details.error;
+    bytes = serializedBytes(details);
+    if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES && details.error !== undefined) {
+      delete details.error;
+      bytes = serializedBytes(details);
+    }
+  }
+  if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES && details.auditsPath !== undefined) {
+    const droppedPath = details.auditsPath;
+    delete details.auditsPath;
+    try {
+      fs.rmSync(path.dirname(droppedPath), { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup if the path itself exceeded the remaining envelope.
+    }
   }
   return details;
 };

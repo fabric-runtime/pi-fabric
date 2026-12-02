@@ -166,26 +166,29 @@ const MAX_LOG_SUMMARY_CHARS = 7_000;
 const MAX_LOG_DETAIL_CHARS = 900;
 const RETENTION_SWEEP_INTERVAL_MS = 15 * 60 * 1_000;
 
-const raceWait = <T>(
-  promise: Promise<T>,
+const raceSubscribed = <T>(
+  subscribe: (listener: (value: T) => void) => () => void,
   deadline: number | undefined,
   signal: AbortSignal | undefined,
 ): Promise<{ settled: true; value: T } | { settled: false }> => {
   if (signal?.aborted) {
     return Promise.reject(signal.reason ?? new Error("Operation aborted"));
   }
-  if (deadline === undefined && !signal) {
-    return promise.then((value) => ({ settled: true as const, value }));
+  if (deadline !== undefined && deadline <= Date.now()) {
+    return Promise.resolve({ settled: false });
   }
   return new Promise((resolve, reject) => {
     let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | undefined;
     const cleanup = () => {
       if (timer !== undefined) {
         clearTimeout(timer);
         timer = undefined;
       }
       signal?.removeEventListener("abort", onAbort);
+      unsubscribe?.();
+      unsubscribe = undefined;
     };
     const onAbort = () => {
       if (done) return;
@@ -193,6 +196,12 @@ const raceWait = <T>(
       cleanup();
       reject(signal?.reason ?? new Error("Operation aborted"));
     };
+    unsubscribe = subscribe((value) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve({ settled: true, value });
+    });
     signal?.addEventListener("abort", onAbort, { once: true });
     if (deadline !== undefined) {
       const remaining = Math.max(0, deadline - Date.now());
@@ -204,20 +213,6 @@ const raceWait = <T>(
       }, remaining);
       timer.unref?.();
     }
-    promise.then(
-      (value) => {
-        if (done) return;
-        done = true;
-        cleanup();
-        resolve({ settled: true, value });
-      },
-      (error) => {
-        if (done) return;
-        done = true;
-        cleanup();
-        reject(error);
-      },
-    );
   });
 };
 
@@ -739,6 +734,8 @@ export class AgentManager {
   readonly #budgetOwned: boolean;
   readonly #uiListeners = new Set<() => void>();
   readonly #activeWaiters = new Map<string, number>();
+  readonly #runWaiters = new Map<string, Set<(result: AgentRunResult) => void>>();
+  readonly #queuedWaiters = new Map<string, Set<(outcome: QueuedOutcome) => void>>();
   #retentionTimer: NodeJS.Timeout | undefined;
   #retentionSweep: Promise<void> | undefined;
   #budgetSummaryCache: { at: number; value: FabricBudgetSummary } | undefined;
@@ -1059,6 +1056,7 @@ export class AgentManager {
           const managed = this.#runs.get(id);
           if (managed && entry.background) this.#detach(managed, "queued run started detached");
           entry.settle({ launched: true });
+          this.#notifyWaiters(this.#queuedWaiters, id, { launched: true });
           this.#invalidateUiList();
         },
         (error: unknown) => {
@@ -1076,6 +1074,7 @@ export class AgentManager {
           entry.result = result;
           this.#runTransition(id, result.status);
           entry.settle({ result });
+          this.#notifyWaiters(this.#queuedWaiters, id, { result });
           this.#invalidateUiList();
           this.#notifyBackgroundComplete(entry, result);
         },
@@ -2221,6 +2220,38 @@ export class AgentManager {
     else this.#activeWaiters.set(id, remaining);
   }
 
+  #subscribeWaiter<T>(
+    map: Map<string, Set<(value: T) => void>>,
+    id: string,
+    listener: (value: T) => void,
+  ): () => void {
+    let listeners = map.get(id);
+    if (!listeners) {
+      listeners = new Set();
+      map.set(id, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0 && map.get(id) === listeners) {
+        map.delete(id);
+      }
+    };
+  }
+
+  #notifyWaiters<T>(
+    map: Map<string, Set<(value: T) => void>>,
+    id: string,
+    value: T,
+  ): void {
+    const listeners = map.get(id);
+    if (!listeners) return;
+    map.delete(id);
+    for (const listener of [...listeners]) {
+      listener(value);
+    }
+  }
+
   #consumeSettled(managed: ManagedAgent): AgentRunResult {
     managed.background = false;
     const record = this.#readManagedRecord(managed);
@@ -2288,7 +2319,11 @@ export class AgentManager {
           this.#onResultConsumed?.(id);
           return structuredClone(queued.result);
         }
-        const raced = await raceWait(queued.outcome, deadline, signal);
+        const raced = await raceSubscribed<QueuedOutcome>(
+          (listener) => this.#subscribeWaiter(this.#queuedWaiters, id, listener),
+          deadline,
+          signal,
+        );
         if (!raced.settled) {
           if (queued.result) {
             queued.background = false;
@@ -2312,7 +2347,14 @@ export class AgentManager {
         return this.#consumeSettled(managed);
       }
       if (!managed.result) throw new Error(`Agent ${id} has no pending result`);
-      const raced = await raceWait(managed.result, deadline, signal);
+      if (deadline !== undefined && deadline <= Date.now()) {
+        return toWaitTimeoutSnapshot(this.status(id));
+      }
+      const raced = await raceSubscribed<AgentRunResult>(
+        (listener) => this.#subscribeWaiter(this.#runWaiters, managed.id, listener),
+        deadline,
+        signal,
+      );
       if (!raced.settled) {
         if (managed.settled) {
           return this.#consumeSettled(managed);
@@ -2715,10 +2757,14 @@ export class AgentManager {
     const transports = [...all.map((managed) => managed.transport), ...this.#unregisteredTransports];
     const alive = await Promise.all(transports.map((transport) => transport.isAlive().catch(() => true)));
     if (this.#worktreeCleanupPolicy() !== "manual") {
+      const sweepProbe = this.#worktrees.createSweepMountProbe();
       for (let index = 0; index < all.length; index++) {
         const managed = all[index]!;
         if (!managed.settled || managed.residency === "durable" || managed.workerDetached || alive[index]) continue;
-        await this.#autoCleanupWorktree(managed, undefined, { transportDead: true });
+        await this.#autoCleanupWorktree(managed, undefined, {
+          transportDead: true,
+          dockerMountProbe: sweepProbe,
+        });
       }
     }
     // A failed stop is not authority to delete a child's working files.
@@ -2778,9 +2824,13 @@ export class AgentManager {
       const finishedAt = record?.finishedAt ?? record?.updatedAt;
       return typeof finishedAt === "number" && now - finishedAt >= this.#retention.oneShotRunMs;
     });
+    const sweepProbe =
+      expired.length > 0 && this.#worktreeCleanupPolicy() !== "manual"
+        ? this.#worktrees.createSweepMountProbe()
+        : undefined;
     for (const managed of expired) {
-      if (this.#worktreeCleanupPolicy() !== "manual") {
-        await this.#autoCleanupWorktree(managed);
+      if (sweepProbe) {
+        await this.#autoCleanupWorktree(managed, undefined, { dockerMountProbe: sweepProbe });
       }
       await removeTree(managed.runDirectory).catch(() => undefined);
       if (!fs.existsSync(managed.runDirectory)) this.#runs.delete(managed.id);
@@ -2811,8 +2861,11 @@ export class AgentManager {
     return liveness;
   }
 
-  async #waitForTransportExit(managed: ManagedAgent): Promise<void> {
-    const deadline = Date.now() + TRANSPORT_EXIT_GRACE_MS * 7;
+  async #waitForTransportExit(
+    managed: ManagedAgent,
+    maxWaitMs = TRANSPORT_EXIT_GRACE_MS * 7,
+  ): Promise<void> {
+    const deadline = Date.now() + maxWaitMs;
     const pollIntervalMs =
       managed.transport.livenessPollIntervalMs ?? AGENT_STATUS_POLL_INTERVAL_MS;
     while (Date.now() < deadline && (await managed.transport.isAlive())) {
@@ -3170,14 +3223,17 @@ export class AgentManager {
   async #autoCleanupWorktree(
     managed: ManagedAgent,
     summary?: AgentWorktreeResult,
-    options: { transportDead?: boolean } = {},
+    options: { transportDead?: boolean; dockerMountProbe?: DockerBindMountProbe } = {},
   ): Promise<boolean> {
     if (!managed.worktree || managed.residency === "durable" || managed.workerDetached) return false;
     if (!this.#worktrees.get(managed.id)) return false;
     if (!options.transportDead && (await managed.transport.isAlive().catch(() => true))) return false;
-    if (!(await this.#worktrees.isClean(managed.id, summary))) return false;
     try {
-      const removed = await this.#worktrees.cleanup(managed.id, true);
+      const removed = await this.#worktrees.cleanupIfClean(
+        managed.id,
+        summary,
+        options.dockerMountProbe ? { dockerMountProbe: options.dockerMountProbe } : undefined,
+      );
       if (removed && managed.worktreeResult) managed.worktreeResult.kept = false;
       return removed;
     } catch {
@@ -3200,10 +3256,12 @@ export class AgentManager {
           managed.residency !== "durable" &&
           !summary.diffError &&
           summary.diffstat.files === 0 &&
-          summary.changedFiles.length === 0
+          summary.changedFiles.length === 0 &&
+          (await this.#worktrees.isClean(managed.id, summary))
         ) {
-          // Wait for an exiting worker to release its cwd before removing the worktree.
-          await this.#waitForTransportExit(managed).catch(() => undefined);
+          // Wait briefly for an exiting worker to release its cwd before removing
+          // the worktree; lingering workers stay for on-close cleanup.
+          await this.#waitForTransportExit(managed, TRANSPORT_EXIT_GRACE_MS).catch(() => undefined);
           const removed = await this.#autoCleanupWorktree(managed, summary);
           if (removed) summary.kept = false;
         }
@@ -3259,6 +3317,7 @@ export class AgentManager {
     this.#pruneRetainedUiRecords();
     this.#invalidateUiList();
     finishAgentSettlement(managed, result);
+    this.#notifyWaiters(this.#runWaiters, managed.id, result);
     managed.task = "";
     this.#notifyBackgroundComplete(managed, result);
   }

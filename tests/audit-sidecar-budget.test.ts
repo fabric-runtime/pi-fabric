@@ -402,7 +402,14 @@ describe("persisted audit budget and sidecar spill", () => {
       JSON.stringify({ app: "pi-fabric-scratch", version: 1, kind: "audit", pid: process.pid, createdAt: 1 }),
       { mode: 0o600 },
     );
-    fs.symlinkSync(outsideFile, path.join(linkedDir, "audits.json"));
+    let symlinkedFilePath: string | undefined;
+    try {
+      const target = path.join(linkedDir, "audits.json");
+      fs.symlinkSync(outsideFile, target);
+      symlinkedFilePath = target;
+    } catch {
+      // Unprivileged Windows environments without Developer Mode disallow file symlinks.
+    }
 
     const hardLinkedDir = path.join(root, "pi-fabric-audit-HlNkPq");
     fs.mkdirSync(hardLinkedDir, { mode: 0o700 });
@@ -454,7 +461,7 @@ describe("persisted audit budget and sidecar spill", () => {
       outsideValidSidecar,
       path.join(symlinkedDir, "audits.json"),
       path.join(wrongKindDir, "audits.json"),
-      path.join(linkedDir, "audits.json"),
+      ...(symlinkedFilePath ? [symlinkedFilePath] : []),
       ...(hardLinkedPath ? [hardLinkedPath] : []),
     ];
     for (const auditsPath of hostilePaths) {
@@ -577,5 +584,27 @@ return out;`;
     expect(expanded).toContain("6 nested calls");
     expect(expanded).toContain("e2e-marker-0");
     expect(expanded).toContain("e2e-marker-5");
+  });
+
+  it("enforces the 16 KiB inline cap even when details.error is huge and preserves trace operations", () => {
+    const root = makeSandbox();
+    const recorder = new FabricExecutionTraceRecorder();
+    recorder.issueCall("pi.read", { path: "src/app.ts" }).succeed(undefined);
+    const trace = recorder.seal("failed", ["Run"], "boom");
+
+    const details = createFabricPersistedExecutionDetails({
+      success: false,
+      trace,
+      audits: [{ ref: "pi.read", provider: "pi", tool: "read", args: { path: "src/app.ts" }, success: true, result: "ok" }],
+      error: `Error: ${"💥".repeat(12_000)}`,
+      auditSidecarRoot: root,
+    });
+
+    const serialized = JSON.stringify(details);
+    expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(FABRIC_EXECUTION_DETAILS_MAX_BYTES);
+    expect(details.error).toBeDefined();
+    expect(details.error).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    expect(details.trace.operations).toHaveLength(1);
+    expect(details.trace.operations[0]?.ref).toBe("pi.read");
   });
 });

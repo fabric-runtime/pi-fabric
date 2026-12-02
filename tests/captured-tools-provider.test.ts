@@ -721,6 +721,7 @@ describe("CapturedToolsProvider", () => {
         const outerStarted = deferred();
         const proceedOuter = deferred();
         const innerParallelStarted = deferred();
+        const innerSeqQueued = deferred();
         const releaseInnerParallel = deferred();
         const invocationContext = makeInvocationContext("nested-from-sequential");
         const catalog = new CapturedToolCatalog();
@@ -739,7 +740,7 @@ describe("CapturedToolsProvider", () => {
             const innerParallel = provider.invoke("inner_parallel", {}, invocationContext);
             await innerParallelStarted.promise;
             const innerSeq = provider.invoke("inner_seq", {}, invocationContext);
-            releaseInnerParallel.resolve();
+            innerSeqQueued.resolve();
             await Promise.all([innerParallel, innerSeq]);
             timeline.push("outer_seq:end");
             return { content: [{ type: "text" as const, text: "outer-seq-ok" }], details: {} };
@@ -793,6 +794,11 @@ describe("CapturedToolsProvider", () => {
         await outerStarted.promise;
         const afterPromise = provider.invoke("after_outer", {}, invocationContext);
         proceedOuter.resolve();
+
+        await settleWithoutDeadlock(innerSeqQueued.promise, "inner sequential tool queued");
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(timeline).toEqual(["outer_seq:start", "inner_parallel:start"]);
+        releaseInnerParallel.resolve();
 
         await settleWithoutDeadlock(
           Promise.all([outerPromise, afterPromise]),
@@ -1088,6 +1094,93 @@ describe("CapturedToolsProvider", () => {
         releaseFirst.resolve();
         await settleWithoutDeadlock(Promise.all([first, after]), "remaining barrier calls after queued abort");
         expect(timeline).toEqual(["seq_first:start", "seq_first:end", "parallel_after"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not bypass a queued sequential barrier from a detached callback of a finished tool", async () => {
+      vi.useFakeTimers();
+      try {
+        const timeline: string[] = [];
+        const aStarted = deferred();
+        const releaseA = deferred();
+        const bStarted = deferred();
+        const releaseB = deferred();
+        const fireDetached = deferred();
+        const detachedDone = deferred();
+        const invocationContext = makeInvocationContext("detached-callback-barrier");
+        const catalog = new CapturedToolCatalog();
+        const provider = new CapturedToolsProvider(catalog);
+
+        const definitions = [
+          defineTool({
+            name: "tool_a",
+            label: "Tool A",
+            description: "Parallel tool that schedules a detached callback and returns",
+            parameters: Type.Object({}),
+            async execute() {
+              timeline.push("a:start");
+              aStarted.resolve();
+              void fireDetached.promise.then(async () => {
+                await provider.invoke("tool_c", {}, invocationContext);
+                detachedDone.resolve();
+              });
+              await releaseA.promise;
+              timeline.push("a:end");
+              return { content: [{ type: "text" as const, text: "a-ok" }], details: {} };
+            },
+          }),
+          defineTool({
+            name: "tool_b",
+            label: "Tool B",
+            description: "Queued sequential tool that must block callbacks after A finishes",
+            parameters: Type.Object({}),
+            executionMode: "sequential",
+            async execute() {
+              timeline.push("b:start");
+              bStarted.resolve();
+              await releaseB.promise;
+              timeline.push("b:end");
+              return { content: [{ type: "text" as const, text: "b-ok" }], details: {} };
+            },
+          }),
+          defineTool({
+            name: "tool_c",
+            label: "Tool C",
+            description: "Detached follow-up call invoked after A settles",
+            parameters: Type.Object({}),
+            async execute() {
+              timeline.push("c");
+              return { content: [{ type: "text" as const, text: "c-ok" }], details: {} };
+            },
+          }),
+        ];
+        catalog.replace(
+          definitions.map((definition) => ({
+            definition,
+            sourceInfo: createSyntheticSourceInfo(`/extensions/${definition.name}.ts`, { source: "test" }),
+          })),
+          makeRunner(),
+          DEFAULT_FABRIC_CONFIG.capture,
+          "/extensions/pi-fabric/index.ts",
+        );
+
+        const aPromise = provider.invoke("tool_a", {}, invocationContext);
+        await aStarted.promise;
+        const bPromise = provider.invoke("tool_b", {}, invocationContext);
+        releaseA.resolve();
+        await settleWithoutDeadlock(aPromise, "tool_a completes");
+        await settleWithoutDeadlock(bStarted.promise, "tool_b starts after tool_a");
+
+        // Trigger the detached callback that still carries A's AsyncLocalStorage context.
+        fireDetached.resolve();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(timeline).toEqual(["a:start", "a:end", "b:start"]);
+
+        releaseB.resolve();
+        await settleWithoutDeadlock(Promise.all([bPromise, detachedDone.promise]), "tool_b and detached tool_c");
+        expect(timeline).toEqual(["a:start", "a:end", "b:start", "b:end", "c"]);
       } finally {
         vi.useRealTimers();
       }

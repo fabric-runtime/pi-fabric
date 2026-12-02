@@ -66,11 +66,16 @@ const asInvocationResult = (
 });
 
 interface ActiveSchedulerFrame {
-  readonly ancestors: ReadonlySet<CapturedToolScheduler>;
+  readonly scheduler: CapturedToolScheduler;
   readonly nested: Map<CapturedToolScheduler, CapturedToolScheduler>;
+  readonly signal: AbortSignal | undefined;
+  active: boolean;
 }
 
-const activeSchedulerStorage = new AsyncLocalStorage<ActiveSchedulerFrame>();
+const activeSchedulerStorage = new AsyncLocalStorage<readonly ActiveSchedulerFrame[]>();
+
+const isLiveFrame = (frame: ActiveSchedulerFrame): boolean =>
+  frame.active && !frame.signal?.aborted;
 
 class CapturedToolScheduler {
   #sequentialTail: Promise<void> = Promise.resolve();
@@ -87,36 +92,58 @@ class CapturedToolScheduler {
     operation: () => Promise<T>,
     onIdle?: () => void,
   ): Promise<T> {
-    const frame = activeSchedulerStorage.getStore();
-    // Nested captured-tool calls made from inside a running operation cannot
-    // wait behind that scheduler's own barrier without deadlocking (e.g. a
-    // running parallel tool calls a nested tool after a sequential tool queues
-    // behind it). Give each active frame its own child scheduler so nested
-    // calls still honor sequential barriers among themselves without cycling.
-    if (frame?.ancestors.has(this)) {
-      let nested = frame.nested.get(this);
-      if (!nested) {
-        nested = new CapturedToolScheduler();
-        frame.nested.set(this, nested);
-      }
-      return nested.run(mode, signal, operation, () => {
-        if (nested!.idle && frame.nested.get(this) === nested) {
-          frame.nested.delete(this);
+    const stack = activeSchedulerStorage.getStore();
+    // Nested captured-tool calls made from inside a still-active operation
+    // cannot wait behind that scheduler's own barrier without deadlocking (e.g.
+    // a running parallel tool calls a nested tool after a sequential tool
+    // queues behind it). Give the innermost live frame its own child scheduler
+    // so nested calls honor sequential barriers among themselves without
+    // cycling, while detached callbacks from finished or aborted ancestors
+    // still respect queued barriers on the root scheduler.
+    if (stack) {
+      let host: ActiveSchedulerFrame | undefined;
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        const candidate = stack[i]!;
+        if (!isLiveFrame(candidate)) continue;
+        host ??= candidate;
+        if (candidate.scheduler === this) {
+          let nested = host.nested.get(this);
+          if (!nested) {
+            nested = new CapturedToolScheduler();
+            host.nested.set(this, nested);
+          }
+          const owner = host;
+          return nested.run(mode, signal, operation, () => {
+            if (nested!.idle && owner.nested.get(this) === nested) {
+              owner.nested.delete(this);
+            }
+          });
         }
-      });
+      }
     }
 
+    const frame: ActiveSchedulerFrame = {
+      scheduler: this,
+      nested: new Map(),
+      signal,
+      active: true,
+    };
+
     const executeInFrame = (): Promise<T> => {
-      const ancestors = new Set(frame?.ancestors);
-      ancestors.add(this);
-      return activeSchedulerStorage.run(
-        { ancestors, nested: new Map() },
-        () => runAbortable(signal, operation),
+      const nextStack = [
+        ...(stack ? stack.filter(isLiveFrame) : []),
+        frame,
+      ];
+      return activeSchedulerStorage.run(nextStack, () =>
+        runAbortable(signal, operation).finally(() => {
+          frame.active = false;
+        }),
       );
     };
 
     this.#pending += 1;
     const finish = (): void => {
+      frame.active = false;
       this.#pending -= 1;
       if (this.#pending === 0) onIdle?.();
     };
@@ -127,10 +154,10 @@ class CapturedToolScheduler {
       const result = runAbortable(signal, () =>
         previousTail.then(() => Promise.allSettled(precedingParallel)),
       ).then(executeInFrame);
+      void result.then(finish, finish);
       this.#sequentialTail = Promise.allSettled([previousTail, result]).then(
         () => undefined,
       );
-      void result.then(finish, finish);
       return result;
     }
 

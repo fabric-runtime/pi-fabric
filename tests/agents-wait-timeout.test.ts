@@ -823,6 +823,7 @@ describe("agents.wait observation-only timeoutMs", () => {
       expect(projectSnapshot).toMatchObject({
         id: projectId,
         status: "running",
+        text: "running",
         residency: "durable",
         timedOut: true,
       });
@@ -866,6 +867,23 @@ describe("agents.timeoutMs default documentation parity", () => {
       const content = fs.readFileSync(relative, "utf8");
       expect(content, `${relative} should match DEFAULT_FABRIC_CONFIG.agents.timeoutMs`).toContain(expectedDefaultPhrase);
       expect(content, `${relative} should not state stale 60 minutes default`).not.toMatch(/agents\.timeoutMs[^.\n]*60 minutes/i);
+    }
+  });
+
+  it("rejects explicit null timeoutMs and timeout_ms through prepareArguments for wait and join", () => {
+    const { provider } = setupProvider();
+    for (const action of ["wait", "join"] as const) {
+      expect(() => provider.prepareArguments(action, { id: "run-1", timeoutMs: null })).toThrow(
+        /Invalid agents\.wait timeoutMs/,
+      );
+      expect(() => provider.prepareArguments(action, { id: "run-1", timeout_ms: null })).toThrow(
+        /Invalid agents\.wait timeoutMs/,
+      );
+      expect(provider.prepareArguments(action, { id: "run-1" })).toEqual({ id: "run-1" });
+      expect(provider.prepareArguments(action, { id: "run-1", timeoutMs: 250 })).toEqual({
+        id: "run-1",
+        timeoutMs: 250,
+      });
     }
   });
 });

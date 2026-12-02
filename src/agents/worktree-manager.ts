@@ -90,10 +90,17 @@ const worktreePrefixParts = (prefix: string): string[] | undefined => {
 
 export class WorktreeManager {
   readonly #leases = new Map<string, WorktreeLease>();
+  readonly #cleaning = new Map<string, Promise<unknown>>();
   readonly #dockerMountProbe: DockerBindMountProbe;
 
   constructor(options: WorktreeManagerOptions = {}) {
     this.#dockerMountProbe = options.dockerMountProbe ?? probeDockerBindMounts;
+  }
+
+  /** Returns a per-sweep memoized wrapper over this manager's Docker bind-mount probe. */
+  createSweepMountProbe(): DockerBindMountProbe {
+    let cached: Promise<readonly string[]> | undefined;
+    return () => (cached ??= this.#dockerMountProbe());
   }
 
   async create(
@@ -268,7 +275,9 @@ export class WorktreeManager {
    */
   async isClean(id: string, summary?: AgentWorktreeResult): Promise<boolean> {
     const lease = this.#leases.get(id);
-    if (!lease || !lease.baseRef || !fs.existsSync(lease.path)) return false;
+    if (!lease || !lease.baseRef || !fs.existsSync(lease.path) || !fs.existsSync(path.join(lease.path, ".git"))) {
+      return false;
+    }
     if (summary && (summary.diffError || summary.diffstat.files > 0 || summary.changedFiles.length > 0)) {
       return false;
     }
@@ -289,37 +298,97 @@ export class WorktreeManager {
     }
   }
 
-  async cleanup(id: string, deleteBranch = false): Promise<boolean> {
-    const lease = this.#leases.get(id);
-    if (!lease) return false;
-    if (lease.backend === "ovnfs" && lease.ovnfsName) {
-      await assertWorktreeNotDockerMounted(lease.path, this.#dockerMountProbe);
-      if (deleteBranch && fs.existsSync(path.join(lease.path, ".git"))) {
-        const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })).stdout.trim();
-        if (actualBranch !== lease.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
-      }
-      if (!deleteBranch) {
-        await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef);
-      }
-      await removeOvnfsWorktree(lease.ovnfsName, { force: true });
-      if (deleteBranch) {
+  /**
+   * Auto-cleanup helper that serializes against explicit cleanup(), checks
+   * cleanliness before probing Docker (fast path for dirty worktrees), and
+   * re-checks cleanliness immediately after the Docker probe to close TOCTOU.
+   */
+  async cleanupIfClean(
+    id: string,
+    summary?: AgentWorktreeResult,
+    options: { dockerMountProbe?: DockerBindMountProbe } = {},
+  ): Promise<boolean> {
+    if (this.#cleaning.has(id) || !this.#leases.has(id)) return false;
+    const task = (async (): Promise<boolean> => {
+      const lease = this.#leases.get(id);
+      if (!lease) return false;
+      if (!(await this.isClean(id, summary))) return false;
+      const probe = options.dockerMountProbe ?? this.#dockerMountProbe;
+      if (lease.backend === "ovnfs" && lease.ovnfsName) {
+        await assertWorktreeNotDockerMounted(lease.path, probe);
+        if (!(await this.isClean(id))) return false;
+        await removeOvnfsWorktree(lease.ovnfsName, { force: true });
         const existing = await executeFile("git", ["branch", "--list", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })
           .then((r) => r.stdout.trim(), () => "");
         if (existing) {
           await executeFile("git", ["branch", "-D", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
         }
+        if (this.#leases.get(id) === lease) this.#leases.delete(id);
+        return true;
       }
+      assertWorktreePathSafe(lease.gitRoot, lease.path);
+      await assertWorktreeNotDockerMounted(lease.path, probe);
+      if (!(await this.isClean(id))) return false;
+      await removeWorktree(lease.gitRoot, lease.path, lease.branch, { skipMountCheck: true });
       if (this.#leases.get(id) === lease) this.#leases.delete(id);
       return true;
+    })();
+    this.#cleaning.set(id, task);
+    try {
+      return await task;
+    } finally {
+      if (this.#cleaning.get(id) === task) this.#cleaning.delete(id);
     }
-    assertWorktreePathSafe(lease.gitRoot, lease.path);
-    await assertWorktreeNotDockerMounted(lease.path, this.#dockerMountProbe);
-    if (deleteBranch && fs.existsSync(path.join(lease.path, ".git"))) {
-      const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })).stdout.trim();
-      if (actualBranch !== lease.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
+  }
+
+  async cleanup(
+    id: string,
+    deleteBranch = false,
+    options: { dockerMountProbe?: DockerBindMountProbe } = {},
+  ): Promise<boolean> {
+    const inflight = this.#cleaning.get(id);
+    if (inflight) {
+      await inflight.catch(() => undefined);
     }
-    await removeWorktree(lease.gitRoot, lease.path, deleteBranch ? lease.branch : undefined, { skipMountCheck: true });
-    if (this.#leases.get(id) === lease) this.#leases.delete(id);
-    return true;
+    const lease = this.#leases.get(id);
+    if (!lease) return false;
+    const task = (async (): Promise<boolean> => {
+      const probe = options.dockerMountProbe ?? this.#dockerMountProbe;
+      if (lease.backend === "ovnfs" && lease.ovnfsName) {
+        await assertWorktreeNotDockerMounted(lease.path, probe);
+        if (deleteBranch && fs.existsSync(path.join(lease.path, ".git"))) {
+          const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })).stdout.trim();
+          if (actualBranch !== lease.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
+        }
+        if (!deleteBranch) {
+          await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef);
+        }
+        await removeOvnfsWorktree(lease.ovnfsName, { force: true });
+        if (deleteBranch) {
+          const existing = await executeFile("git", ["branch", "--list", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })
+            .then((r) => r.stdout.trim(), () => "");
+          if (existing) {
+            await executeFile("git", ["branch", "-D", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+          }
+        }
+        if (this.#leases.get(id) === lease) this.#leases.delete(id);
+        return true;
+      }
+      assertWorktreePathSafe(lease.gitRoot, lease.path);
+      await assertWorktreeNotDockerMounted(lease.path, probe);
+      if (deleteBranch && fs.existsSync(path.join(lease.path, ".git"))) {
+        const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })).stdout.trim();
+        if (actualBranch !== lease.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
+      }
+      await removeWorktree(lease.gitRoot, lease.path, deleteBranch ? lease.branch : undefined, { skipMountCheck: true });
+      if (this.#leases.get(id) === lease) this.#leases.delete(id);
+      return true;
+    })();
+    this.#cleaning.set(id, task);
+    try {
+      return await task;
+    } finally {
+      if (this.#cleaning.get(id) === task) this.#cleaning.delete(id);
+    }
   }
 }

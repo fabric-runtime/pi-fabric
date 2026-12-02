@@ -1,6 +1,7 @@
 import type { Usage } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isFabricExecutionTraceV1 } from "../audit/trace-schema.js";
 import { DEFAULT_JEV_CONFIG, type FabricJevConfig } from "../jev/config.js";
 import { isJevApprovalModel } from "../jev/model-key.js";
 import { jevClassifierKey, resolveJevClassifierTarget } from "../jev/routes.js";
@@ -199,9 +200,41 @@ const projectSessionActions = (branch: readonly unknown[]): { actions: FabricSes
     if (record.role !== "toolResult") continue;
     const details = record.details;
     if (typeof details !== "object" || details === null) continue;
-    const audits = (details as { audits?: unknown }).audits;
-    if (!Array.isArray(audits)) continue;
-    for (const audit of audits) {
+    const rawAudits = (details as { audits?: unknown }).audits;
+    const omittedCount =
+      typeof (details as { omittedCalls?: { count?: unknown } }).omittedCalls?.count === "number"
+        ? (details as { omittedCalls: { count: number } }).omittedCalls.count
+        : 0;
+    const rawTrace = (details as { trace?: unknown }).trace;
+    const trace = isFabricExecutionTraceV1(rawTrace) ? rawTrace : undefined;
+    if (Array.isArray(rawAudits) && rawAudits.length > 0 && omittedCount === 0) {
+      for (const audit of rawAudits) {
+        if (typeof audit !== "object" || audit === null) continue;
+        const call = audit as { tool?: unknown; ref?: unknown; args?: unknown; success?: unknown };
+        const name = typeof call.tool === "string" ? call.tool : typeof call.ref === "string" ? call.ref : undefined;
+        if (!name) continue;
+        actions.push({
+          name,
+          argumentsJson: boundedJson(call.args ?? null, MAX_SESSION_ACTION_CHARS, () => { truncated = true; }),
+          ...(call.success === false ? { ok: false } : {}),
+        });
+      }
+      continue;
+    }
+    if (trace && trace.operations.length > 0) {
+      for (const operation of trace.operations) {
+        const name = operation.action || operation.ref;
+        if (!name) continue;
+        actions.push({
+          name,
+          argumentsJson: boundedJson(operation.args ?? null, MAX_SESSION_ACTION_CHARS, () => { truncated = true; }),
+          ...(operation.outcome !== "succeeded" ? { ok: false } : {}),
+        });
+      }
+      continue;
+    }
+    if (!Array.isArray(rawAudits)) continue;
+    for (const audit of rawAudits) {
       if (typeof audit !== "object" || audit === null) continue;
       const call = audit as { tool?: unknown; ref?: unknown; args?: unknown; success?: unknown };
       const name = typeof call.tool === "string" ? call.tool : typeof call.ref === "string" ? call.ref : undefined;

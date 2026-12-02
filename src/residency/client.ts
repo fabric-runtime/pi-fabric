@@ -467,6 +467,9 @@ export class ResidencyClient {
       if (!this.#liveOwner()) {
         const current = this.statusAgent(id);
         if (terminal(current.status) && "startedAt" in current && !this.#workerStopNeedsRecovery(id, current)) continue;
+        if (deadline !== undefined && deadline <= Date.now()) {
+          return toWaitTimeoutSnapshot(current);
+        }
         // A new host reattaches hosted runs and opted-in durable workers.
         // Preserve main's explicit settlement for runs with no recovery owner.
         const runDirectory = this.#metadata(id)?.runDirectory;

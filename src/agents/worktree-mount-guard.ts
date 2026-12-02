@@ -7,9 +7,13 @@ const DOCKER_INSPECT_CHUNK_SIZE = 200;
 const CONTAINER_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 const DOCKER_PERMISSION_ERROR_RE = /permission denied|operation not permitted|access is denied/i;
 const DOCKER_DAEMON_ABSENT_RE =
-  /cannot connect to the docker daemon|is the docker daemon running|daemon not running|no such file or directory|connection refused|the system cannot find the file specified/i;
+  /cannot connect to the docker daemon|is the docker daemon running|daemon (?:is )?not running|failed to connect to the docker api[^\n]*(?:check if the path is correct|is the daemon running)|could not be found in this wsl 2 distro|no such file or directory|connection refused|the system cannot find the file specified/i;
 const DOCKER_DISAPPEARED_CONTAINER_RE = /no such (?:object|container)/i;
 const DOCKER_WARNING_LINE_RE = /^warning:/i;
+const WINDOWS_EXTENDED_PREFIX_RE = /^\\\\\?\\(?=[A-Za-z]:\\)/;
+const DOCKER_DESKTOP_WINDOWS_DRIVE_RE = /^\/(?:run\/desktop\/mnt\/host|host_mnt|mnt)\/([a-zA-Z])(?:\/(.*))?$/;
+const DOCKER_DESKTOP_LINUX_DRIVE_RE = /^\/(?:run\/desktop\/mnt\/host|host_mnt)\/([a-zA-Z])(?:\/(.*))?$/;
+const DOCKER_DESKTOP_MACOS_PREFIX_RE = /^\/host_mnt(\/.*)?$/;
 
 type ExecError = Error & {
   code?: unknown;
@@ -33,14 +37,50 @@ class WorktreeMountGuardError extends Error {
   }
 }
 
+const stripWindowsExtendedPrefix = (value: string, platform = process.platform): string =>
+  platform === "win32" ? value.replace(WINDOWS_EXTENDED_PREFIX_RE, "") : value;
+
+/**
+ * Translate Docker Desktop VM-side mount source paths (Windows /run/desktop/mnt/host/c/...,
+ * macOS /host_mnt/..., WSL2 /run/desktop/mnt/host/c/...) into host-native candidate paths.
+ */
+export const normalizeDockerMountPaths = (
+  mountPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] => {
+  const trimmed = mountPath.trim();
+  if (!trimmed) return [];
+  const stripped = stripWindowsExtendedPrefix(trimmed, platform);
+  const candidates = new Set<string>([stripped]);
+  if (platform === "win32") {
+    const match = DOCKER_DESKTOP_WINDOWS_DRIVE_RE.exec(stripped);
+    if (match) {
+      const drive = match[1]!.toUpperCase();
+      const rest = (match[2] ?? "").replaceAll("/", "\\");
+      candidates.add(rest ? `${drive}:\\${rest}` : `${drive}:\\`);
+    }
+  } else if (platform === "darwin") {
+    const match = DOCKER_DESKTOP_MACOS_PREFIX_RE.exec(stripped);
+    if (match) candidates.add(match[1] || "/");
+  } else if (platform === "linux") {
+    const match = DOCKER_DESKTOP_LINUX_DRIVE_RE.exec(stripped);
+    if (match) {
+      const drive = match[1]!.toLowerCase();
+      const rest = match[2] ?? "";
+      candidates.add(rest ? `/mnt/${drive}/${rest}` : `/mnt/${drive}`);
+    }
+  }
+  return [...candidates];
+};
+
 /**
  * Resolve symlinks (such as /var -> /private/var on macOS or 8.3 aliases on Windows)
  * for an existing path, or for the nearest existing ancestor when the leaf does not exist.
  */
 const canonicalizeMountPath = (target: string): string => {
-  const resolved = path.resolve(target);
+  const resolved = stripWindowsExtendedPrefix(path.resolve(stripWindowsExtendedPrefix(target)));
   try {
-    return fs.realpathSync.native(resolved);
+    return stripWindowsExtendedPrefix(fs.realpathSync.native(resolved));
   } catch {
     const tail: string[] = [];
     let current = resolved;
@@ -50,7 +90,7 @@ const canonicalizeMountPath = (target: string): string => {
       tail.unshift(path.basename(current));
       current = parent;
       try {
-        return path.join(fs.realpathSync.native(current), ...tail);
+        return path.join(stripWindowsExtendedPrefix(fs.realpathSync.native(current)), ...tail);
       } catch {
         // Keep walking up until an existing ancestor is found.
       }
@@ -74,12 +114,18 @@ const isFilesystemRoot = (canonicalPath: string): boolean =>
  * or one is an ancestor/descendant of the other after canonical path resolution.
  */
 const pathsOverlap = (worktreePath: string, mountPath: string): boolean => {
-  if (!worktreePath.trim() || !mountPath.trim() || !path.isAbsolute(mountPath)) return false;
+  if (!worktreePath.trim() || !mountPath.trim()) return false;
   const canonicalWorktree = canonicalizeMountPath(worktreePath);
-  const canonicalMount = canonicalizeMountPath(mountPath);
-  // Ignore bare filesystem roots (e.g. host monitoring containers mounting "/").
-  if (isFilesystemRoot(canonicalMount)) return false;
-  return isInside(canonicalWorktree, canonicalMount) || isInside(canonicalMount, canonicalWorktree);
+  for (const candidate of normalizeDockerMountPaths(mountPath)) {
+    if (!path.isAbsolute(candidate)) continue;
+    const canonicalMount = canonicalizeMountPath(candidate);
+    // Ignore bare filesystem roots (e.g. host monitoring containers mounting "/").
+    if (isFilesystemRoot(canonicalMount)) continue;
+    if (isInside(canonicalWorktree, canonicalMount) || isInside(canonicalMount, canonicalWorktree)) {
+      return true;
+    }
+  }
+  return false;
 };
 
 const errorText = (error: ExecError): string =>
@@ -186,10 +232,17 @@ export const probeDockerBindMounts = async (): Promise<string[]> => {
       { cause: error },
     );
   }
-  const containerIds = idsOutput
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((id) => CONTAINER_ID_RE.test(id));
+  const containerIds: string[] = [];
+  for (const rawLine of idsOutput.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || DOCKER_WARNING_LINE_RE.test(trimmed)) continue;
+    if (!CONTAINER_ID_RE.test(trimmed)) {
+      throw new Error(
+        `Refusing worktree removal: unexpected docker ps output (${trimmed.slice(0, 120)})`,
+      );
+    }
+    containerIds.push(trimmed);
+  }
   if (containerIds.length === 0) return [];
 
   const mounts: string[] = [];
@@ -199,7 +252,7 @@ export const probeDockerBindMounts = async (): Promise<string[]> => {
     try {
       const inspected = await executeFile(
         "docker",
-        ["inspect", "--format", "{{json .Mounts}}", ...chunk],
+        ["inspect", "--type", "container", "--format", "{{json .Mounts}}", "--", ...chunk],
         { timeoutMs: DOCKER_PROBE_TIMEOUT_MS },
       );
       inspectOutput = inspected.stdout;

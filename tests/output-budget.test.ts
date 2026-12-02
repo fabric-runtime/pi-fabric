@@ -7,6 +7,7 @@ import {
   boundModelOutput,
   MAX_FAILURE_MODEL_OUTPUT_CHARS,
   modelOutputBudget,
+  outputFormatBudget,
 } from "../src/output-budget.js";
 import { truncateMiddle } from "../src/util.js";
 
@@ -199,6 +200,45 @@ describe("truncateMiddle", () => {
     expect(match).not.toBeNull();
     const reportedOmitted = Number(match![1]);
     const keptChars = truncated.length - match![0].length;
+    expect(reportedOmitted).toBeGreaterThan(0);
     expect(keptChars + reportedOmitted).toBe(source.length);
+  });
+
+  it("never exceeds maxChars when maxChars is smaller than the marker and preserves surrogate pairs", () => {
+    const astral = "🚀".repeat(200);
+    expect(truncateMiddle(astral, 20).length).toBeLessThanOrEqual(20);
+    expect(truncateMiddle(astral, 1).length).toBeLessThanOrEqual(1);
+    expect(truncateMiddle(astral, 0)).toBe("");
+    for (const budget of [20, 61, 62, 63, 99, 100, 101]) {
+      const cut = truncateMiddle(astral, budget);
+      expect(cut.length).toBeLessThanOrEqual(budget);
+      expect(cut).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    }
+  });
+});
+
+describe("outputFormatBudget and boundModelOutput edge cases", () => {
+  it("preserves the suffix reserve across small maxChars and high reservedChars", () => {
+    expect(outputFormatBudget(400, 0)).toBe(144);
+    expect(outputFormatBudget(1_500, 1_100)).toBe(144);
+    expect(outputFormatBudget(1_500, 1_400)).toBe(1_244);
+    expect(outputFormatBudget(100, 0)).toBe(0);
+  });
+
+  it("preserves UTF-16 surrogate pairs and handles NaN or empty visible text safely", async () => {
+    const astral = "🧪".repeat(600);
+    const writer = vi.fn(async () => "/tmp/pi-fabric-output/output.txt");
+    for (const budget of [25, 110, 180, 251, 252, 253, 401]) {
+      const bounded = await boundModelOutput(astral, budget, astral, writer);
+      expect(bounded.text.length).toBeLessThanOrEqual(budget);
+      expect(bounded.text).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    }
+
+    const emptyVisible = await boundModelOutput("", 400, astral, writer);
+    expect(emptyVisible.text.startsWith("[OUTPUT TRUNCATED:")).toBe(true);
+    expect(emptyVisible.text.length).toBeLessThanOrEqual(400);
+
+    const nanBudget = await boundModelOutput("abcd", Number.NaN, "abcd", writer);
+    expect(nanBudget.text.length).toBeLessThanOrEqual(1);
   });
 });

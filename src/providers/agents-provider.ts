@@ -55,7 +55,7 @@ import {
   effectiveAgentTimeoutMs,
   AgentManager,
 } from "../agents/manager.js";
-import { assertAgentWaitTimeoutMs } from "../agents/constants.js";
+import { assertAgentWaitTimeoutMs, MAX_AGENT_WAIT_TIMEOUT_MS } from "../agents/constants.js";
 import { checkedHandoffCompaction } from "../agents/handoff.js";
 import { checkedSeed, completedBranchPrefix, snippetTask } from "../agents/fork-seed.js";
 import { readAgentLineage } from "../agents/child-env.js";
@@ -389,6 +389,16 @@ const nullModelSpelling = (args: Record<string, unknown>): boolean =>
  * here and after preparation deletes a null optional field, which would turn
  * the lookup into the full list, so the schema check cannot be relied on.
  */
+/** True when a null argument is timeoutMs or a spelling the normalizer repairs to timeoutMs. */
+const nullTimeoutSpelling = (
+  actionName: "wait" | "join",
+  args: Record<string, unknown>,
+): boolean =>
+  Object.entries(args).some(
+    ([key, value]) =>
+      value === null && "timeoutMs" in normalizeAgentsArgs(actionName, { [key]: 1 }),
+  );
+
 const refuseInvalidModelsModel = (
   args: Record<string, unknown>,
   prepared: Record<string, unknown>,
@@ -597,6 +607,15 @@ export class AgentsProvider implements FabricProvider {
   ): Record<string, unknown> {
     const prepared = normalizeAgentsArgs(actionName, args);
     if (actionName === "models") refuseInvalidModelsModel(args, prepared);
+    if (
+      (actionName === "wait" || actionName === "join") &&
+      prepared.timeoutMs === undefined &&
+      nullTimeoutSpelling(actionName, args)
+    ) {
+      throw new FabricTraceSafeError(
+        `Invalid agents.wait timeoutMs: expected an integer from 1 to ${MAX_AGENT_WAIT_TIMEOUT_MS}`,
+      );
+    }
     return prepared;
   }
 

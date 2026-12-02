@@ -46,6 +46,7 @@ vi.mock("../src/agents/transports/process-utils.js", async (importOriginal) => {
 const { DEFAULT_FABRIC_CONFIG, normalizeFabricConfig } = await import("../src/config.js");
 const { removeWorktree } = await import("../src/agents/clone-first-worktree.js");
 const { WorktreeManager } = await import("../src/agents/worktree-manager.js");
+const { normalizeDockerMountPaths } = await import("../src/agents/worktree-mount-guard.js");
 const { AgentManager } = await import("../src/agents/manager.js");
 
 const ID = "aaaaaaaa111122223333444455556666";
@@ -585,5 +586,38 @@ describe("automatic settled-worktree cleanup policy", () => {
     expect(fs.existsSync(result.worktree!)).toBe(false);
     expect(worktreeCount(repo)).toBe(1);
     expect(fabricBranches(repo)).toBe("");
+  });
+
+  it("normalizes Docker Desktop VM and Windows extended-length mount source paths", () => {
+    expect(normalizeDockerMountPaths("/run/desktop/mnt/host/c/Users/dev/repo", "win32")).toContain(
+      "C:\\Users\\dev\\repo",
+    );
+    expect(normalizeDockerMountPaths("/host_mnt/d/work/tree", "win32")).toContain(
+      "D:\\work\\tree",
+    );
+    expect(normalizeDockerMountPaths("\\\\?\\C:\\Users\\dev\\repo", "win32")).toContain(
+      "C:\\Users\\dev\\repo",
+    );
+    expect(normalizeDockerMountPaths("/host_mnt/Users/dev/repo", "darwin")).toContain(
+      "/Users/dev/repo",
+    );
+    expect(normalizeDockerMountPaths("/run/desktop/mnt/host/c/Users/dev/repo", "linux")).toContain(
+      "/mnt/c/Users/dev/repo",
+    );
+  });
+
+  it("memoizes the Docker mount probe to at most one call across multiple clean worktrees on close()", async () => {
+    const repo = initRepository();
+    const probe = vi.fn(async () => [] as readonly string[]);
+    const manager = createAgentManager(repo, { cleanup: "on-close" }, probe);
+
+    await manager.run({ task: "CLEAN_RUN", name: "clean-a", worktree: true, transport: "process" });
+    await manager.run({ task: "CLEAN_RUN", name: "clean-b", worktree: true, transport: "process" });
+    await manager.run({ task: "CLEAN_RUN", name: "clean-c", worktree: true, transport: "process" });
+
+    expect(probe).toHaveBeenCalledTimes(0);
+    await manager.close();
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(worktreeCount(repo)).toBe(1);
   });
 });

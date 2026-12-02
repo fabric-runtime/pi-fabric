@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
-import { closeScratch, createScratch } from "./storage/scratch.js";
 import path from "node:path";
+import { closeScratch, createScratch } from "./storage/scratch.js";
+import { safeSliceEnd, safeSliceStart } from "./util.js";
 
 export const MAX_FAILURE_MODEL_OUTPUT_CHARS = 20_000;
 const FORMAT_SUFFIX_RESERVE_CHARS = 256;
@@ -16,10 +17,8 @@ export const modelOutputBudget = (
 /** Reserve room for the truncation marker so hoisted sections fit without a second middle cut. */
 export const outputFormatBudget = (maxChars: number, reservedChars = 0): number => {
   const available = maxChars - reservedChars - FORMAT_SUFFIX_RESERVE_CHARS;
-  if (available > FORMAT_SUFFIX_RESERVE_CHARS) return available;
-  return maxChars > FORMAT_SUFFIX_RESERVE_CHARS * 2
-    ? maxChars - FORMAT_SUFFIX_RESERVE_CHARS
-    : maxChars;
+  if (available > 0) return available;
+  return Math.max(0, maxChars - FORMAT_SUFFIX_RESERVE_CHARS);
 };
 
 export interface BoundedModelOutput {
@@ -50,6 +49,7 @@ interface FittedBody {
 }
 
 const fitBody = (visible: string, bodyBudget: number): FittedBody | undefined => {
+  if (!Number.isFinite(bodyBudget) || visible.length === 0) return undefined;
   const limit = Math.floor(bodyBudget);
   if (limit <= 0) return undefined;
   if (visible.length <= limit) {
@@ -65,11 +65,24 @@ const fitBody = (visible: string, bodyBudget: number): FittedBody | undefined =>
   }
   const available = limit - marker.length;
   if (available <= 0) return undefined;
-  const head = Math.ceil(available / 2);
-  const tail = Math.floor(available / 2);
+  let headEnd = safeSliceEnd(visible, Math.ceil(available / 2));
+  let tailStart = safeSliceStart(visible, visible.length - Math.floor(available / 2));
+  if (headEnd > tailStart) tailStart = headEnd;
+  let kept = headEnd + (visible.length - tailStart);
+  omitted = visible.length - kept;
+  marker = `\n\n... ${omitted} characters omitted by Pi Fabric ...\n\n`;
+  while (kept + marker.length > limit) {
+    if (headEnd > 0) headEnd = safeSliceEnd(visible, headEnd - 1);
+    else if (tailStart < visible.length) tailStart = safeSliceStart(visible, tailStart + 1);
+    else return undefined;
+    kept = headEnd + (visible.length - tailStart);
+    omitted = visible.length - kept;
+    marker = `\n\n... ${omitted} characters omitted by Pi Fabric ...\n\n`;
+  }
+  if (kept <= 0) return undefined;
   return {
-    text: `${visible.slice(0, head)}${marker}${visible.slice(visible.length - tail)}`,
-    keptChars: available,
+    text: `${visible.slice(0, headEnd)}${marker}${visible.slice(tailStart)}`,
+    keptChars: kept,
   };
 };
 
@@ -96,7 +109,8 @@ export const boundModelOutput = async (
   fullOutput = visible,
   writeArtifact: ArtifactWriter = writeOutputArtifact,
 ): Promise<BoundedModelOutput> => {
-  if (visible.length <= maxChars && fullOutput.length <= maxChars) {
+  const limit = Math.max(1, Number.isFinite(maxChars) ? Math.floor(maxChars) : 1);
+  if (visible.length <= limit && fullOutput.length <= limit) {
     return { text: visible, originalChars: fullOutput.length, omittedChars: 0 };
   }
 
@@ -109,7 +123,6 @@ export const boundModelOutput = async (
   }
 
   const originalChars = fullOutput.length;
-  const limit = Math.max(1, Math.floor(maxChars));
   // Reserve the widest possible marker (shown and omitted bounded by originalChars)
   // so body + separator + marker is guaranteed to fit without oscillating on digit counts.
   const maxMarkerLength = formatTruncationMarker(
@@ -165,7 +178,9 @@ export const boundModelOutput = async (
     if (compactMarker.length <= limit) {
       text = compactMarker;
     } else {
-      text = artifactPath ? compactMarker.slice(-limit) : compactMarker.slice(0, limit);
+      text = artifactPath
+        ? compactMarker.slice(safeSliceStart(compactMarker, compactMarker.length - limit))
+        : compactMarker.slice(0, safeSliceEnd(compactMarker, limit));
     }
   }
   return {
