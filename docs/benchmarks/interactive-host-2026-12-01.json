@@ -1,0 +1,132 @@
+{
+  "meta": {
+    "node": "v22.23.3",
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 8,
+    "totalSystemMemGiB": 15.64,
+    "timestamp": "2026-12-01T21:39:39.177Z"
+  },
+  "axis1_multiWindowInteractive": {
+    "hostBootMs": 4.07,
+    "hostIdleRssMiB": 140.2,
+    "sharedModelRuntimesAtPeak": 1,
+    "proxyClientImportMs": 25.07,
+    "proxyClientRssMiB": 47.6,
+    "firstWindowAttachMs": 242.91,
+    "warmWindowAttachMs": {
+      "p50": 143.13,
+      "p95": 191.06,
+      "max": 191.06
+    },
+    "milestones": [
+      {
+        "windows": 1,
+        "hostRssMiB": 149.3,
+        "hostHeapUsedMiB": 43.1,
+        "incrementalRssMiB": 9.1,
+        "avgIncrementalPerWindowMiB": 9.1,
+        "lastAttachMs": 242.91
+      },
+      {
+        "windows": 5,
+        "hostRssMiB": 162.6,
+        "hostHeapUsedMiB": 50.8,
+        "incrementalRssMiB": 22.4,
+        "avgIncrementalPerWindowMiB": 4.48,
+        "lastAttachMs": 148.46
+      },
+      {
+        "windows": 10,
+        "hostRssMiB": 169.2,
+        "hostHeapUsedMiB": 54.4,
+        "incrementalRssMiB": 29,
+        "avgIncrementalPerWindowMiB": 2.9,
+        "lastAttachMs": 141.75
+      },
+      {
+        "windows": 20,
+        "hostRssMiB": 181.9,
+        "hostHeapUsedMiB": 59.1,
+        "incrementalRssMiB": 41.7,
+        "avgIncrementalPerWindowMiB": 2.09,
+        "lastAttachMs": 141.11
+      }
+    ],
+    "peakHostAtMaxWindows": {
+      "windows": 20,
+      "hostRssMiB": 181.9,
+      "hostHeapUsedMiB": 59.1,
+      "totalWithThinClientsMiB": 1133.9
+    },
+    "afterClosingWindowsToOne": {
+      "hostRssMiB": 181.9,
+      "hostHeapUsedMiB": 51.9
+    },
+    "isolatedStandaloneBaseline": {
+      "measuredWindows": 6,
+      "totalRssMiB": 1131.5,
+      "avgRssPerWindowMiB": 188.6,
+      "projected10WindowsRssMiB": 1885.8,
+      "projected20WindowsRssMiB": 3771.6,
+      "bootMs": {
+        "p50": 448.69,
+        "p95": 458.65,
+        "max": 458.65
+      }
+    },
+    "comparison": {
+      "total10WindowsSharedVsIsolatedMiB": {
+        "sharedHostPlus10Proxies": 645.2,
+        "isolated10Processes": 1885.8,
+        "memoryReductionFactor": 2.92
+      },
+      "total20WindowsSharedVsIsolatedMiB": {
+        "sharedHostPlus20Proxies": 1133.9,
+        "isolated20Processes": 3771.6,
+        "memoryReductionFactor": 3.33
+      },
+      "warmWindowSpeedupFactor": 3.13
+    }
+  },
+  "axis2_twoThousandAgentsWithHostedUi": {
+    "agentCount": 2000,
+    "shards": 8,
+    "concurrency": 64,
+    "daemonBootMs": 16.28,
+    "createTotalMs": 1861.59,
+    "createPerSec": 1074.35,
+    "createLatencyMs": {
+      "p50": 48.8,
+      "p95": 114.18,
+      "p99": 122.52
+    },
+    "turnsTotalMs": 5598.15,
+    "turnsPerSec": 357.26,
+    "turnLatencyMs": {
+      "p50": 131.97,
+      "p95": 1057.62,
+      "p99": 1298.74
+    },
+    "peakCombinedRssMiB": 242.7,
+    "postEvictionCombinedRssMiB": 242.8,
+    "peakDaemonReportedRssMiB": 242.7,
+    "postEvictionDaemonReportedRssMiB": 242.8,
+    "sqliteWalDiskMiB": 53.3,
+    "uiAt2kAgents": {
+      "agentsInSnapshot": 2000,
+      "snapshotColdMs": 18.79,
+      "snapshotWarmP50Ms": 1.58,
+      "widgetRenderMs": {
+        "p50": 0,
+        "p95": 0.04,
+        "max": 5.71
+      },
+      "socketTerminalKeystrokeMs": {
+        "p50": 0.26,
+        "p95": 0.99,
+        "p99": 2.52
+      }
+    }
+  }
+}

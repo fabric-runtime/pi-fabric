@@ -174,10 +174,10 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
 
   if (sub === "stop") {
     const client = await FabricDaemonClient.connectExisting(pathOpts);
-    const uiHostClient = await InteractiveHostClient.connectExisting(
+    const uiHostClients = await InteractiveHostClient.connectAllExisting(
       opts.agentDir ? { agentDir: opts.agentDir } : {},
     );
-    const wasRunning = Boolean(client || uiHostClient);
+    const wasRunning = Boolean(client || uiHostClients.length > 0);
     if (client) {
       try {
         await client.shutdown();
@@ -187,18 +187,20 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         client.close();
       }
     }
-    if (uiHostClient) {
-      try {
-        await uiHostClient.shutdownHost();
-      } catch {
-        // Socket may close as server exits.
-      } finally {
-        uiHostClient.close();
-      }
-    }
+    await Promise.allSettled(
+      uiHostClients.map(async (uiHostClient) => {
+        try {
+          await uiHostClient.shutdownHost();
+        } catch {
+          // Socket may close as server exits.
+        } finally {
+          uiHostClient.close();
+        }
+      }),
+    );
     if (opts.json) {
       process.stdout.write(
-        `${JSON.stringify({ stopped: true, wasRunning, daemonWasRunning: Boolean(client), interactiveHostWasRunning: Boolean(uiHostClient) })}\n`,
+        `${JSON.stringify({ stopped: true, wasRunning, daemonWasRunning: Boolean(client), interactiveHostWasRunning: uiHostClients.length > 0, interactiveHostShardsStopped: uiHostClients.length })}\n`,
       );
     } else if (!wasRunning) {
       process.stdout.write("pi-fabric daemon is not running.\n");
@@ -211,31 +213,55 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
   if (sub === "status") {
     const paths = resolveDaemonPaths(pathOpts);
     const client = await FabricDaemonClient.connectExisting(pathOpts);
-    const uiHostClient = await InteractiveHostClient.connectExisting(
+    const uiHostClients = await InteractiveHostClient.connectAllExisting(
       opts.agentDir ? { agentDir: opts.agentDir } : {},
     );
-    let uiHostStatus: InteractiveHostStatusSnapshot | undefined;
-    if (uiHostClient) {
+    const uiHostStatuses: InteractiveHostStatusSnapshot[] = [];
+    for (const uiHostClient of uiHostClients) {
       try {
-        uiHostStatus = await uiHostClient.status();
+        uiHostStatuses.push(await uiHostClient.status());
       } catch {
         // Ignore transient status failure.
       } finally {
         uiHostClient.close();
       }
     }
+    const uiHostStatus = uiHostStatuses[0];
+    const formatUiHostLines = (): string[] => {
+      if (uiHostStatuses.length === 0) return [];
+      const totalActive = uiHostStatuses.reduce((sum, s) => sum + s.activeWindows, 0);
+      const totalDetached = uiHostStatuses.reduce((sum, s) => sum + s.detachedWindows, 0);
+      const totalRss = uiHostStatuses.reduce((sum, s) => sum + s.rssBytes, 0);
+      const totalHeap = uiHostStatuses.reduce((sum, s) => sum + s.heapUsedBytes, 0);
+      if (uiHostStatuses.length === 1 && uiHostStatus) {
+        return [
+          `pi-fabric interactive UI host`,
+          `  PID:            ${uiHostStatus.pid}`,
+          `  Uptime:         ${formatDuration(uiHostStatus.uptimeMs)}`,
+          `  Socket:         ${uiHostStatus.socketPath}`,
+          `  Windows:        ${uiHostStatus.activeWindows} attached / ${uiHostStatus.detachedWindows} detached`,
+          `  RSS:            ${formatBytes(uiHostStatus.rssBytes)} (heap ${formatBytes(uiHostStatus.heapUsedBytes)})`,
+        ];
+      }
+      return [
+        `pi-fabric interactive UI host (${uiHostStatuses.length} shards)`,
+        `  Windows:        ${totalActive} attached / ${totalDetached} detached`,
+        `  Total RSS:      ${formatBytes(totalRss)} (heap ${formatBytes(totalHeap)})`,
+        ...uiHostStatuses.map(
+          (s) =>
+            `    ui-shard-${s.shardIndex}: pid=${s.pid} windows=${s.activeWindows}/${s.maxWindows} rss=${formatBytes(s.rssBytes)} heap=${formatBytes(s.heapUsedBytes)}`,
+        ),
+      ];
+    };
     if (!client) {
       if (opts.json) {
         process.stdout.write(
-          `${JSON.stringify({ running: false, socketPath: paths.socketPath, stateDir: paths.stateDir, buildHash: paths.buildHash, ...(uiHostStatus ? { interactiveHost: uiHostStatus } : {}) }, null, 2)}\n`,
+          `${JSON.stringify({ running: false, socketPath: paths.socketPath, stateDir: paths.stateDir, buildHash: paths.buildHash, ...(uiHostStatus ? { interactiveHost: uiHostStatus, interactiveHosts: uiHostStatuses } : {}) }, null, 2)}\n`,
         );
       } else {
         process.stdout.write(`pi-fabric daemon is not running (socket: ${paths.socketPath})\n`);
-        if (uiHostStatus) {
-          process.stdout.write(
-            `pi-fabric interactive UI host\n  PID:            ${uiHostStatus.pid}\n  Uptime:         ${formatDuration(uiHostStatus.uptimeMs)}\n  Socket:         ${uiHostStatus.socketPath}\n  Windows:        ${uiHostStatus.activeWindows} attached / ${uiHostStatus.detachedWindows} detached\n  RSS:            ${formatBytes(uiHostStatus.rssBytes)} (heap ${formatBytes(uiHostStatus.heapUsedBytes)})\n`,
-          );
-        }
+        const uiLines = formatUiHostLines();
+        if (uiLines.length > 0) process.stdout.write(`${uiLines.join("\n")}\n`);
       }
       return 0;
     }
@@ -243,7 +269,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       const status = await client.status();
       if (opts.json) {
         process.stdout.write(
-          `${JSON.stringify({ running: true, ...status, ...(uiHostStatus ? { interactiveHost: uiHostStatus } : {}) }, null, 2)}\n`,
+          `${JSON.stringify({ running: true, ...status, ...(uiHostStatus ? { interactiveHost: uiHostStatus, interactiveHosts: uiHostStatuses } : {}) }, null, 2)}\n`,
         );
         return 0;
       }
@@ -264,16 +290,9 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
           `    shard-${shard.shardId}: pid=${shard.pid}${shard.inProcess ? " (in-process)" : ""} rss=${formatBytes(shard.rssBytes)} heap=${formatBytes(shard.heapUsedBytes)} convs=${shard.activeConversations}/${shard.totalConversations}`,
         );
       }
-      if (uiHostStatus) {
-        lines.push(
-          ``,
-          `pi-fabric interactive UI host`,
-          `  PID:            ${uiHostStatus.pid}`,
-          `  Uptime:         ${formatDuration(uiHostStatus.uptimeMs)}`,
-          `  Socket:         ${uiHostStatus.socketPath}`,
-          `  Windows:        ${uiHostStatus.activeWindows} attached / ${uiHostStatus.detachedWindows} detached`,
-          `  RSS:            ${formatBytes(uiHostStatus.rssBytes)} (heap ${formatBytes(uiHostStatus.heapUsedBytes)})`,
-        );
+      const uiLines = formatUiHostLines();
+      if (uiLines.length > 0) {
+        lines.push(``, ...uiLines);
       }
       process.stdout.write(`${lines.join("\n")}\n`);
       return 0;

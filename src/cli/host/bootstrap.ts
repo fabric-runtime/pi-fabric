@@ -28,6 +28,9 @@ try {
     const agentDir = parseArg(argv, "--agent-dir");
     const runtimeDir = parseArg(argv, "--runtime-dir");
     const buildHash = parseArg(argv, "--build-hash");
+    const shardIndexRaw = parseArg(argv, "--shard-index");
+    const maxShardsRaw = parseArg(argv, "--max-shards");
+    const maxWindowsRaw = parseArg(argv, "--max-windows");
     const idleExitRaw = parseArg(argv, "--idle-exit-ms");
 
     const { InteractiveHostServer } = await import("./server.js");
@@ -35,6 +38,9 @@ try {
       ...(agentDir ? { agentDir } : {}),
       ...(runtimeDir ? { runtimeDir } : {}),
       ...(buildHash ? { buildHash } : {}),
+      ...(shardIndexRaw !== undefined ? { shardIndex: Number.parseInt(shardIndexRaw, 10) } : {}),
+      ...(maxShardsRaw !== undefined ? { maxShards: Number.parseInt(maxShardsRaw, 10) } : {}),
+      ...(maxWindowsRaw !== undefined ? { maxWindows: Number.parseInt(maxWindowsRaw, 10) } : {}),
       ...(idleExitRaw !== undefined ? { idleExitMs: Number.parseInt(idleExitRaw, 10) } : {}),
     });
 

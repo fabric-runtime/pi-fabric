@@ -343,6 +343,14 @@ const cliEntry = join(dist, "cli/index.js");
 if (!readFileSync(cliEntry, "utf8").startsWith("#!/usr/bin/env node\n")) {
   throw new Error("pi-fabric CLI entry lost its node shebang");
 }
+const posixLauncher = join(dist, "cli/pi-fabric");
+if (!existsSync(posixLauncher) || !readFileSync(posixLauncher, "utf8").startsWith("#!/bin/sh\n")) {
+  throw new Error("pi-fabric POSIX launcher missing or lost its /bin/sh shebang");
+}
+const buildHashStamp = join(dist, "cli/host/build-hash.txt");
+if (!existsSync(buildHashStamp) || !/^[0-9a-f]{12}$/.test(readFileSync(buildHashStamp, "utf8").trim())) {
+  throw new Error("pi-fabric interactive host build-hash.txt missing or invalid");
+}
 for (const file of [
   ...staticClosure([cliEntry]),
   ...staticClosure([join(dist, "cli/mesh.js")]),

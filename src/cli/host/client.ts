@@ -17,7 +17,10 @@ import {
   INTERACTIVE_HOST_ENV_IDLE_MS,
   INTERACTIVE_HOST_ENV_SHARED,
   INTERACTIVE_HOST_PROTOCOL_VERSION,
+  parseWindowShardIndex,
   resolveInteractiveHostBootstrap,
+  resolveInteractiveHostMaxShards,
+  resolveInteractiveHostMaxWindows,
   resolveInteractiveHostPaths,
   type ClientToHostMessage,
   type HostToClientMessage,
@@ -46,6 +49,9 @@ export interface InteractiveHostClientOptions {
   agentDir?: string;
   runtimeDir?: string;
   buildHash?: string;
+  shardIndex?: number;
+  maxShards?: number;
+  maxWindows?: number;
   idleExitMs?: number;
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
@@ -261,6 +267,7 @@ export class InteractiveHostClient {
       ...(options.agentDir ? { agentDir: options.agentDir } : {}),
       ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
       ...(options.buildHash ? { buildHash: options.buildHash } : {}),
+      ...(options.shardIndex !== undefined ? { shardIndex: options.shardIndex } : {}),
     });
     const owner = readLiveInteractiveHostOwner(paths);
     if (!owner) return undefined;
@@ -275,25 +282,62 @@ export class InteractiveHostClient {
     }
   }
 
+  static async connectAllExisting(options: InteractiveHostClientOptions = {}): Promise<InteractiveHostClient[]> {
+    const maxShards = resolveInteractiveHostMaxShards(options.maxShards);
+    const results: InteractiveHostClient[] = [];
+    for (let shardIndex = 0; shardIndex < maxShards; shardIndex++) {
+      const client = await InteractiveHostClient.connectExisting({ ...options, shardIndex });
+      if (client) results.push(client);
+    }
+    return results;
+  }
+
+  /**
+   * Select the lowest-index live shard that still has capacity, or the first
+   * unstarted shard if all live shards are full, falling back to the last shard.
+   */
+  static selectShardIndex(options: InteractiveHostClientOptions = {}): number {
+    if (options.shardIndex !== undefined) return options.shardIndex;
+    const maxShards = resolveInteractiveHostMaxShards(options.maxShards);
+    const defaultMaxWindows = resolveInteractiveHostMaxWindows(options.maxWindows);
+    for (let shardIndex = 0; shardIndex < maxShards; shardIndex++) {
+      const paths = resolveInteractiveHostPaths({
+        ...(options.agentDir ? { agentDir: options.agentDir } : {}),
+        ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
+        ...(options.buildHash ? { buildHash: options.buildHash } : {}),
+        shardIndex,
+      });
+      const owner = readLiveInteractiveHostOwner(paths);
+      if (!owner) return shardIndex;
+      const cap = owner.maxWindows ?? defaultMaxWindows;
+      const load = owner.activeWindows ?? 0;
+      if (load < cap || shardIndex === maxShards - 1) return shardIndex;
+    }
+    return 0;
+  }
+
   static async ensureConnected(options: InteractiveHostClientOptions = {}): Promise<InteractiveHostClient> {
-    const existing = await InteractiveHostClient.connectExisting(options);
+    const targetShard = options.shardIndex ?? InteractiveHostClient.selectShardIndex(options);
+    const resolvedOptions: InteractiveHostClientOptions = { ...options, shardIndex: targetShard };
+    const existing = await InteractiveHostClient.connectExisting(resolvedOptions);
     if (existing) return existing;
 
     const paths = resolveInteractiveHostPaths({
-      ...(options.agentDir ? { agentDir: options.agentDir } : {}),
-      ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
-      ...(options.buildHash ? { buildHash: options.buildHash } : {}),
+      ...(resolvedOptions.agentDir ? { agentDir: resolvedOptions.agentDir } : {}),
+      ...(resolvedOptions.runtimeDir ? { runtimeDir: resolvedOptions.runtimeDir } : {}),
+      ...(resolvedOptions.buildHash ? { buildHash: resolvedOptions.buildHash } : {}),
+      shardIndex: targetShard,
     });
     fs.mkdirSync(paths.runtimeDir, { recursive: true, mode: 0o700 });
 
-    const timeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    const timeoutMs = resolvedOptions.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     const deadline = Date.now() + timeoutMs;
     const lockToken = `ui-host-${process.pid}-${Date.now()}`;
     let launched = false;
     let spawnedExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
 
     while (Date.now() < deadline) {
-      const ready = await InteractiveHostClient.connectExisting(options);
+      const ready = await InteractiveHostClient.connectExisting(resolvedOptions);
       if (ready) return ready;
 
       if (spawnedExit) {
@@ -304,7 +348,7 @@ export class InteractiveHostClient {
         reapStaleShortLock(paths.lockPath, { staleMs: 15_000 });
         if (tryAcquireShortLock(paths.lockPath, formatShortLockOwner(lockToken))) {
           try {
-            const recheck = await InteractiveHostClient.connectExisting(options);
+            const recheck = await InteractiveHostClient.connectExisting(resolvedOptions);
             if (recheck) return recheck;
 
             const bootstrapEntry = resolveInteractiveHostBootstrap(import.meta.url);
@@ -315,12 +359,24 @@ export class InteractiveHostClient {
               "--agent-dir",
               paths.agentDir,
               "--runtime-dir",
-              paths.runtimeDir,
+              resolvedOptions.runtimeDir ?? resolveInteractiveHostPaths({
+                ...(resolvedOptions.agentDir ? { agentDir: resolvedOptions.agentDir } : {}),
+                ...(resolvedOptions.buildHash ? { buildHash: resolvedOptions.buildHash } : {}),
+                shardIndex: 0,
+              }).runtimeDir,
               "--build-hash",
               paths.buildHash,
+              "--shard-index",
+              String(targetShard),
             ];
-            if (options.idleExitMs !== undefined) {
-              spawnArgs.push("--idle-exit-ms", String(options.idleExitMs));
+            if (resolvedOptions.maxShards !== undefined) {
+              spawnArgs.push("--max-shards", String(resolvedOptions.maxShards));
+            }
+            if (resolvedOptions.maxWindows !== undefined) {
+              spawnArgs.push("--max-windows", String(resolvedOptions.maxWindows));
+            }
+            if (resolvedOptions.idleExitMs !== undefined) {
+              spawnArgs.push("--idle-exit-ms", String(resolvedOptions.idleExitMs));
             }
 
             const logFd = fs.openSync(paths.logPath, "a", 0o600);
@@ -333,8 +389,8 @@ export class InteractiveHostClient {
                   ...process.env,
                   // Detached host stdout is a log file, not a TTY; keep full ANSI color output for SocketTerminal clients.
                   FORCE_COLOR: "3",
-                  ...(options.idleExitMs !== undefined
-                    ? { [INTERACTIVE_HOST_ENV_IDLE_MS]: String(options.idleExitMs) }
+                  ...(resolvedOptions.idleExitMs !== undefined
+                    ? { [INTERACTIVE_HOST_ENV_IDLE_MS]: String(resolvedOptions.idleExitMs) }
                     : {}),
                 },
               });
@@ -350,7 +406,7 @@ export class InteractiveHostClient {
             // Hold start.lock until the spawned daemon is ready (or exits) so
             // simultaneous window launches never race to spawn a second host.
             while (Date.now() < deadline) {
-              const spawnedReady = await InteractiveHostClient.connectExisting(options);
+              const spawnedReady = await InteractiveHostClient.connectExisting(resolvedOptions);
               if (spawnedReady) return spawnedReady;
               if (spawnedExit) break;
               await delay(40);
@@ -363,7 +419,7 @@ export class InteractiveHostClient {
       await delay(40);
     }
 
-    const lateReady = await InteractiveHostClient.connectExisting(options);
+    const lateReady = await InteractiveHostClient.connectExisting(resolvedOptions);
     if (lateReady) return lateReady;
 
     let logTail = "";
@@ -564,11 +620,18 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
   }
 
   const { agentDir, attachWindowId } = extractClientRoutingFlags(rawArgv);
+  const pinnedShard = parseWindowShardIndex(attachWindowId);
+  const maxRedirects = resolveInteractiveHostMaxShards();
+  let targetShard = pinnedShard;
   let client: InteractiveHostClient;
-  try {
-    client = await InteractiveHostClient.ensureConnected({
+  const connectTarget = async (shardOverride?: number): Promise<InteractiveHostClient> =>
+    InteractiveHostClient.ensureConnected({
       ...(agentDir ? { agentDir } : {}),
+      ...(shardOverride !== undefined ? { shardIndex: shardOverride } : {}),
     });
+
+  try {
+    client = await connectTarget(targetShard);
   } catch (error) {
     // Graceful fallback: never block the user from opening Pi if a restricted
     // environment prevents Unix socket / detached daemon creation.
@@ -670,114 +733,153 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
     process.on("SIGTERM", onSigterm);
     process.on("SIGHUP", onSighup);
 
-    const unsubscribe = client.onMessage((msg) => {
-      if (msg.type === "output") {
-        process.stdout.write(msg.data);
-        return;
-      }
-      if (msg.type === "raw_mode") {
-        setLocalRawMode(msg.enabled);
-        return;
-      }
-      if (msg.type === "suspend") {
-        setLocalRawMode(false);
-        if (process.platform === "win32") {
-          client.send({
-            type: "resumed",
-            columns: process.stdout.columns || 80,
-            rows: process.stdout.rows || 24,
-          });
-          return;
-        }
-        suspendKeepAlive = setInterval(() => {}, 2 ** 30);
-        ignoreSigint = () => {};
-        process.on("SIGINT", ignoreSigint);
-        process.once("SIGCONT", () => {
-          if (suspendKeepAlive) {
-            clearInterval(suspendKeepAlive);
-            suspendKeepAlive = undefined;
-          }
-          if (ignoreSigint) {
-            process.off("SIGINT", ignoreSigint);
-            ignoreSigint = undefined;
-          }
-          client.send({
-            type: "resumed",
-            columns: process.stdout.columns || Number(process.env.COLUMNS) || 80,
-            rows: process.stdout.rows || Number(process.env.LINES) || 24,
-          });
-        });
-        try {
-          process.kill(0, "SIGTSTP");
-        } catch {
-          if (suspendKeepAlive) {
-            clearInterval(suspendKeepAlive);
-            suspendKeepAlive = undefined;
-          }
-          if (ignoreSigint) {
-            process.off("SIGINT", ignoreSigint);
-            ignoreSigint = undefined;
-          }
-          client.send({
-            type: "resumed",
-            columns: process.stdout.columns || 80,
-            rows: process.stdout.rows || 24,
-          });
-        }
-        return;
-      }
-      if (msg.type === "open_editor") {
-        setLocalRawMode(false);
-        const result = runLocalExternalEditor({
-          ...(msg.command ? { command: msg.command } : {}),
-          content: msg.content,
-          cwd: msg.cwd,
-        });
-        client.send({
-          type: "editor_result",
-          id: msg.id,
-          status: result.status,
-          ...(result.content !== undefined ? { content: result.content } : {}),
-          ...(result.message !== undefined ? { message: result.message } : {}),
-        });
-        return;
-      }
-      if (msg.type === "detached") {
-        finish(0, {
-          detachedBanner: `\x1b[2mDetached interactive window ${msg.windowId} (session ${msg.sessionId}). Reattach with:\x1b[0m\npi-fabric --attach-ui ${msg.windowId}\n`,
-        });
-        return;
-      }
-      if (msg.type === "exit") {
-        finish(msg.code, {
-          ...(msg.stderr ? { stderr: msg.stderr } : {}),
-          ...(msg.resumeCommand ? { resumeCommand: msg.resumeCommand } : {}),
-        });
-        return;
-      }
-      if (msg.type === "error") {
-        finish(1, { stderr: `pi-fabric: ${msg.message}` });
-      }
-    });
+    let redirects = 0;
+    let redirecting = false;
+    let unsubscribe = () => {};
 
-    client.socket.once("close", () => {
-      if (!settled) {
+    const onSocketClose = () => {
+      if (!settled && !redirecting) {
         // Restore terminal cleanly if host exited unexpectedly.
         process.stdout.write("\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h");
         finish(0);
       }
-    });
+    };
 
     const programResumeToken = takeLocalProgramResumeToken();
-    client.send({
-      type: "attach",
-      argv: rawArgv,
-      cwd: process.cwd(),
-      columns: process.stdout.columns || Number(process.env.COLUMNS) || 80,
-      rows: process.stdout.rows || Number(process.env.LINES) || 24,
-      terminalEnv: collectTerminalEnv(),
-      ...(programResumeToken ? { programResumeToken } : {}),
-      ...(attachWindowId ? { windowId: attachWindowId } : {}),
-    });
+    const bindClient = (activeClient: InteractiveHostClient) => {
+      unsubscribe();
+      client = activeClient;
+      unsubscribe = activeClient.onMessage((msg) => {
+        if (msg.type === "redirect") {
+          if (redirects >= maxRedirects) {
+            finish(1, { stderr: "pi-fabric: interactive host redirect limit exceeded" });
+            return;
+          }
+          redirects += 1;
+          redirecting = true;
+          activeClient.socket.off("close", onSocketClose);
+          activeClient.close();
+          targetShard = msg.shardIndex;
+          void connectTarget(targetShard)
+            .then((nextClient) => {
+              redirecting = false;
+              if (settled) {
+                nextClient.close();
+                return;
+              }
+              bindClient(nextClient);
+            })
+            .catch((error: unknown) => {
+              redirecting = false;
+              finish(1, {
+                stderr: `pi-fabric: failed to follow host shard redirect: ${error instanceof Error ? error.message : String(error)}`,
+              });
+            });
+          return;
+        }
+        if (msg.type === "output") {
+          process.stdout.write(msg.data);
+          return;
+        }
+        if (msg.type === "raw_mode") {
+          setLocalRawMode(msg.enabled);
+          return;
+        }
+        if (msg.type === "suspend") {
+          setLocalRawMode(false);
+          if (process.platform === "win32") {
+            client.send({
+              type: "resumed",
+              columns: process.stdout.columns || 80,
+              rows: process.stdout.rows || 24,
+            });
+            return;
+          }
+          suspendKeepAlive = setInterval(() => {}, 2 ** 30);
+          ignoreSigint = () => {};
+          process.on("SIGINT", ignoreSigint);
+          process.once("SIGCONT", () => {
+            if (suspendKeepAlive) {
+              clearInterval(suspendKeepAlive);
+              suspendKeepAlive = undefined;
+            }
+            if (ignoreSigint) {
+              process.off("SIGINT", ignoreSigint);
+              ignoreSigint = undefined;
+            }
+            client.send({
+              type: "resumed",
+              columns: process.stdout.columns || Number(process.env.COLUMNS) || 80,
+              rows: process.stdout.rows || Number(process.env.LINES) || 24,
+            });
+          });
+          try {
+            process.kill(0, "SIGTSTP");
+          } catch {
+            if (suspendKeepAlive) {
+              clearInterval(suspendKeepAlive);
+              suspendKeepAlive = undefined;
+            }
+            if (ignoreSigint) {
+              process.off("SIGINT", ignoreSigint);
+              ignoreSigint = undefined;
+            }
+            client.send({
+              type: "resumed",
+              columns: process.stdout.columns || 80,
+              rows: process.stdout.rows || 24,
+            });
+          }
+          return;
+        }
+        if (msg.type === "open_editor") {
+          setLocalRawMode(false);
+          const result = runLocalExternalEditor({
+            ...(msg.command ? { command: msg.command } : {}),
+            content: msg.content,
+            cwd: msg.cwd,
+          });
+          client.send({
+            type: "editor_result",
+            id: msg.id,
+            status: result.status,
+            ...(result.content !== undefined ? { content: result.content } : {}),
+            ...(result.message !== undefined ? { message: result.message } : {}),
+          });
+          return;
+        }
+        if (msg.type === "detached") {
+          finish(0, {
+            detachedBanner: `\x1b[2mDetached interactive window ${msg.windowId} (session ${msg.sessionId}). Reattach with:\x1b[0m\npi-fabric --attach-ui ${msg.windowId}\n`,
+          });
+          return;
+        }
+        if (msg.type === "exit") {
+          finish(msg.code, {
+            ...(msg.stderr ? { stderr: msg.stderr } : {}),
+            ...(msg.resumeCommand ? { resumeCommand: msg.resumeCommand } : {}),
+          });
+          return;
+        }
+        if (msg.type === "error") {
+          finish(1, { stderr: `pi-fabric: ${msg.message}` });
+        }
+      });
+
+      activeClient.socket.once("close", onSocketClose);
+
+      activeClient.send({
+        type: "attach",
+        argv: rawArgv,
+        cwd: process.cwd(),
+        columns: process.stdout.columns || Number(process.env.COLUMNS) || 80,
+        rows: process.stdout.rows || Number(process.env.LINES) || 24,
+        terminalEnv: collectTerminalEnv(),
+        ...(programResumeToken ? { programResumeToken } : {}),
+        ...(attachWindowId ? { windowId: attachWindowId } : {}),
+      });
+    };
+
+    bindClient(client);
   });
 }

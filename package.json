@@ -5,7 +5,8 @@
   "type": "module",
   "main": "./dist/index.js",
   "bin": {
-    "pi-fabric": "./dist/cli/index.js"
+    "pi-fabric": "./dist/cli/pi-fabric",
+    "pi-fabric-node": "./dist/cli/index.js"
   },
   "types": "./dist/index.d.ts",
   "exports": {
@@ -68,6 +69,7 @@
   },
   "files": [
     "dist/",
+    "native/",
     "skillsets/",
     "docs/",
     "README.md",

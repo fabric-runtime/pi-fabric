@@ -1,0 +1,145 @@
+{
+  "timestamp": "2026-12-02T04:00:18.927Z",
+  "machine": {
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 16,
+    "totalMemGiB": 31.366,
+    "nodeVersion": "v22.23.3"
+  },
+  "config": {
+    "windows": 2000,
+    "shards": 8,
+    "maxWindowsPerShard": 256,
+    "concurrency": 64,
+    "withSession": false,
+    "nativeBinaryPath": "pi-fabric-tty-linux-x64",
+    "nativeBinaryKiB": 56.75
+  },
+  "timing": {
+    "shardBootMs": 477.95,
+    "openAllWallSec": 31.62,
+    "openRateWindowsPerSec": 63.25,
+    "attachLatencyMs": {
+      "p50": 994.49,
+      "p95": 1226.1,
+      "p99": 1277.36
+    },
+    "keystrokeAtFullScaleMs": {
+      "samples": 40,
+      "p50": 0.68,
+      "p95": 3.96,
+      "p99": 4.09
+    },
+    "closeAllWallSec": 0.15
+  },
+  "distribution": [
+    {
+      "shardIndex": 0,
+      "pid": 13958,
+      "activeWindows": 256,
+      "sharedModelRuntimes": 1,
+      "rssMiB": 223.75,
+      "heapUsedMiB": 129.69
+    },
+    {
+      "shardIndex": 1,
+      "pid": 13959,
+      "activeWindows": 256,
+      "sharedModelRuntimes": 1,
+      "rssMiB": 161.14,
+      "heapUsedMiB": 84.92
+    },
+    {
+      "shardIndex": 2,
+      "pid": 13960,
+      "activeWindows": 256,
+      "sharedModelRuntimes": 1,
+      "rssMiB": 227.97,
+      "heapUsedMiB": 121.64
+    },
+    {
+      "shardIndex": 3,
+      "pid": 13966,
+      "activeWindows": 256,
+      "sharedModelRuntimes": 1,
+      "rssMiB": 221.63,
+      "heapUsedMiB": 122.76
+    },
+    {
+      "shardIndex": 4,
+      "pid": 13967,
+      "activeWindows": 256,
+      "sharedModelRuntimes": 1,
+      "rssMiB": 222.59,
+      "heapUsedMiB": 111.21
+    },
+    {
+      "shardIndex": 5,
+      "pid": 13983,
+      "activeWindows": 256,
+      "sharedModelRuntimes": 1,
+      "rssMiB": 207.75,
+      "heapUsedMiB": 98.63
+    },
+    {
+      "shardIndex": 6,
+      "pid": 13984,
+      "activeWindows": 256,
+      "sharedModelRuntimes": 1,
+      "rssMiB": 223,
+      "heapUsedMiB": 124.77
+    },
+    {
+      "shardIndex": 7,
+      "pid": 13990,
+      "activeWindows": 208,
+      "sharedModelRuntimes": 1,
+      "rssMiB": 203.6,
+      "heapUsedMiB": 81.78
+    }
+  ],
+  "memory": {
+    "idleShards": {
+      "totalRssMiB": 1103.02,
+      "totalPssMiB": 759.81
+    },
+    "liveShards": {
+      "totalRssMiB": 1701.92,
+      "totalRssGiB": 1.662,
+      "totalPssMiB": 1340.45,
+      "totalPssGiB": 1.309,
+      "totalPrivateDirtyMiB": 1295.58,
+      "incrementalPssPerWindowMiB": 0.29
+    },
+    "liveNativeClients": {
+      "count": 2000,
+      "totalRssMiB": 307.41,
+      "totalPssMiB": 190.23,
+      "totalPssGiB": 0.186,
+      "totalPrivateDirtyMiB": 190.23,
+      "avgRssPerClientKiB": 157.4,
+      "avgPssPerClientKiB": 97.4,
+      "avgPrivateDirtyPerClientKiB": 97.4
+    },
+    "combined2000Windows": {
+      "totalPssMiB": 1530.68,
+      "totalPssGiB": 1.495,
+      "totalRssMiB": 2009.34,
+      "totalRssGiB": 1.962,
+      "perWindowEffectivePssMiB": 0.77
+    },
+    "comparisonVsNodeProxy": {
+      "nodeClientPssMiB": 12.9,
+      "nodeClientRssMiB": 47.79,
+      "projected2000NodeClientsGiB": 25.188,
+      "projected2000WithNodeProxyGiB": 26.497,
+      "clientRamReductionFactor": 135.59,
+      "totalRamReductionVsNodeProxyFactor": 17.73
+    },
+    "postCloseShards": {
+      "totalRssMiB": 1668.02,
+      "totalPssMiB": 1306.55
+    }
+  }
+}

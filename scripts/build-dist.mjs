@@ -135,6 +135,7 @@ if (main) {
     steps: (outdir) => [
       [process.execPath, tsc, "-p", "tsconfig.build.json", "--emitDeclarationOnly", "--outDir", outdir],
       [process.execPath, "scripts/build.mjs", "--outdir", outdir],
+      [process.execPath, "scripts/build-native-proxy.mjs", "--outdir", outdir],
       [process.execPath, "scripts/assert-build-artifacts.mjs", "--dist", outdir],
     ],
   });

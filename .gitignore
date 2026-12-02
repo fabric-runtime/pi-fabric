@@ -2,6 +2,7 @@ node_modules/
 dist/
 .dist-build-*/
 .dist-old-*/
+.native-cache/
 coverage/
 .pi/fabric-runs/
 .pi/fabric/mesh/

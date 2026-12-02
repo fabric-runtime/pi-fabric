@@ -81,27 +81,44 @@ Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
 
 ## Standalone `pi-fabric` CLI & TUI
 
-Bare interactive `pi-fabric` connects a lightweight zero-SDK raw-TTY proxy
-client to a shared warm **Interactive UI Host Daemon** (`src/cli/host/`). Inside
-that shared daemon, every window runs Pi's native `InteractiveMode` over a
-virtual `SocketTerminal` backed by per-session `pi-durable` SQLite WAL storage
-(`<agentDir>/durable-sessions/`), sharing V8, `@earendil-works/pi-coding-agent`,
-`ModelRuntime`, and the warm Pi extension cache across windows while preserving
-100% of Pi's native UI and every user Pi extension (editor overlays, `/fabric`
-dashboard, thinking traces, `/hide-models`, `/resume`, `Ctrl+Z`, `Ctrl+G`,
-themes, and keybindings). Spawned agents and persistent actors route through the
-shared sharded `pi-durable` daemon. Pass `--isolated` (or
-`PI_FABRIC_SHARED_HOST=0`) to run interactive Pi in-process, or `--compat-pi` to
-delegate directly to non-durable vanilla Pi. Headless modes (`-p`,
-`--mode json|rpc`), `daemon`, `attach`, and `--thin-tui` talk directly over the
-daemon socket without importing `@earendil-works/pi-coding-agent`:
+Bare interactive `pi-fabric` launches a **zero-heap C11 native TTY proxy**
+(`native/pi-fabric-tty.c`, ~41–71 KiB stripped, cross-compiled for `darwin-arm64`,
+`darwin-x64`, `linux-x64`, and `linux-arm64` via `zig cc`) through a 35-line
+POSIX `exec` launcher (`dist/cli/pi-fabric`), so interactive windows keep **zero
+Node.js process** on the client side (~`97.4 KiB` PSS on Linux / ~`1.67 MiB` RSS
+on macOS). The proxy connects over an auto-detected **Binary v2 (`PFU2`)**
+`AF_UNIX` wire protocol to a lazily sharded **Interactive UI Host Daemon** pool
+(`src/cli/host/`, defaulting to 1 warm shard up to 256 windows and spilling
+lazily across up to 8 shards via `REDIRECT`). Inside each UI host shard, every
+window runs Pi's native `InteractiveMode` over a virtual `SocketTerminal` backed
+by per-session `pi-durable` SQLite WAL storage (`<agentDir>/durable-sessions/`),
+sharing V8, `@earendil-works/pi-coding-agent`, `ModelRuntime`, and the warm Pi
+extension cache across windows while preserving 100% of Pi's native UI and every
+user Pi extension (editor overlays, `/fabric` dashboard, thinking traces,
+`/hide-models`, `/resume`, `Ctrl+Z`, `Ctrl+G`, themes, and keybindings).
+
+Spawned agents and persistent actors route through the shared sharded
+`pi-durable` daemon. Non-interactive subcommands (`daemon`, `mesh`, `decisions`,
+`attach`, `-p`, `--mode json|rpc`, `--thin-tui`, `--help`, `-v`, or non-TTY
+stdio) and fallback paths (`--isolated` or `PI_FABRIC_SHARED_HOST=0`, Windows,
+or unsupported architectures) immediately `execvp("node", ...)` into
+`dist/cli/index.js` (`pi-fabric-node` also points directly to `dist/cli/index.js`)
+without importing `@earendil-works/pi-coding-agent` for headless/daemon modes.
+
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `PI_FABRIC_SHARED_HOST` | `1` | Set `0` / `false` to disable the shared UI host and run interactive Pi in-process (`--isolated`). |
+| `PI_FABRIC_UI_HOST_SHARDS` | `8` | Max lazy UI host shards (`1..64`). Shard 0 handles normal usage; shards `1..N-1` boot lazily on overflow. |
+| `PI_FABRIC_UI_HOST_MAX_WINDOWS` | `256` | Soft window capacity per UI host shard before spilling new attaches to the next shard via `REDIRECT`. |
+| `PI_FABRIC_UI_HOST_IDLE_MS` | `600000` | Idle auto-exit delay (ms) after the last window closes (`0` disables). |
+| `PI_FABRIC_UI_HOST_DIR` | auto | Override the base runtime directory (`pf-ui-<uid>-<agentHash>-<buildTag>` under `os.tmpdir()` or `/tmp` to stay under macOS's 104-byte `sun_path` limit). |
 
 ```sh
-# Shared warm interactive Pi host (full native Pi UI + extensions + pi-durable)
+# Shared warm interactive Pi host (native C11 proxy -> Binary v2 -> sharded UI host)
 pi-fabric
 pi-fabric -c                          # continue latest session in cwd
 pi-fabric -r                          # interactive session picker
-pi-fabric --attach-ui <window-id>     # reattach to a detached interactive window
+pi-fabric --attach-ui <window-id>     # reattach to a detached window (s<k>-... routes directly to shard k)
 pi-fabric --isolated                  # force standalone in-process interactive Pi
 pi-fabric auth login                  # Pi CLI commands forward directly
 
@@ -114,7 +131,7 @@ pi-fabric -p "Summarize src/daemon"   # print streaming answer
 pi-fabric --mode json -p "Inspect"    # NDJSON Chord watch + settlement stream
 pi-fabric --mode rpc                  # Pi-compatible JSON-RPC loop over stdio
 
-# Daemon administration
+# Daemon & UI host shard administration
 pi-fabric daemon start
 pi-fabric daemon status [--json]
 pi-fabric daemon ls [--cwd ...] [--kind session|agent|actor] [--json]
@@ -288,3 +305,73 @@ faux provider, `supercomputer` batch `20261130-210034-icpr8l`):
 | **Startup / spawn latency** | **1,145.6 ms** per cold isolated agent | **33.5 ms** daemon boot; **61.8 ms** p50 conv create | **~18× – 34× faster** |
 | **Throughput (2,000 turns)** | **5.74 turns/s** (8-way wave: 1.39 s, p50 1,280.9 ms -> **~348.4 s** / ~5.8 min for 2,000) | **249.6 turns/s** (2,000 turns in **8.01 s**, p50 118.3 ms) | **~43× faster** |
 | **Disk footprint (2,000 agents)** | **~67.0 MiB** (**34.3 KiB / agent** across 2,000 `runs/` dirs) | **60.7 MiB** (**31.1 KiB / agent** across 8 SQLite WAL DBs + index) | Smaller & indexed |
+
+## Interactive UI Host & 2,000-Window Scale Benchmarks
+
+### 1. Multi-window Interactive UI Host vs isolated Pi + 2,000 agents with live TUI (`0.144.0` baseline)
+
+Reproduce with:
+
+```sh
+node --expose-gc scripts/benchmark-interactive-host.mjs --windows 20 --isolated-windows 6 --agents 2000 --shards 8 --concurrency 64
+```
+
+Measured on an 8 vCPU / 15.6 GiB Linux x64 host (Node `v22.23.3`, offline faux
+provider, `supercomputer` batch `20261201-213842-19syuu`, raw artifact in
+[`docs/benchmarks/interactive-host-2026-12-01.json`](./benchmarks/interactive-host-2026-12-01.json)):
+
+| Metric | Isolated Pi `InteractiveMode` | Shared UI Host + pure-Node proxy (`0.144.0`) | Notes |
+| --- | --- | --- | --- |
+| **Warm window attach latency (p50 / p95)** | **448.7 ms** / **458.7 ms** | **143.1 ms** / **191.1 ms** | **3.13× faster** warm attach (`242.9 ms` cold window #1) |
+| **Host RSS (idle -> 1 -> 5 -> 10 -> 20 windows)** | `188.6 MiB` / window (`3,771.6 MiB` for 20) | `140.2 -> 149.3 -> 162.6 -> 169.2 -> 181.9 MiB` | **`+2.09 MiB` / window** incremental on host; **1** shared `ModelRuntime` |
+| **Client RSS per window (pure-Node proxy)** | — | `47.6 MiB` (`25.1 ms` import) | Total for 20 windows: `1,133.9 MiB` (**3.33× less** than isolated) |
+| **2,000 durable agents + live hosted `SocketTerminal` UI** | — | Create: **1.86 s** (`1,074 agents/s`, p50 `48.8 ms`); 2,000 turns: **5.60 s** (`357 turns/s`, p50 `132.0 ms`); Peak RSS: **`242.7 MiB`** (`53.3 MiB` SQLite WAL) | Dashboard snapshot warm p50: **`1.58 ms`**; `FabricWidget` render p95: **`0.04 ms`**; live keystroke latency at 2k agents: **p50 `0.26 ms` / p95 `0.99 ms` / p99 `2.52 ms`** |
+
+### 2. 2,000 Simultaneous Interactive Windows — Native C11 `zig cc` Proxy + 8 UI Host Shards (`0.145.0`)
+
+Replacing the pure-Node proxy client (`47.8 MiB` RSS / `12.9 MiB` PSS each) with
+the zero-heap C11 native binary (`pi-fabric-tty-linux-x64`, `56.8 KiB` static
+musl ELF, `PFU2` Binary v2 framing) and lazily sharding across 8 UI host shards
+(`256 × 7 + 208 = 2,000` live `InteractiveMode` windows, 1 shared `ModelRuntime`
+per shard) collapses 2,000 simultaneous interactive windows from ~`98 GiB` RSS
+(`27.4 GiB` PSS) down to **`1.50–2.35 GiB` total physical RAM**.
+
+Reproduce with:
+
+```sh
+# 2,000 simultaneous live windows (--no-session)
+ulimit -n 65536
+node scripts/benchmark-2000-windows.mjs --windows 2000 --shards 8 --max-windows 256 --concurrency 64
+
+# 2,000 simultaneous live windows with per-session pi-durable SQLite WAL
+node scripts/benchmark-2000-windows.mjs --windows 2000 --shards 8 --max-windows 256 --concurrency 64 --with-session
+```
+
+Measured on a 16 vCPU / 31.4 GiB Linux x64 host (Node `v22.23.3`, Zig `0.14.1`,
+real Linux kernel `/proc/<pid>/smaps_rollup` PSS / Private Dirty and
+`/proc/<pid>/status` VmRSS across all 2,000 client PIDs + all 8 host shard PIDs):
+
+- **`--no-session`** (`supercomputer` batch `20261202-035847-qpqp8r`):
+  [`docs/benchmarks/interactive-2000-windows-2026-12-02.json`](./benchmarks/interactive-2000-windows-2026-12-02.json)
+- **`--with-session` (per-session `pi-durable` SQLite WAL)** (`supercomputer` batch `20261202-040223-bxwjvp`):
+  [`docs/benchmarks/interactive-2000-windows-durable-2026-12-02.json`](./benchmarks/interactive-2000-windows-durable-2026-12-02.json)
+
+| Metric (2,000 simultaneous live windows) | Native C11 proxy (`--no-session`) | Native C11 proxy + per-session SQLite WAL (`--with-session`) | Pure-Node proxy (same 8 shards, projected from measured Node client) | Isolated Pi processes (projected from 6-window baseline) |
+| --- | --- | --- | --- | --- |
+| **Native proxy binary size** | `56.8 KiB` static musl ELF (`230 KiB` all 4 POSIX targets) | `56.8 KiB` static musl ELF | JS (`dist/cli/host/client.js`) | — |
+| **2,000 client processes — total PSS** | **`0.186 GiB`** (`190.2 MiB`) | **`0.186 GiB`** (`190.3 MiB`) | `25.19–25.20 GiB` (`95.6–95.7 GiB` RSS sum) | — |
+| **Avg PSS / Private Dirty per client** | **`97.4 KiB`** (`157.4 KiB` RSS) | **`97.4 KiB`** (`157.4 KiB` RSS) | `12.9 MiB` PSS (`47.8 MiB` RSS) | — |
+| **8 UI host shards — total PSS (RSS)** | **`1.309 GiB`** (`1.662 GiB` RSS; `+0.29 MiB`/win) | **`2.159 GiB`** (`2.523 GiB` RSS; `+0.72 MiB`/win) | `1.31–2.16 GiB` | — |
+| **Grand total physical RAM — PSS (RSS sum)** | **`1.495 GiB`** (`1.962 GiB` RSS) | **`2.345 GiB`** (`2.823 GiB` RSS) | `26.50–27.36 GiB` (`~97.2–98.2 GiB` RSS) | `~368–420+ GiB` |
+| **Effective physical RAM / window (PSS)** | **`0.77 MiB`** | **`1.20 MiB`** | `13.25–13.68 MiB` | `~188.6–210+ MiB` |
+| **Client RAM reduction vs Node proxy** | **`135.6×`** | **`135.6×`** | `1×` | — |
+| **Total RAM reduction vs Node proxy** | **`17.7×`** | **`11.7×`** | `1×` | — |
+| **8-shard boot time** | `478.0 ms` | `530.5 ms` | — | — |
+| **Open & render all 2,000 windows** | `31.62 s` (`63.25 windows/s`) | `52.51 s` (`38.09 windows/s`) | — | — |
+| **Live keystroke -> ANSI frame at 2,000 windows** | **p50 `0.68 ms` / p95 `3.96 ms` / p99 `4.09 ms`** | **p50 `1.25 ms` / p95 `5.00 ms` / p99 `6.17 ms`** | — | — |
+| **Close all 2,000 windows via `SIGTERM`** | `0.15 s` | `1.50 s` | — | — |
+
+On macOS Apple Silicon (live real PTY via `./dist/cli/pi-fabric`), the `exec`-ed
+`pi-fabric-tty-darwin-arm64` (`70.6 KiB`) process measures **`1.67 MiB` RSS**
+(`1,712 KiB`, mostly shared `libSystem`/dyld pages) with zero resident Node
+parent process, vs `47.6 MiB` for the pure-Node proxy.

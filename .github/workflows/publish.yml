@@ -48,6 +48,10 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
       - name: Find versions npm does not have
         id: release
         env:
@@ -86,6 +90,8 @@ jobs:
 
       - name: Pack
         if: steps.release.outputs.mode != 'skip'
+        env:
+          PI_FABRIC_REQUIRE_NATIVE_ALL: "1"
         run: |
           bun run --if-present prepublishOnly
           bun pm pack --destination "$RUNNER_TEMP/pack"
