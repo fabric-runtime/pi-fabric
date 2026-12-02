@@ -95,6 +95,7 @@ const lazy = [
   "runtime/cpython-runtime.js",
   "runtime/monty-runtime.js",
   "runtime/quickjs-runtime.js",
+  "runtime/zero-vm-bypass.js",
   "runtime/exec-journal.js",
   "runtime/type-checker.js",
   "speculation/scanner.js",

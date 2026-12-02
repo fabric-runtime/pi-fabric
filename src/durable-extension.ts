@@ -165,6 +165,26 @@ const loadKernel = (wasmModule: WebAssembly.Module | undefined): Promise<FabricK
   return sharedKernel;
 };
 
+/**
+ * Opportunistically pre-compile the shared QuickJS WASM kernel and warm one
+ * standby execution context (Worker-safe; no Node imports).
+ */
+export function prewarmFabricDurableKernel(
+  options?: { memoryLimitBytes?: number; providerGlobals?: readonly string[] },
+): void {
+  void loadKernel(undefined)
+    .then((kernel) => {
+      (kernel as { prewarm?(opts?: Record<string, unknown>): void }).prewarm?.({
+        codemodeProfile: "native",
+        nativeToolsEnabled: true,
+        nativeStoreEnabled: false,
+        memoryLimitBytes: options?.memoryLimitBytes ?? FABRIC_DURABLE_DEFAULTS.memoryLimitBytes,
+        ...(options?.providerGlobals ? { providerGlobals: options.providerGlobals } : {}),
+      });
+    })
+    .catch(() => undefined);
+}
+
 /** The text of a schema-less tool's collapsed output: a string, or the text items of an array. */
 const textOf = (value: JsonObject[string] | undefined): string => {
   if (typeof value === "string") return value;

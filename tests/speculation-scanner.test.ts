@@ -78,10 +78,50 @@ describe("LiteralCallScanner", () => {
     expect(scanner.push(code)).toEqual([]);
   });
 
-  it("skips positional/multi-argument calls (normalization lives on the guest bridge)", () => {
+  it("normalizes positional pi.* shorthands and (primary, options) pairs", () => {
     const scanner = new LiteralCallScanner();
-    expect(scanner.push('pi.grep("TODO", "src");')).toEqual([]);
-    expect(scanner.push('pi.ls("src");')).toEqual([]);
+    expect(scanner.push('pi.read("src/index.ts");')).toEqual([
+      { ref: "pi.read", args: { path: "src/index.ts" } },
+    ]);
+    expect(
+      scanner.push('pi.read("src/index.ts");\npi.read("b.ts", { offset: 10, limit: 5 });'),
+    ).toEqual([{ ref: "pi.read", args: { path: "b.ts", offset: 10, limit: 5 } }]);
+    expect(
+      scanner.push(
+        'pi.read("src/index.ts");\npi.read("b.ts", { offset: 10, limit: 5 });\npi.grep("TODO", "src");\npi.ls("src");\npi.find("*.ts", "src", 25);\npi.bash("git status --porcelain");',
+      ),
+    ).toEqual([
+      { ref: "pi.grep", args: { pattern: "TODO", path: "src" } },
+      { ref: "pi.ls", args: { path: "src" } },
+      { ref: "pi.find", args: { pattern: "*.ts", path: "src", limit: 25 } },
+      { ref: "pi.bash", args: { command: "git status --porcelain" } },
+    ]);
+    // Unsupported positional signatures and non-pi namespaces stay unemitted.
+    expect(new LiteralCallScanner().push('pi.read("a.ts", 10, 20);')).toEqual([]);
+    expect(new LiteralCallScanner().push('memory.recall("speculation");')).toEqual([]);
+  });
+
+  it("folds top-level const literals and template expressions (Case-2)", () => {
+    const scanner = new LiteralCallScanner();
+    const found = scanner.push(`
+      const dir = "src";
+      const file = \`\${dir}/index.ts\`;
+      const other = dir + "/config.ts";
+      await Promise.all([pi.read(file), pi.read({ path: other })]);
+    `);
+    expect(found).toEqual([
+      { ref: "pi.read", args: { path: "src/index.ts" } },
+      { ref: "pi.read", args: { path: "src/config.ts" } },
+    ]);
+
+    // Mutable bindings and shadowed parameters must not be folded.
+    const unsafe = new LiteralCallScanner().push(`
+      let p = "src/a.ts";
+      await pi.read(p);
+      const fixed = "src/b.ts";
+      const fn = (fixed) => pi.read(fixed);
+    `);
+    expect(unsafe).toEqual([]);
   });
 
   it("taints a namespace root when the program shadows it", () => {

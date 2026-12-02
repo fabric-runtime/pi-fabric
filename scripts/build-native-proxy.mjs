@@ -26,9 +26,13 @@ const { values: options } = parseArgs({
 });
 
 const outdir = resolve(root, options.outdir);
-const srcFile = join(root, "native", "pi-fabric-tty.c");
 const binOutDir = join(outdir, "bin");
 mkdirSync(binOutDir, { recursive: true });
+
+const NATIVE_BINARIES = [
+  { name: "pi-fabric-tty", label: "native TTY proxy", srcFile: join(root, "native", "pi-fabric-tty.c") },
+  { name: "pi-fabric-exec", label: "native exec forwarder", srcFile: join(root, "native", "pi-fabric-exec.c") },
+];
 
 const ALL_TARGETS = [
   { id: "darwin-arm64", zigTarget: "aarch64-macos", extraFlags: [] },
@@ -147,50 +151,53 @@ exec "\${PI_FABRIC_NODE:-node}" "$CLI_DIR/index.js" "$@"
 const buildHash = writeBuildHashStamp();
 writePosixLauncher();
 
-if (!existsSync(srcFile)) {
-  throw new Error(`Missing native proxy source: ${srcFile}`);
-}
-
-const sourceBytes = readFileSync(srcFile);
-const sourceSha = createHash("sha256").update(sourceBytes).digest("hex").slice(0, 16);
 const zigBin = resolveExecutable("zig");
 const zigVersion = commandVersion(zigBin, ["version"]);
 const requireAll = options["require-all-targets"] || process.env.PI_FABRIC_REQUIRE_NATIVE_ALL === "1";
 const hostOnly = options["host-only"] || process.env.PI_FABRIC_NATIVE_HOST_ONLY === "1";
 
-if (zigBin && zigVersion && !hostOnly) {
-  const cacheKey = createHash("sha256").update(`zig:${zigVersion}:${sourceSha}:${COMMON_CFLAGS.join(" ")}`).digest("hex").slice(0, 16);
-  const cacheDir = join(root, ".native-cache", "pi-fabric-tty", cacheKey);
-  mkdirSync(cacheDir, { recursive: true });
-  const zigCacheEnv = {
-    ...process.env,
-    ZIG_GLOBAL_CACHE_DIR: process.env.ZIG_GLOBAL_CACHE_DIR || join(root, ".native-cache", "zig-global"),
-    ZIG_LOCAL_CACHE_DIR: process.env.ZIG_LOCAL_CACHE_DIR || join(root, ".native-cache", "zig-local"),
-  };
-
-  const built = [];
-  for (const target of ALL_TARGETS) {
-    const fileName = `pi-fabric-tty-${target.id}`;
-    const cachedBin = join(cacheDir, fileName);
-    const outBin = join(binOutDir, fileName);
-    if (!existsSync(cachedBin)) {
-      const args = ["cc", "-target", target.zigTarget, ...COMMON_CFLAGS, ...target.extraFlags, srcFile, "-o", cachedBin];
-      const res = spawnSync(zigBin, args, { cwd: root, env: zigCacheEnv, encoding: "utf8" });
-      if (res.error || res.status !== 0) {
-        throw new Error(
-          `zig cc failed for ${target.id} (${res.status ?? res.error?.message}):\n${res.stderr || res.stdout || ""}`,
-        );
-      }
-      chmodSync(cachedBin, 0o755);
-    }
-    copyFileSync(cachedBin, outBin);
-    chmodSync(outBin, 0o755);
-    built.push(`${target.id} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`);
+function buildBinary({ name, label, srcFile }) {
+  if (!existsSync(srcFile)) {
+    throw new Error(`Missing ${label} source: ${srcFile}`);
   }
-  console.log(`native TTY proxy ready (zig ${zigVersion}, hash ${buildHash}): ${built.join(", ")}`);
-} else {
+  const sourceBytes = readFileSync(srcFile);
+  const sourceSha = createHash("sha256").update(sourceBytes).digest("hex").slice(0, 16);
+
+  if (zigBin && zigVersion && !hostOnly) {
+    const cacheKey = createHash("sha256").update(`zig:${zigVersion}:${sourceSha}:${COMMON_CFLAGS.join(" ")}`).digest("hex").slice(0, 16);
+    const cacheDir = join(root, ".native-cache", name, cacheKey);
+    mkdirSync(cacheDir, { recursive: true });
+    const zigCacheEnv = {
+      ...process.env,
+      ZIG_GLOBAL_CACHE_DIR: process.env.ZIG_GLOBAL_CACHE_DIR || join(root, ".native-cache", "zig-global"),
+      ZIG_LOCAL_CACHE_DIR: process.env.ZIG_LOCAL_CACHE_DIR || join(root, ".native-cache", "zig-local"),
+    };
+
+    const built = [];
+    for (const target of ALL_TARGETS) {
+      const fileName = `${name}-${target.id}`;
+      const cachedBin = join(cacheDir, fileName);
+      const outBin = join(binOutDir, fileName);
+      if (!existsSync(cachedBin)) {
+        const args = ["cc", "-target", target.zigTarget, ...COMMON_CFLAGS, ...target.extraFlags, srcFile, "-o", cachedBin];
+        const res = spawnSync(zigBin, args, { cwd: root, env: zigCacheEnv, encoding: "utf8" });
+        if (res.error || res.status !== 0) {
+          throw new Error(
+            `zig cc failed for ${fileName} (${res.status ?? res.error?.message}):\n${res.stderr || res.stdout || ""}`,
+          );
+        }
+        chmodSync(cachedBin, 0o755);
+      }
+      copyFileSync(cachedBin, outBin);
+      chmodSync(outBin, 0o755);
+      built.push(`${target.id} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`);
+    }
+    console.log(`${label} ready (zig ${zigVersion}, hash ${buildHash}): ${built.join(", ")}`);
+    return;
+  }
+
   if (requireAll) {
-    throw new Error("`zig` is required to cross-compile all POSIX native TTY proxy targets (--require-all-targets)");
+    throw new Error(`\`zig\` is required to cross-compile all POSIX ${label} targets (--require-all-targets)`);
   }
   const hostId = hostTargetId();
   const clangBin = resolveExecutable("clang");
@@ -199,16 +206,16 @@ if (zigBin && zigVersion && !hostOnly) {
   if (hostId && hostCc) {
     const ccVersion = commandVersion(hostCc) || hostCc;
     const cacheKey = createHash("sha256").update(`${hostCc}:${ccVersion}:${sourceSha}`).digest("hex").slice(0, 16);
-    const cacheDir = join(root, ".native-cache", "pi-fabric-tty", cacheKey);
+    const cacheDir = join(root, ".native-cache", name, cacheKey);
     mkdirSync(cacheDir, { recursive: true });
-    const fileName = `pi-fabric-tty-${hostId}`;
+    const fileName = `${name}-${hostId}`;
     const cachedBin = join(cacheDir, fileName);
     const outBin = join(binOutDir, fileName);
     if (!existsSync(cachedBin)) {
       const flags = COMMON_CFLAGS.filter((f) => f !== "-s");
       const res = spawnSync(hostCc, [...flags, srcFile, "-o", cachedBin], { cwd: root, encoding: "utf8" });
       if (res.error || res.status !== 0) {
-        throw new Error(`${hostCc} failed for ${hostId}:\n${res.stderr || res.stdout || ""}`);
+        throw new Error(`${hostCc} failed for ${fileName}:\n${res.stderr || res.stdout || ""}`);
       }
       const stripBin = resolveExecutable("strip");
       if (stripBin) spawnSync(stripBin, [cachedBin], { stdio: "ignore" });
@@ -217,9 +224,13 @@ if (zigBin && zigVersion && !hostOnly) {
     copyFileSync(cachedBin, outBin);
     chmodSync(outBin, 0o755);
     console.log(
-      `native TTY proxy ready (${hostCc} host-only, hash ${buildHash}): ${hostId} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`,
+      `${label} ready (${hostCc} host-only, hash ${buildHash}): ${hostId} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`,
     );
   } else {
-    console.log(`native TTY proxy skipped (no POSIX compiler on ${process.platform}/${process.arch}; using Node client fallback, hash ${buildHash})`);
+    console.log(`${label} skipped (no POSIX compiler on ${process.platform}/${process.arch}; using Node fallback, hash ${buildHash})`);
   }
+}
+
+for (const binary of NATIVE_BINARIES) {
+  buildBinary(binary);
 }

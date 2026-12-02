@@ -74,6 +74,7 @@ export class RuntimeStateBuiltins {
                 powerShellToolDefinitionFactory,
                 shellJobs: shell.jobs, getShellHangMs: shell.getHangMs,
                 requireToolHooks: () => this.registry.hostPolicy?.active === true,
+                nativeExecForwarder: () => config.executor.nativeExecForwarder !== false,
               },
         ),
       }));

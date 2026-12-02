@@ -18,6 +18,7 @@ import type { FabricAgentLineage } from "../agents/child-env.js";
 import type { FabricScope } from "../protocol.js";
 import { stepDaemonApproval } from "../verified/daemon.js";
 import type { DaemonConversationKind, DaemonPendingApproval } from "./protocol.js";
+import type { DaemonWorkspaceCache } from "./repo-index.js";
 
 const APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const MUTATING_TOOLS = new Set(["write", "edit", "bash", "powershell", "fabric_exec"]);
@@ -129,6 +130,7 @@ function loadProjectContextFiles(cwd: string, stopAt?: string): Array<{ path: st
 
 export interface PolicyExtensionCallbacks {
   onApprovalRequested?: (approval: DaemonPendingApproval) => void;
+  workspaceCache?: DaemonWorkspaceCache;
 }
 
 /**
@@ -226,6 +228,17 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
             }
           }
           return undefined;
+        },
+        afterTool: async (call, result, api, context) => {
+          if (callbacks.workspaceCache && MUTATING_TOOLS.has(call.name)) {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            callbacks.workspaceCache.invalidateOnToolMutation(
+              meta?.cwd || process.cwd(),
+              call.name,
+              call.arguments as Record<string, unknown> | undefined,
+            );
+          }
+          return result;
         },
       }),
       hook(GenerationTask, {

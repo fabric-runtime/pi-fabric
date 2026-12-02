@@ -85,7 +85,15 @@ export {
   createDaemonGrepTool,
   createDaemonLsTool,
   DAEMON_CODING_TOOL_NAMES,
+  type DaemonCodingToolsOptions,
 } from "./daemon/tools.js";
+export {
+  DaemonWorkspaceCache,
+  StatValidatedReadCache,
+  type CachedTextFile,
+  type DaemonFindQuery,
+  type DaemonGrepQuery,
+} from "./daemon/repo-index.js";
 export {
   computeDaemonBuildHash,
   DAEMON_ENV_RUNTIME_DIR,

@@ -1,7 +1,28 @@
+import * as nodeModule from "node:module";
 import path from "node:path";
 import ts from "typescript";
 import { collectGuestPayloadKeys, mayReferencePayloads } from "./guest-payload-refs.js";
 import { wrapFabricGuestCode } from "./transpile.js";
+
+type StripTypesFn = (code: string, options?: { mode?: "strip" | "transform" }) => string;
+const stripTypeScriptTypesFn: StripTypesFn | undefined =
+  typeof (nodeModule as { stripTypeScriptTypes?: unknown }).stripTypeScriptTypes === "function"
+    ? ((nodeModule as { stripTypeScriptTypes: StripTypesFn }).stripTypeScriptTypes)
+    : undefined;
+
+const KNOWN_STANDARD_GLOBALS: ReadonlySet<string> = new Set([
+  "pi", "tools", "nativeTools", "fabric", "mcp", "memory", "state", "mesh", "agents",
+  "schema", "compact", "thinking", "decisions", "programs", "components", "tasks",
+  "cache", "sessions", "prewalk", "jev", "extensions", "workflow", "council", "rlm",
+  "budget", "program", "agent", "parallel", "pipeline", "phase", "log", "print",
+  "console", "π", "Promise", "Array", "Object", "Map", "Set", "WeakMap", "WeakSet",
+  "RegExp", "Date", "Math", "JSON", "Number", "String", "Boolean", "Error", "TypeError",
+  "RangeError", "SyntaxError", "ReferenceError", "Symbol", "BigInt", "URL",
+  "URLSearchParams", "TextEncoder", "TextDecoder", "Uint8Array", "Int32Array", "Buffer",
+  "parseInt", "parseFloat", "isNaN", "isFinite", "encodeURIComponent", "decodeURIComponent",
+  "setTimeout", "clearTimeout", "setInterval", "clearInterval", "undefined", "null",
+  "true", "false", "NaN", "Infinity", "globalThis", "structuredClone",
+]);
 
 // The Worker-safe half (no node:path) lives in transpile.ts; re-exported for existing importers.
 export { transpileFabricCodeWithSourceMap, wrapFabricGuestCode, type FabricTranspileResult } from "./transpile.js";
@@ -203,3 +224,181 @@ export const typeCheckFabricCode = (
   declarations: string,
   includeTypeCorrectness = false,
 ): FabricTypeCheckResult => checkerFor(declarations).check(code, includeTypeCorrectness);
+
+/** Pre-warm the cached TypeScript program for `declarations` while tool arguments stream. */
+export const prewarmTypeChecker = (declarations: string): void => {
+  const existing = checkerCache.get(declarations);
+  if (existing) return;
+  try {
+    checkerFor(declarations).check("return 0;", false);
+  } catch {
+    // Pre-warming is opportunistic; real execution will check normally.
+  }
+};
+
+const JS_KEYWORDS = new Set([
+  "async", "await", "break", "case", "catch", "class", "const", "continue",
+  "debugger", "default", "delete", "do", "else", "export", "extends", "false",
+  "finally", "for", "function", "if", "import", "in", "instanceof", "let",
+  "new", "null", "of", "return", "static", "super", "switch", "this", "throw",
+  "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield",
+]);
+
+const FORBIDDEN_HOST_GLOBALS = new Set([
+  "process", "require", "module", "exports", "global", "Buffer",
+  "__dirname", "__filename", "window", "document", "fetch", "eval", "Function",
+]);
+
+/** Replace string/template literals and comments with spaces for safe lexical scanning. */
+const stripStringsAndComments = (source: string): string => {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && source[i] !== "\n") i++;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) i++;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      const quote = ch;
+      i++;
+      while (i < n && source[i] !== quote) {
+        if (source[i] === "\\") i++;
+        i++;
+      }
+      i++;
+      out += " \"\" ";
+      continue;
+    }
+    if (ch === "`") {
+      // Keep `${ ... }` expressions visible by blanking only template text chunks.
+      i++;
+      out += " ";
+      while (i < n && source[i] !== "`") {
+        if (source[i] === "\\") { i += 2; continue; }
+        if (source[i] === "$" && source[i + 1] === "{") {
+          out += " (";
+          i += 2;
+          let depth = 1;
+          while (i < n && depth > 0) {
+            const c = source[i]!;
+            if (c === "{") depth++;
+            else if (c === "}") {
+              depth--;
+              if (depth === 0) { i++; break; }
+            }
+            out += c;
+            i++;
+          }
+          out += ") ";
+          continue;
+        }
+        i++;
+      }
+      i++;
+      out += " ";
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+};
+
+/**
+ * Fast TypeScript preparation using Node 22.13+'s built-in C++ SWC
+ * `module.stripTypeScriptTypes` + a lightweight lexical root guard.
+ * Falls back cleanly to full `typeCheckFabricCode` on any syntax error,
+ * unsupported TS construct (enums/namespaces/parameter properties), or
+ * suspect/unavailable global reference so diagnostics stay 100% faithful.
+ */
+export const fastTypeCheckFabricCode = (
+  code: string,
+  declarations: string,
+  options: {
+    unavailableGlobals?: readonly string[];
+    providerGlobals?: readonly string[];
+    includeTypeCorrectness?: boolean;
+  } = {},
+): FabricTypeCheckResult => {
+  if (!stripTypeScriptTypesFn || options.includeTypeCorrectness === true) {
+    return typeCheckFabricCode(code, declarations, options.includeTypeCorrectness ?? false);
+  }
+  const wrapped = wrapFabricGuestCode(code);
+  let javascript: string;
+  try {
+    javascript = stripTypeScriptTypesFn(wrapped, { mode: "strip" });
+  } catch {
+    return typeCheckFabricCode(code, declarations, false);
+  }
+  const unavailable = new Set(options.unavailableGlobals ?? []);
+  const allowedGlobals = new Set(KNOWN_STANDARD_GLOBALS);
+  for (const name of options.providerGlobals ?? []) allowedGlobals.add(name);
+  for (const name of unavailable) allowedGlobals.delete(name);
+
+  const scrubbed = stripStringsAndComments(javascript);
+
+  // Collect locally bound identifiers (decls, function params, catch vars) so
+  // ordinary local code never triggers an unnecessary fallback.
+  const locals = new Set<string>(["__piFabricMain"]);
+  const addBindingList = (raw: string): void => {
+    for (const part of raw.split(",")) {
+      const name = part.trim().split(/[:=\s]/)[0]?.replace(/^\.\.\./, "").replace(/^[{\[]+/, "");
+      if (name && /^[a-zA-Z_$][\w$]*$/.test(name) && !JS_KEYWORDS.has(name)) locals.add(name);
+    }
+  };
+  const declRe = /\b(?:const|let|var|function|class)\s+(?:\{([^}]+)\}|\[([^\]]+)\]|([a-zA-Z_$][\w$]*))/g;
+  let m: RegExpExecArray | null;
+  while ((m = declRe.exec(scrubbed)) !== null) {
+    if (m[3]) locals.add(m[3]);
+    else addBindingList(m[1] ?? m[2] ?? "");
+  }
+  const paramRe = /(?:function\s*[a-zA-Z_$]*\s*|catch\s*)\(([^)]*)\)|\(\s*([^)]*)\s*\)\s*=>|([a-zA-Z_$][\w$]*)\s*=>/g;
+  while ((m = paramRe.exec(scrubbed)) !== null) {
+    if (m[3]) locals.add(m[3]);
+    else addBindingList(m[1] ?? m[2] ?? "");
+  }
+
+  // 1. Any forbidden host global (process, require, Buffer, fetch, ...) falls back to tsc.
+  const identRe = /(?:^|[^\w$.])([a-zA-Z_$][\w$]*)\b/g;
+  while ((m = identRe.exec(scrubbed)) !== null) {
+    const id = m[1]!;
+    if (FORBIDDEN_HOST_GLOBALS.has(id) && !locals.has(id)) {
+      return typeCheckFabricCode(code, declarations, false);
+    }
+  }
+
+  // 2. Dotted roots (`foo.bar` or `foo.bar(...)`): unknown or unavailable root falls back to tsc.
+  const dottedRootRe = /(?:^|[^\w$.])([a-zA-Z_$][\w$]*)\s*\.\s*[a-zA-Z_$]/g;
+  while ((m = dottedRootRe.exec(scrubbed)) !== null) {
+    const root = m[1]!;
+    if (!JS_KEYWORDS.has(root) && !allowedGlobals.has(root) && !locals.has(root)) {
+      return typeCheckFabricCode(code, declarations, false);
+    }
+  }
+
+  // 3. Bare function calls (`foo(...)`): unknown or unavailable callable falls back to tsc.
+  const bareCallRe = /(?:^|[^\w$.])([a-zA-Z_$][\w$]*)\s*\(/g;
+  while ((m = bareCallRe.exec(scrubbed)) !== null) {
+    const callee = m[1]!;
+    if (!JS_KEYWORDS.has(callee) && !allowedGlobals.has(callee) && !locals.has(callee)) {
+      return typeCheckFabricCode(code, declarations, false);
+    }
+  }
+
+  const payloadKeys = mayReferencePayloads(code)
+    ? collectGuestPayloadKeys(ts.createSourceFile("fabric-exec.ts", wrapped, ts.ScriptTarget.ES2022, false, ts.ScriptKind.TS))
+    : [];
+  return { errors: [], javascript, payloadKeys };
+};

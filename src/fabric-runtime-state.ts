@@ -75,6 +75,7 @@ import {
 import type { ActiveCompactionOwner } from "./compaction/claim.js";
 import { FabricToolResultProxy } from "./core/tool-result-proxy.js";
 import { FabricExecutionService, type FabricExecutionResult } from "./execution-service.js";
+import { disposeSharedNativeExecPool } from "./core/native-exec-forwarder.js";
 import { RepairCompiler } from "./repairs/compiler.js";
 import {
   clearActiveRepairCompiler,
@@ -550,6 +551,7 @@ export class FabricRuntimeState {
     context.ui.setStatus("fabric-prewalk", undefined);
     this.#speculation?.reset();
     this.#speculation = undefined;
+    this.#execution?.dispose();
     this.activity.reset();
     // A supplied bootstrap config means FabricState owns the session lifecycle;
     // first activation must not discard native-tool tickets raised before it.
@@ -1401,6 +1403,7 @@ export class FabricRuntimeState {
   #configureSpeculation(): void {
     this.#speculation?.reset();
     this.#speculation = undefined;
+    this.#execution?.dispose();
     this.#registry?.setSpeculation(undefined);
     const config = this.#config;
     // Native runtimes can mutate outside registry epochs; only isolated backends speculate.
@@ -1423,15 +1426,29 @@ export class FabricRuntimeState {
       () => this.#sessionCapabilityLease?.view,
       (ref) => {
         const current = this.#config!;
+        const riskKey = ref.startsWith("mcp.")
+          ? "network"
+          : ref === "pi.bash"
+            ? "execute"
+            : "read";
         const mode = actionApprovalOverride(current.approvals.actions, ref) ??
-          current.approvals[ref.startsWith("mcp.") ? "network" : "read"] ?? current.approvals.default ?? "allow";
+          current.approvals[riskKey] ?? current.approvals.default ?? "allow";
         if (mode !== "allow") return false;
+        if (ref === "pi.bash" && !current.speculation.safeBash) return false;
         if (ref.startsWith("pi.") && !current.fullCodeMode && current.schema.mode !== "enforce") return false;
         return current.schema.mode !== "enforce" || schemaRefAllowedInEnforce(ref);
       },
       config.executor.kernel,
       () => this.capturedTools.registeredTools().map(entry => entry.definition),
       () => this.#config?.executor.codemodeProfile === "native",
+      {
+        onFabricExecStart: (_toolCallId, context) => {
+          this.#execution?.prewarmRuntime(context);
+        },
+        onFabricExecEnd: (toolCallId, code, context) => {
+          this.#execution?.precompileCode(toolCallId, code, context);
+        },
+      },
     );
   }
 
@@ -1731,6 +1748,8 @@ export class FabricRuntimeState {
   }
 
   async shutdown(): Promise<void> {
+    this.#execution?.dispose();
+    disposeSharedNativeExecPool();
     this.#labelUseStop?.();
     this.#labelUseStop = undefined;
     await this.#closeHerdr();

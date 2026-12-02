@@ -5,10 +5,26 @@ import type { FabricSpeculationCandidate } from "./types.js";
 
 // Root namespaces the model can call from a fabric program. Calls are emitted
 // as candidates regardless of action so the tap can apply its eligibility
-// policy in one place; args must still be fully literal.
+// policy in one place; args must still be statically resolvable.
 const ROOTS = new Set(["pi", "memory", "state", "schema", "compact", "thinking", "decisions", "programs", "components", "mesh", "mcp", "tools", "nativeTools"]);
 
-const LITERAL_FAIL = Symbol("literal-fail");
+// Matches quickjs-runtime.ts's __piStringFields and __piPositionalFields so
+// speculative argument keys match what the guest bridge actually dispatches.
+const PI_STRING_FIELDS: Readonly<Record<string, string>> = {
+  bash: "command",
+  powershell: "command",
+  read: "path",
+  ls: "path",
+  grep: "pattern",
+  find: "pattern",
+};
+
+const PI_POSITIONAL_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  grep: ["pattern", "path", "limit"],
+  find: ["pattern", "path", "limit"],
+  write: ["path", "content"],
+  edit: ["path", "oldText", "newText"],
+};
 
 type LiteralResult = { ok: true; value: unknown } | { ok: false };
 
@@ -36,9 +52,50 @@ const isJsonShape = (value: unknown): boolean => {
   }
 };
 
-const evalLiteral = (node: ts.Expression): LiteralResult => {
+const evalLiteral = (
+  node: ts.Expression,
+  constEnv: ReadonlyMap<string, unknown>,
+  shadowed: ReadonlySet<string>,
+): LiteralResult => {
+  if (ts.isParenthesizedExpression(node)) return evalLiteral(node.expression, constEnv, shadowed);
+  if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) {
+    return evalLiteral(node.expression, constEnv, shadowed);
+  }
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
     return literalOk(node.text);
+  }
+  if (ts.isTemplateExpression(node)) {
+    let out = node.head.text;
+    for (const span of node.templateSpans) {
+      const part = evalLiteral(span.expression, constEnv, shadowed);
+      if (!part.ok || (typeof part.value !== "string" && typeof part.value !== "number" && typeof part.value !== "boolean")) {
+        return LITERAL_FAIL_RESULT;
+      }
+      out += String(part.value) + span.literal.text;
+    }
+    return literalOk(out);
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = evalLiteral(node.left, constEnv, shadowed);
+    const right = evalLiteral(node.right, constEnv, shadowed);
+    if (left.ok && right.ok) {
+      if (typeof left.value === "string" && (typeof right.value === "string" || typeof right.value === "number")) {
+        return literalOk(left.value + String(right.value));
+      }
+      if (typeof right.value === "string" && typeof left.value === "number") {
+        return literalOk(String(left.value) + right.value);
+      }
+      if (typeof left.value === "number" && typeof right.value === "number" && Number.isFinite(left.value + right.value)) {
+        return literalOk(left.value + right.value);
+      }
+    }
+    return LITERAL_FAIL_RESULT;
+  }
+  if (ts.isIdentifier(node)) {
+    if (!shadowed.has(node.text) && constEnv.has(node.text)) {
+      return literalOk(constEnv.get(node.text));
+    }
+    return LITERAL_FAIL_RESULT;
   }
   if (ts.isNumericLiteral(node)) {
     if (node.text.endsWith("n")) return LITERAL_FAIL_RESULT; // bigint
@@ -62,7 +119,7 @@ const evalLiteral = (node: ts.Expression): LiteralResult => {
     const items: unknown[] = [];
     for (const element of node.elements) {
       if (ts.isSpreadElement(element) || ts.isOmittedExpression(element)) return LITERAL_FAIL_RESULT;
-      const item = evalLiteral(element);
+      const item = evalLiteral(element, constEnv, shadowed);
       if (!item.ok) return item;
       items.push(item.value);
     }
@@ -71,10 +128,16 @@ const evalLiteral = (node: ts.Expression): LiteralResult => {
   if (ts.isObjectLiteralExpression(node)) {
     const record: Record<string, unknown> = {};
     for (const property of node.properties) {
+      if (ts.isShorthandPropertyAssignment(property)) {
+        const name = property.name.text;
+        if (shadowed.has(name) || !constEnv.has(name)) return LITERAL_FAIL_RESULT;
+        record[name] = constEnv.get(name);
+        continue;
+      }
       if (!ts.isPropertyAssignment(property)) return LITERAL_FAIL_RESULT;
       const name = property.name;
       if (!ts.isIdentifier(name) && !ts.isStringLiteral(name)) return LITERAL_FAIL_RESULT;
-      const value = evalLiteral(property.initializer);
+      const value = evalLiteral(property.initializer, constEnv, shadowed);
       if (!value.ok) return value;
       record[name.text] = value.value;
     }
@@ -117,10 +180,10 @@ const refFromChain = (segments: string[], tainted: Set<string>, nativeRef: (name
 
 /**
  * Scans a growing partial TypeScript program for completed calls on the spec
- * namespaces whose arguments are all literals. Reparses the full prefix only
- * when newly appended text contains a ")" — which is the earliest point a call
- * expression can complete — so streaming deltas inside string payloads cost a
- * substring scan, not an AST build.
+ * namespaces whose arguments are statically resolvable (literals, documented
+ * `pi.*` positional shorthands, and top-level static `const` bindings /
+ * template expressions). Reparses the full prefix only when newly appended
+ * text contains a ")" — the earliest point a call expression can complete.
  */
 export class LiteralCallScanner {
   constructor(readonly nativeRef: (name: string, root: string) => string | undefined = name => speculativeNativeRef(name)) {}
@@ -142,58 +205,163 @@ export class LiteralCallScanner {
       ts.ScriptKind.TS,
     );
 
-    // A local/declared binding that shares a namespace root makes dotted calls
-    // ambiguous (e.g. `const pi = { read: () => ... }`); taint that root for
-    // the rest of the stream.
+    // Collect top-level static `const` literals (Case-2 folding) and taint any
+    // namespace root shadowed anywhere in the program. A name declared more
+    // than once or mutated/shadowed in a nested scope is conservatively dropped
+    // from `constEnv`.
+    const constEnv = new Map<string, unknown>();
+    const shadowedConsts = new Set<string>();
     for (const statement of source.statements) {
       this.#collectStatementBindings(statement, this.#tainted);
     }
+    this.#collectTopLevelConsts(source, constEnv, shadowedConsts);
 
     const candidates: FabricSpeculationCandidate[] = [];
-    const visit = (node: ts.Node): void => {
+    const visit = (node: ts.Node, localShadows: ReadonlySet<string>): void => {
+      let nextShadows = localShadows;
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)
+      ) {
+        const added = new Set(localShadows);
+        for (const param of node.parameters) collectBoundNames(param.name, added);
+        nextShadows = added;
+      } else if (ts.isBlock(node) && node.parent !== source) {
+        let added: Set<string> | undefined;
+        for (const stmt of node.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            added ??= new Set(localShadows);
+            for (const decl of stmt.declarationList.declarations) collectBoundNames(decl.name, added);
+          }
+        }
+        if (added) nextShadows = added;
+      }
       if (ts.isCallExpression(node)) {
         const segments = accessChain(node.expression);
         if (segments) {
           const ref = refFromChain(segments, this.#tainted, this.nativeRef);
           if (ref) {
-            const args = this.#literalArgs(node);
+            const nativeToolResult = segments[0] === "tools" || segments[0] === "nativeTools";
+            const args = this.#literalArgs(ref, nativeToolResult, node, constEnv, nextShadows);
             if (args !== undefined) {
-              const nativeToolResult = segments[0] === "tools" || segments[0] === "nativeTools";
               const key = `${ref}\n${nativeToolResult}\n${stableJsonHash(args)}`;
               if (!this.#emitted.has(key)) {
                 this.#emitted.add(key);
-                candidates.push({ ref, args, ...(nativeToolResult ? {nativeToolResult: true} : {}) });
+                candidates.push({ ref, args, ...(nativeToolResult ? { nativeToolResult: true } : {}) });
               }
             }
           }
         }
       }
-      ts.forEachChild(node, visit);
+      ts.forEachChild(node, (child) => visit(child, nextShadows));
     };
-    visit(source);
+    visit(source, shadowedConsts);
     return candidates;
   }
 
+  #collectTopLevelConsts(
+    source: ts.SourceFile,
+    constEnv: Map<string, unknown>,
+    shadowedConsts: Set<string>,
+  ): void {
+    const seen = new Set<string>();
+    const empty = new Set<string>();
+    for (const stmt of source.statements) {
+      if (!ts.isVariableStatement(stmt)) continue;
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name)) {
+          collectBoundNames(decl.name, shadowedConsts);
+          continue;
+        }
+        const name = decl.name.text;
+        if (seen.has(name) || !isConst || !decl.initializer) {
+          shadowedConsts.add(name);
+          constEnv.delete(name);
+          continue;
+        }
+        seen.add(name);
+        const evaluated = evalLiteral(decl.initializer, constEnv, shadowedConsts);
+        if (evaluated.ok && isJsonShape(evaluated.value) && (typeof evaluated.value !== "object" || evaluated.value === null)) {
+          constEnv.set(name, evaluated.value);
+        } else {
+          shadowedConsts.add(name);
+        }
+      }
+    }
+    // Check for any non-const mutation or re-assignment anywhere in the file.
+    const checkMutation = (node: ts.Node): void => {
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+        if (ts.isIdentifier(node.left)) {
+          shadowedConsts.add(node.left.text);
+          constEnv.delete(node.left.text);
+        }
+      }
+      ts.forEachChild(node, checkMutation);
+    };
+    checkMutation(source);
+    void empty;
+  }
+
   // Zero-arg calls mean `{}`; a single object literal is the documented
-  // fabric calling convention. Positional multi-arg calls are skipped: their
-  // normalization lives on the guest bridge, and guessing here would risk
-  // keying the speculation store on the wrong argument shape.
-  #literalArgs(node: ts.CallExpression): Record<string, unknown> | undefined {
+  // fabric calling convention. For `pi.*` (non-native facade) calls, also
+  // normalize the documented string-primary, `(primary, options)`, and
+  // positional shorthands identically to quickjs-runtime.ts.
+  #literalArgs(
+    ref: string,
+    nativeToolResult: boolean,
+    node: ts.CallExpression,
+    constEnv: ReadonlyMap<string, unknown>,
+    shadowed: ReadonlySet<string>,
+  ): Record<string, unknown> | undefined {
     if (node.arguments.length === 0) return {};
-    if (node.arguments.length !== 1) return undefined;
-    const only = node.arguments[0]!;
-    if (ts.isSpreadElement(only)) return undefined;
-    const value = evalLiteral(only);
-    if (!value.ok) return undefined;
-    if (
-      typeof value.value !== "object" ||
-      value.value === null ||
-      Array.isArray(value.value) ||
-      !isJsonShape(value.value)
-    ) {
+    const values: unknown[] = [];
+    for (const arg of node.arguments) {
+      if (ts.isSpreadElement(arg)) return undefined;
+      const evaluated = evalLiteral(arg, constEnv, shadowed);
+      if (!evaluated.ok || !isJsonShape(evaluated.value)) return undefined;
+      values.push(evaluated.value);
+    }
+
+    if (values.length === 1) {
+      const only = values[0];
+      if (typeof only === "object" && only !== null && !Array.isArray(only)) {
+        return only as Record<string, unknown>;
+      }
+      if (!nativeToolResult && ref.startsWith("pi.") && typeof only === "string") {
+        const primaryField = PI_STRING_FIELDS[ref.slice(3)];
+        if (primaryField) return { [primaryField]: only };
+      }
       return undefined;
     }
-    return value.value as Record<string, unknown>;
+
+    if (!nativeToolResult && ref.startsWith("pi.")) {
+      const toolName = ref.slice(3);
+      const primaryField = PI_STRING_FIELDS[toolName];
+      const first = values[0];
+      const second = values[1];
+      if (
+        values.length === 2 &&
+        typeof first === "string" &&
+        primaryField !== undefined &&
+        second !== null &&
+        typeof second === "object" &&
+        !Array.isArray(second)
+      ) {
+        return { ...(second as Record<string, unknown>), [primaryField]: first };
+      }
+      const order = PI_POSITIONAL_FIELDS[toolName];
+      if (order && values.length <= order.length) {
+        const out: Record<string, unknown> = {};
+        for (let i = 0; i < values.length; i++) {
+          if (values[i] !== undefined) out[order[i]!] = values[i];
+        }
+        return out;
+      }
+    }
+    return undefined;
   }
 
   #collectStatementBindings(node: ts.Node, into: Set<string>): void {

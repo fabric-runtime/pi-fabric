@@ -439,6 +439,7 @@ class FabricShellJob implements FabricShellJobHandle {
     if (this.pid !== undefined) return this.pid;
     this.#pidRead ??= (async () => {
       for (let attempt = 0; attempt < 25; attempt += 1) {
+        if (this.pid !== undefined) return this.pid;
         try {
           const pid = parseShellPid(await readFile(this.pidPath, "utf8"));
           if (pid !== undefined) {
@@ -448,9 +449,10 @@ class FabricShellJob implements FabricShellJobHandle {
         } catch {
           // Pid file is written by the child after spawn.
         }
+        if (this.finished) return this.pid;
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      return undefined;
+      return this.pid;
     })();
     return this.#pidRead;
   }

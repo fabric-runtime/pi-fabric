@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, realpath } from "node:fs/promises";
@@ -100,9 +100,207 @@ const createIpcListener = (): Promise<{ server: net.Server; port: number; token:
     });
   });
 
-/** A fresh CPython process per call. Only enforce=true adds an OS security boundary. */
+const STANDBY_IDLE_TTL_MS = 60_000;
+
+const cpythonExitCleanups = new Set<() => void>();
+let cpythonExitHookInstalled = false;
+
+const registerCPythonExitCleanup = (cleanup: () => void): () => void => {
+  cpythonExitCleanups.add(cleanup);
+  if (!cpythonExitHookInstalled) {
+    cpythonExitHookInstalled = true;
+    process.once("exit", () => {
+      for (const fn of cpythonExitCleanups) {
+        try { fn(); } catch { /* ignore */ }
+      }
+      cpythonExitCleanups.clear();
+    });
+  }
+  return () => { cpythonExitCleanups.delete(cleanup); };
+};
+
+interface StandbyCPythonChild {
+  cwd: string;
+  child: ChildProcess;
+  channel: Duplex;
+  alive: boolean;
+  idleTimer: NodeJS.Timeout;
+  unregisterExit: () => void;
+  onExit: () => void;
+  onError: () => void;
+}
+
+const killCPythonChildSync = (child: ChildProcess): void => {
+  try { child.stdout?.destroy(); } catch { /* ignore */ }
+  try { child.stderr?.destroy(); } catch { /* ignore */ }
+  try { (child.stdio[3] as Duplex | undefined)?.destroy(); } catch { /* ignore */ }
+  if (child.pid && process.platform !== "win32") {
+    try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already exited. */ }
+  }
+  try { child.kill("SIGKILL"); } catch { /* ignore */ }
+};
+
+const unrefStream = (stream: unknown): void => {
+  (stream as { unref?(): void } | null | undefined)?.unref?.();
+};
+
+const refStream = (stream: unknown): void => {
+  (stream as { ref?(): void } | null | undefined)?.ref?.();
+};
+
+/** A fresh CPython process per call (with optional 1-deep single-use standby zygote). Only enforce=true adds an OS security boundary. */
 export class CPythonRuntime implements FabricKernelRuntime {
-  constructor(readonly binary = "python3", readonly enforce = false) {}
+  #standbyEnabled: boolean;
+  #standby: StandbyCPythonChild | undefined;
+  #replenishTimer: NodeJS.Timeout | undefined;
+  #standbyGeneration = 0;
+
+  constructor(readonly binary = "python3", readonly enforce = false, options?: { standby?: boolean }) {
+    this.#standbyEnabled = options?.standby === true;
+  }
+
+  #killStandby(entry: StandbyCPythonChild | undefined): void {
+    if (!entry) return;
+    entry.alive = false;
+    clearTimeout(entry.idleTimer);
+    entry.unregisterExit();
+    entry.child.off("exit", entry.onExit);
+    entry.child.off("error", entry.onError);
+    entry.channel.off("error", entry.onError);
+    killCPythonChildSync(entry.child);
+  }
+
+  async #ensureStandby(cwd: string): Promise<void> {
+    if (!this.#standbyEnabled || process.platform === "win32") return;
+    if (this.#standby && this.#standby.alive && this.#standby.cwd === cwd
+      && this.#standby.child.exitCode === null && this.#standby.child.signalCode === null) {
+      return;
+    }
+    const generation = this.#standbyGeneration;
+    let command: Awaited<ReturnType<typeof launch>>;
+    try {
+      command = await launch(this.binary, this.enforce, cwd);
+    } catch {
+      return;
+    }
+    if (generation !== this.#standbyGeneration || !this.#standbyEnabled) return;
+    let child: ChildProcess;
+    try {
+      child = spawn(command.command, command.args, {
+        cwd,
+        env: process.env,
+        detached: true,
+        stdio: command.seccomp ? ["ignore", "pipe", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe"],
+      });
+    } catch {
+      return;
+    }
+    if (generation !== this.#standbyGeneration || !this.#standbyEnabled) {
+      killCPythonChildSync(child);
+      return;
+    }
+    const channel = child.stdio[3] as Duplex;
+    this.#killStandby(this.#standby);
+    this.#standby = undefined;
+    child.unref();
+    unrefStream(child.stdout);
+    unrefStream(child.stderr);
+    unrefStream(channel);
+    const cleanup = (): void => {
+      if (this.#standby?.child === child) this.#standby = undefined;
+      this.#killStandby(entry);
+    };
+    const onExit = (): void => {
+      entry.alive = false;
+      if (this.#standby?.child === child) this.#standby = undefined;
+      clearTimeout(entry.idleTimer);
+      entry.unregisterExit();
+    };
+    const onError = (): void => {
+      cleanup();
+    };
+    const idleTimer = setTimeout(() => {
+      cleanup();
+    }, STANDBY_IDLE_TTL_MS);
+    idleTimer.unref?.();
+    const unregisterExit = registerCPythonExitCleanup(() => {
+      killCPythonChildSync(child);
+    });
+    const entry: StandbyCPythonChild = {
+      cwd,
+      child,
+      channel,
+      alive: true,
+      idleTimer,
+      unregisterExit,
+      onExit,
+      onError,
+    };
+    child.once("exit", onExit);
+    child.once("error", onError);
+    channel.on("error", onError);
+    if (command.seccomp) {
+      const filterPipe = child.stdio[4] as Duplex;
+      unrefStream(filterPipe);
+      filterPipe.on("error", onError);
+      filterPipe.end(command.seccomp);
+    }
+    this.#standby = entry;
+  }
+
+  #scheduleReplenish(cwd: string): void {
+    if (!this.#standbyEnabled || process.platform === "win32" || this.#replenishTimer) return;
+    const generation = this.#standbyGeneration;
+    this.#replenishTimer = setTimeout(() => {
+      this.#replenishTimer = undefined;
+      if (generation !== this.#standbyGeneration) return;
+      void this.#ensureStandby(cwd);
+    }, 0);
+    this.#replenishTimer.unref?.();
+  }
+
+  prewarm(options?: { cwd?: string }): void {
+    this.#standbyEnabled = true;
+    void this.#ensureStandby(options?.cwd ?? process.cwd());
+  }
+
+  dispose(): void {
+    this.#standbyGeneration += 1;
+    if (this.#replenishTimer) {
+      clearTimeout(this.#replenishTimer);
+      this.#replenishTimer = undefined;
+    }
+    this.#killStandby(this.#standby);
+    this.#standby = undefined;
+  }
+
+  #takeStandby(cwd: string): ChildProcess | undefined {
+    if (process.platform === "win32") return undefined;
+    const entry = this.#standby;
+    if (!entry) return undefined;
+    if (
+      entry.alive
+      && entry.cwd === cwd
+      && entry.child.exitCode === null
+      && entry.child.signalCode === null
+      && !entry.channel.destroyed
+    ) {
+      this.#standby = undefined;
+      clearTimeout(entry.idleTimer);
+      entry.unregisterExit();
+      entry.child.off("exit", entry.onExit);
+      entry.child.off("error", entry.onError);
+      entry.channel.off("error", entry.onError);
+      entry.child.ref();
+      refStream(entry.child.stdout);
+      refStream(entry.child.stderr);
+      refStream(entry.channel);
+      return entry.child;
+    }
+    this.#standby = undefined;
+    this.#killStandby(entry);
+    return undefined;
+  }
 
   async execute(code: string, hostCall: FabricHostCall, options: FabricSandboxOptions): Promise<FabricSandboxResult> {
     const failure = (terminationReason: FabricSandboxResult["terminationReason"], error: string): FabricSandboxResult =>
@@ -115,13 +313,17 @@ export class CPythonRuntime implements FabricKernelRuntime {
     // The child rechecks each name against its own keywords, builtins and namespace.
     const providerGlobals = providerGlobalNames(options.providerGlobals ?? []);
     const startedAt = Date.now();
-    let command: Awaited<ReturnType<typeof launch>>;
-    try { command = await launch(this.binary, this.enforce, options.cwd ?? process.cwd()); }
-    catch (error) { return failure("runtime_error", errorText(error)); }
-    // Resolve first, then check before spawn: no orphan on cancellation during discovery.
-    if (options.signal?.aborted) return failure("aborted", "Execution cancelled");
+    const cwd = options.cwd ?? process.cwd();
+    const standbyChild = this.#takeStandby(cwd);
+    let command: Awaited<ReturnType<typeof launch>> | undefined;
+    if (!standbyChild) {
+      try { command = await launch(this.binary, this.enforce, cwd); }
+      catch (error) { return failure("runtime_error", errorText(error)); }
+      // Resolve first, then check before spawn: no orphan on cancellation during discovery.
+      if (options.signal?.aborted) return failure("aborted", "Execution cancelled");
+    }
     // Windows cannot inherit a socket through stdio; the child connects back instead.
-    const ipc = process.platform === "win32" ? await createIpcListener() : undefined;
+    const ipc = !standbyChild && process.platform === "win32" ? await createIpcListener() : undefined;
 
     return new Promise<FabricSandboxResult>((resolve) => {
       const hostAbort = new AbortController();
@@ -140,20 +342,24 @@ export class CPythonRuntime implements FabricKernelRuntime {
       let transportError: string | undefined;
       let deadlineAt = startedAt + options.timeoutMs;
       let buffer = Buffer.alloc(0);
-      let child: ReturnType<typeof spawn>;
-      try {
-        child = spawn(command.command, command.args, {
-          cwd: options.cwd ?? process.cwd(),
-          // -I ignores PYTHON* and user site packages; -B avoids bytecode writes.
-          // Keep ordinary environment for trusted native code, not a false secrecy claim.
-          env: ipc ? { ...process.env, FABRIC_IPC_PORT: String(ipc.port), FABRIC_IPC_TOKEN: ipc.token } : process.env,
-          detached: process.platform !== "win32",
-          stdio: command.seccomp ? ["ignore", "pipe", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe"],
-        });
-      } catch (error) {
-        ipc?.server.close();
-        resolve(failure("runtime_error", `CPython process failed: ${errorText(error)}`));
-        return;
+      let child: ChildProcess;
+      if (standbyChild) {
+        child = standbyChild;
+      } else {
+        try {
+          child = spawn(command!.command, command!.args, {
+            cwd,
+            // -I ignores PYTHON* and user site packages; -B avoids bytecode writes.
+            // Keep ordinary environment for trusted native code, not a false secrecy claim.
+            env: ipc ? { ...process.env, FABRIC_IPC_PORT: String(ipc.port), FABRIC_IPC_TOKEN: ipc.token } : process.env,
+            detached: process.platform !== "win32",
+            stdio: command!.seccomp ? ["ignore", "pipe", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe"],
+          });
+        } catch (error) {
+          ipc?.server.close();
+          resolve(failure("runtime_error", `CPython process failed: ${errorText(error)}`));
+          return;
+        }
       }
       let channel: Duplex | net.Socket | undefined;
       let expectedToken: string | undefined = ipc?.token;
@@ -187,7 +393,13 @@ export class CPythonRuntime implements FabricKernelRuntime {
         child.kill("SIGKILL");
         // Let the terminated child release its working directory before the
         // caller observes the result; Windows rmdir fails with EBUSY while held.
-        if (!childExited) {
+        // On POSIX standby completed runs, SIGKILL is already issued and POSIX
+        // does not hold directory locks, so avoid blocking the hot return path.
+        const skipExitWait =
+          this.#standbyEnabled &&
+          process.platform !== "win32" &&
+          result.terminationReason === "completed";
+        if (!childExited && !skipExitWait) {
           await new Promise<void>((done) => {
             const timer = setTimeout(done, 250);
             timer.unref?.();
@@ -196,6 +408,9 @@ export class CPythonRuntime implements FabricKernelRuntime {
         }
         for (const text of partialLogs) if (text) logs.push(text);
         if (truncated) logs.push("[Pi Fabric log output truncated]");
+        if (this.#standbyEnabled && process.platform !== "win32" && result.terminationReason === "completed") {
+          this.#scheduleReplenish(cwd);
+        }
         resolve({ ...result, logs });
       };
       const abort = (): void => void finish({ value: undefined, terminationReason: "aborted", error: "Execution cancelled" });
@@ -350,7 +565,7 @@ export class CPythonRuntime implements FabricKernelRuntime {
       });
       options.signal?.addEventListener("abort", abort, { once: true });
       if (options.signal?.aborted) { abort(); return; }
-      if (command.seccomp) {
+      if (command?.seccomp) {
         const filterPipe = child.stdio[4] as Duplex;
         filterPipe.on("error", (error) => failTransport(`CPython sandbox filter failed: ${error.message}`));
         filterPipe.end(command.seccomp);

@@ -81,7 +81,10 @@ import {
   type ProviderParticipantRegistry,
   type ProviderParticipantStopOutcome,
 } from "./topology/provider-participants.js";
-import type { FabricTypeError, FabricTypeCheckResult } from "./runtime/type-checker.js";
+import { validationMessage } from "./core/action-arguments.js";
+import { effectiveInputSchema } from "./entropy/active.js";
+import { HumanWaitDeadlinePause } from "./runtime/deadline-pause.js";
+import type { ZeroVmPlan } from "./runtime/zero-vm-bypass.js";
 
 const executionOutcomeFromTermination = (
   reason: FabricSandboxTerminationReason,
@@ -314,11 +317,34 @@ const fenceFreeActionRefs: ReadonlySet<string> = new Set([...TIER_A_SPECULATION_
 const fenceFreeAction = (action: ResolvedFabricAction): boolean =>
   fenceFreeActionRefs.has(action.ref) && action.risk === "read" && action.effect?.kind === "none";
 
+import type { FabricTypeError, FabricTypeCheckResult } from "./runtime/type-checker.js";
+
+interface PrecompiledProgramEntry {
+  toolCallId: string;
+  code: string;
+  runtimeKind: string;
+  fullCodeMode: boolean;
+  codemodeProfile: "additive" | "native";
+  typeCheckMode: "full" | "fast";
+  preparedCode: string;
+  checked: FabricTypeCheckResult;
+  guestTypeSources: FabricGuestTypeSources;
+  providerGlobals: string[];
+}
+
+let zeroVmBypassModulePromise: Promise<typeof import("./runtime/zero-vm-bypass.js")> | undefined;
+const loadZeroVmBypass = () => {
+  zeroVmBypassModulePromise ??= import("./runtime/zero-vm-bypass.js");
+  return zeroVmBypassModulePromise;
+};
+
 const nativeProviders = new WeakMap<ActionRegistry, NativeCodemodeProvider>();
 
 export class FabricExecutionService {
   #runtime: FabricKernelRuntime | undefined;
   #runtimeKind: string | undefined;
+  #precompiled: PrecompiledProgramEntry | undefined;
+  #prewarmInFlight: Promise<void> | undefined;
   #capabilityView: FabricCommittedCapabilityView | undefined;
   #emitEvent: ((channel: string, data: unknown) => void) | undefined;
   #headlessApproval: FabricHeadlessApproval | undefined;
@@ -373,6 +399,143 @@ export class FabricExecutionService {
   /** Extension hooks consulted at the approve stage when approvals.policyHooks is true. */
   setActionPolicyHooks(hooks: FabricActionPolicyHooks | undefined): void {
     this.#actionPolicyHooks = hooks;
+  }
+
+  /**
+   * Opportunistically pre-warm the active execution runtime (QuickJS WASM +
+   * standby context, TypeScript checker, or CPython/Node/Monty standby zygote)
+   * when `fabric_exec` begins streaming on `toolcall_start`.
+   */
+  prewarmRuntime(context: ExtensionContext): void {
+    if (this.#prewarmInFlight) return;
+    const executor = this.config.executor;
+    const python = executor.kernel === "python";
+    const enforce = this.config.schema.mode === "enforce";
+    const monty = python && executor.pythonRuntime === "monty";
+    const runtimeKind = python
+      ? monty ? "python:monty" : `python:${executor.cpython.binary}:${enforce}`
+      : `typescript:${enforce ? "quickjs" : executor.runtime}`;
+    const effectiveFullCodeMode = this.config.fullCodeMode || enforce;
+    const task = (async () => {
+      let runtime = this.#runtimeKind === runtimeKind ? this.#runtime : undefined;
+      if (!runtime) {
+        if (monty) {
+          const { MontyRuntime } = await import("./runtime/monty-runtime.js");
+          runtime = new MontyRuntime({ warmPool: true });
+        } else if (python) {
+          const { CPythonRuntime } = await import("./runtime/cpython-runtime.js");
+          runtime = new CPythonRuntime(executor.cpython.binary, enforce, { standby: true });
+        } else {
+          const { TypeScriptKernelRuntime } = await import("./runtime/typescript-kernel.js");
+          runtime = new TypeScriptKernelRuntime(enforce ? "quickjs" : executor.runtime, { standby: true });
+        }
+        if (this.#runtime && this.#runtime !== runtime) {
+          (this.#runtime as { dispose?(): void }).dispose?.();
+        }
+        this.#runtime = runtime;
+        this.#runtimeKind = runtimeKind;
+      }
+      const coreOverrides = this.capturedTools?.list().map((entry) => ({
+        name: entry.name, inputSchema: entry.definition.parameters,
+      })) ?? [];
+      const piToolCanonicalFields = Object.fromEntries(coreOverrides
+        .filter((entry) => PI_CORE_TOOL_NAME_SET.has(entry.name))
+        .map((entry) => [entry.name, Object.keys((entry.inputSchema as { properties?: object }).properties ?? {})]));
+      const unavailable = this.registry.unavailableProviders().map((entry) => entry.name);
+      const providerGlobals = this.registry.providerGlobals({
+        cwd: context.cwd,
+        signal: undefined,
+        parentToolCallId: "prewarm",
+        nestedToolCallId: "prewarm_globals",
+        extensionContext: context,
+        update() {},
+        ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
+      });
+      if (!python) {
+        (runtime as TypeScriptKernelRuntime).prewarm({
+          fullCodeMode: effectiveFullCodeMode,
+          unavailable,
+          codemodeProfile: executor.codemodeProfile,
+          typeCheckMode: executor.typeCheck,
+          piToolCanonicalFields,
+          nativeStoreEnabled: this.nativeCodemode.persistenceAvailable,
+          providerGlobals,
+          memoryLimitBytes: executor.memoryLimitBytes,
+        });
+      } else {
+        (runtime as { prewarm?(opts?: { cwd?: string; memoryLimitBytes?: number }): void }).prewarm?.({
+          cwd: context.cwd,
+          memoryLimitBytes: executor.memoryLimitBytes,
+        });
+      }
+    })().catch(() => undefined).finally(() => {
+      if (this.#prewarmInFlight === task) this.#prewarmInFlight = undefined;
+    });
+    this.#prewarmInFlight = task;
+  }
+
+  /**
+   * Pre-compile a completed `fabric_exec` program on `toolcall_end` (while
+   * trailing tokens or sibling tool calls stream before `message_end`).
+   */
+  precompileCode(toolCallId: string, sourceCode: string, context: ExtensionContext): void {
+    if (this.config.executor.kernel === "python") return;
+    const enforce = this.config.schema.mode === "enforce";
+    const runtimeKind = `typescript:${enforce ? "quickjs" : this.config.executor.runtime}`;
+    const effectiveFullCodeMode = this.config.fullCodeMode || enforce;
+    const codemodeProfile = this.config.executor.codemodeProfile;
+    const typeCheckMode = this.config.executor.typeCheck;
+    void (async () => {
+      let runtime = this.#runtimeKind === runtimeKind ? this.#runtime : undefined;
+      if (!runtime) {
+        const { TypeScriptKernelRuntime } = await import("./runtime/typescript-kernel.js");
+        runtime = new TypeScriptKernelRuntime(enforce ? "quickjs" : this.config.executor.runtime, { standby: true });
+        this.#runtime = runtime;
+        this.#runtimeKind = runtimeKind;
+      }
+      const unavailable = this.registry.unavailableProviders().map((entry) => entry.name);
+      const coreOverrides = this.capturedTools?.list().map((entry) => ({
+        name: entry.name, inputSchema: entry.definition.parameters,
+      })) ?? [];
+      const guestTypeSources = await this.registry.guestTypeSources({
+        cwd: context.cwd,
+        signal: undefined,
+        parentToolCallId: toolCallId,
+        nestedToolCallId: `${toolCallId}_precompile`,
+        extensionContext: context,
+        update() {},
+        ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
+      }, { code: sourceCode });
+      const providerGlobals = guestTypeSources.providers?.map((source) => source.provider) ?? [];
+      const { code: preparedCode, checked } = (runtime as TypeScriptKernelRuntime).prepare(
+        sourceCode,
+        effectiveFullCodeMode,
+        unavailable,
+        guestTypeSources,
+        coreOverrides,
+        false,
+        codemodeProfile,
+        typeCheckMode,
+      );
+      this.#precompiled = {
+        toolCallId,
+        code: sourceCode,
+        runtimeKind,
+        fullCodeMode: effectiveFullCodeMode,
+        codemodeProfile,
+        typeCheckMode,
+        preparedCode,
+        checked,
+        guestTypeSources,
+        providerGlobals,
+      };
+    })().catch(() => undefined);
+  }
+
+  /** Dispose standby runtime workers/contexts cleanly on session reset/shutdown. */
+  dispose(): void {
+    this.#precompiled = undefined;
+    (this.#runtime as { dispose?(): void } | undefined)?.dispose?.();
   }
 
   async execute(options: FabricExecutionOptions): Promise<FabricExecutionResult> {
@@ -437,13 +600,13 @@ export class FabricExecutionService {
     if (!runtime) {
       if (monty) {
         const { MontyRuntime } = await import("./runtime/monty-runtime.js");
-        runtime = new MontyRuntime();
+        runtime = new MontyRuntime({ warmPool: true });
       } else if (python) {
         const { CPythonRuntime } = await import("./runtime/cpython-runtime.js");
-        runtime = new CPythonRuntime(this.config.executor.cpython.binary, enforce);
+        runtime = new CPythonRuntime(this.config.executor.cpython.binary, enforce, { standby: true });
       } else {
         const { TypeScriptKernelRuntime } = await import("./runtime/typescript-kernel.js");
-        runtime = new TypeScriptKernelRuntime(enforce ? "quickjs" : this.config.executor.runtime);
+        runtime = new TypeScriptKernelRuntime(enforce ? "quickjs" : this.config.executor.runtime, { standby: true });
       }
       this.#runtime = runtime;
       this.#runtimeKind = runtimeKind;
@@ -464,29 +627,108 @@ export class FabricExecutionService {
     const piToolCanonicalFields = Object.fromEntries(coreOverrides
       .filter((entry) => PI_CORE_TOOL_NAME_SET.has(entry.name))
       .map((entry) => [entry.name, Object.keys((entry.inputSchema as { properties?: object }).properties ?? {})]));
-    if (!python) {
-      // TypeScript alone consumes live schemas as compiler declarations. Python
-      // compiles in CPython; both kernels share authoritative registry validation.
-      guestTypeSources = await this.registry.guestTypeSources({
+    const offered = journalOffer(offeredFence);
+    let zeroVmPlan: ZeroVmPlan | undefined;
+    if (
+      !python &&
+      this.config.executor.zeroVmBypass !== false &&
+      offered === undefined &&
+      codemodeProfile === "additive"
+    ) {
+      const prelimGlobals = this.registry.providerGlobals({
         cwd: options.context.cwd,
         signal: options.signal,
         parentToolCallId: options.parentToolCallId,
-        nestedToolCallId: `${options.parentToolCallId}_typedecls`,
+        nestedToolCallId: `${options.parentToolCallId}_zvm_globals`,
         extensionContext: options.context,
         update() {},
         ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
-      }, { code: options.code });
-      providerGlobals = guestTypeSources.providers?.map((source) => source.provider) ?? [];
-      ({ code, checked } = (runtime as TypeScriptKernelRuntime).prepare(
-        options.code,
-        effectiveFullCodeMode,
-        [...unavailable.keys()],
-        guestTypeSources,
-        coreOverrides,
-        false,
-        codemodeProfile,
-      ));
-    } else {
+      });
+      const unavailableSet = new Set(unavailable.keys());
+      if (!effectiveFullCodeMode) {
+        unavailableSet.add("pi");
+        unavailableSet.add("extensions");
+      }
+      const { detectZeroVmPlan } = await loadZeroVmBypass();
+      const candidate = detectZeroVmPlan(options.code, {
+        ...(options.strings ? { strings: options.strings } : {}),
+        unavailableProviders: unavailableSet,
+        providerGlobals: prelimGlobals,
+        piToolCanonicalFields,
+      });
+      if (candidate) {
+        const calls = candidate.kind === "single" ? [candidate.call] : candidate.calls;
+        let validForBypass = true;
+        const probeCtx = {
+          cwd: options.context.cwd,
+          signal: options.signal,
+          parentToolCallId: options.parentToolCallId,
+          nestedToolCallId: `${options.parentToolCallId}_zvm_probe`,
+          extensionContext: options.context,
+          update() {},
+          ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
+        };
+        for (const call of calls) {
+          try {
+            const desc = await this.registry.describe(call.ref, probeCtx);
+            const effSchema = effectiveInputSchema(desc.ref, desc.inputSchema) as Record<string, unknown>;
+            if (validationMessage(effSchema, call.args) !== undefined) {
+              validForBypass = false;
+              break;
+            }
+          } catch {
+            validForBypass = false;
+            break;
+          }
+        }
+        if (validForBypass) {
+          zeroVmPlan = candidate;
+          providerGlobals = prelimGlobals;
+        }
+      }
+    }
+    if (!python && !zeroVmPlan) {
+      // Reuse pre-compiled result from `toolcall_end` when identical, otherwise compile now.
+      const pre = this.#precompiled;
+      if (
+        pre &&
+        pre.toolCallId === options.parentToolCallId &&
+        pre.code === options.code &&
+        pre.runtimeKind === runtimeKind &&
+        pre.fullCodeMode === effectiveFullCodeMode &&
+        pre.codemodeProfile === codemodeProfile &&
+        pre.typeCheckMode === this.config.executor.typeCheck
+      ) {
+        this.#precompiled = undefined;
+        guestTypeSources = pre.guestTypeSources;
+        providerGlobals = pre.providerGlobals;
+        code = pre.preparedCode;
+        checked = pre.checked;
+      } else {
+        // TypeScript alone consumes live schemas as compiler declarations. Python
+        // compiles in CPython; both kernels share authoritative registry validation.
+        guestTypeSources = await this.registry.guestTypeSources({
+          cwd: options.context.cwd,
+          signal: options.signal,
+          parentToolCallId: options.parentToolCallId,
+          nestedToolCallId: `${options.parentToolCallId}_typedecls`,
+          extensionContext: options.context,
+          update() {},
+          ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
+        }, { code: options.code });
+        providerGlobals = guestTypeSources.providers?.map((source) => source.provider) ?? [];
+        ({ code, checked } = (runtime as TypeScriptKernelRuntime).prepare(
+          options.code,
+          effectiveFullCodeMode,
+          [...unavailable.keys()],
+          guestTypeSources,
+          coreOverrides,
+          false,
+          codemodeProfile,
+          this.config.executor.typeCheck,
+        ));
+      }
+    } else if (python) {
       providerGlobals = this.registry.providerGlobals({
         cwd: options.context.cwd,
         signal: options.signal,
@@ -1000,7 +1242,6 @@ export class FabricExecutionService {
     });
     try {
       // Accept only after setup: from here every effect must cross the bridge.
-      const offered = journalOffer(offeredFence);
       // A resume skips accept: the worker refuses it there, so a Fabric that
       // cannot read the journal never reruns a recorded call from the start.
       if (fence && offered?.digest === undefined) await fence.accept();
@@ -1064,12 +1305,109 @@ export class FabricExecutionService {
           refusal = error.message;
         }
       }
-      sandboxResult = refusal !== undefined ? {
-        value: undefined,
-        logs: [],
-        terminationReason: "runtime_error",
-        error: refusal,
-      } : await runtime.execute(
+      if (refusal !== undefined) {
+        sandboxResult = {
+          value: undefined,
+          logs: [],
+          terminationReason: "runtime_error",
+          error: refusal,
+        };
+      } else if (zeroVmPlan) {
+        const plan = zeroVmPlan;
+        const zvmAbort = new AbortController();
+        const deadlineMs = options.hardTimeoutMs ?? effectiveTimeoutMs;
+        let timedOut = false;
+        const onOuterAbort = () => zvmAbort.abort(options.signal?.reason);
+        if (options.signal?.aborted) onOuterAbort();
+        else options.signal?.addEventListener("abort", onOuterAbort, { once: true });
+        const zvmCalls = plan.kind === "single" ? [plan.call] : plan.calls;
+        const floor = zvmCalls.reduce(
+          (maxMs, c) => Math.max(maxMs, minimumTimeoutMsForHostCall(c.ref, c.args) ?? 0),
+          deadlineMs,
+        );
+        const boundedMs = options.hardTimeoutMs !== undefined
+          ? options.hardTimeoutMs
+          : Math.min(floor, this.config.executor.maxTimeoutMs);
+        let deadlineAt = Number.isFinite(boundedMs) ? Date.now() + Math.max(1, boundedMs) : Infinity;
+        let deadlineTimer: NodeJS.Timeout | undefined;
+        const setZvmDeadline = (next: number | undefined): void => {
+          if (next === currentDeadlineAt) return;
+          currentDeadlineAt = next;
+          emit();
+        };
+        const scheduleZvmDeadline = (): void => {
+          if (deadlineTimer) {
+            clearTimeout(deadlineTimer);
+            deadlineTimer = undefined;
+          }
+          setZvmDeadline(Number.isFinite(deadlineAt) ? deadlineAt : undefined);
+          if (!Number.isFinite(deadlineAt)) return;
+          deadlineTimer = setTimeout(() => {
+            timedOut = true;
+            zvmAbort.abort(new Error(`Execution timed out after ${boundedMs}ms`));
+          }, Math.min(2_147_483_647, Math.max(1, deadlineAt - Date.now())));
+          deadlineTimer.unref?.();
+        };
+        const zvmHumanWait = new HumanWaitDeadlinePause({
+          remainingMs: () => deadlineAt - Date.now(),
+          suspend: () => {
+            if (deadlineTimer) {
+              clearTimeout(deadlineTimer);
+              deadlineTimer = undefined;
+            }
+            deadlineAt = Infinity;
+            setZvmDeadline(undefined);
+          },
+          resume: (remainingMs) => {
+            deadlineAt = Date.now() + remainingMs;
+            scheduleZvmDeadline();
+          },
+        });
+        scheduleZvmDeadline();
+        try {
+          const runOne = async (call: { ref: string; args: Record<string, unknown> }) => {
+            const waitsForHuman = options.hardTimeoutMs === undefined && isHumanWaitHostCall(call.ref, call.args);
+            if (waitsForHuman) zvmHumanWait.enter();
+            try {
+              return await invokeAction(
+                call.ref,
+                call.args,
+                { ...baseContext, signal: zvmAbort.signal },
+                options.hardTimeoutMs === undefined ? (wait) => zvmHumanWait.run(wait) : undefined,
+              );
+            } finally {
+              if (waitsForHuman) zvmHumanWait.leave();
+            }
+          };
+          let value: unknown;
+          if (plan.kind === "single") {
+            value = await runOne(plan.call);
+          } else if (plan.kind === "all") {
+            value = await Promise.all(plan.calls.map(runOne));
+          } else {
+            const values = await Promise.all(plan.calls.map(runOne));
+            const resultObj: Record<string, unknown> = {};
+            for (const { key, index } of plan.propertyMap) {
+              resultObj[key] = values[index];
+            }
+            value = resultObj;
+          }
+          sandboxResult = { value, logs: [], terminationReason: "completed" };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          sandboxResult = {
+            value: undefined,
+            logs: [],
+            terminationReason: options.signal?.aborted ? "aborted" : timedOut ? "timed_out" : "runtime_error",
+            error: options.signal?.aborted ? "Execution cancelled" : message,
+          };
+        } finally {
+          if (deadlineTimer) clearTimeout(deadlineTimer);
+          setZvmDeadline(undefined);
+          options.signal?.removeEventListener("abort", onOuterAbort);
+        }
+      } else {
+        sandboxResult = await runtime.execute(
         code,
         hostCall = async (ref, args, runtimeSignal, humanWait, call) => {
           const callContext = { ...baseContext, signal: runtimeSignal, ...(call ? { journalSeq: call.seq } : {}) };
@@ -1486,6 +1824,7 @@ export class FabricExecutionService {
           },
         },
       );
+      }
       try {
         classifierUsages.push(...nativeTransaction.finish(sandboxResult.terminationReason === "completed" && !options.signal?.aborted));
         nativeFinished = true;

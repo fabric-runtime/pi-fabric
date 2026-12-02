@@ -1,10 +1,16 @@
-import type { FabricExecutorRuntime } from "../config.js";
+import type { FabricExecutorRuntime, FabricExecutorTypeCheckMode } from "../config.js";
 import type { FabricGuestTypeSources } from "../protocol.js";
 import type { FabricKernelRuntime, FabricHostCall, FabricSandboxOptions } from "./kernel.js";
 import { QuickJsRuntime } from "./quickjs-runtime.js";
 import { BunProcessRuntime, NodeProcessRuntime } from "./node-process-runtime.js";
 import { repairFabricGuestCode } from "./guest-code-repair.js";
-import { typeCheckFabricCode, wrapFabricGuestCode, type FabricTypeCheckResult } from "./type-checker.js";
+import {
+  fastTypeCheckFabricCode,
+  prewarmTypeChecker,
+  typeCheckFabricCode,
+  wrapFabricGuestCode,
+  type FabricTypeCheckResult,
+} from "./type-checker.js";
 import { guestTypeDeclarations } from "./guest-types.js";
 import { buildDynamicGuestDeclarations } from "./dynamic-guest-types.js";
 import { buildCoreOverrideGuestDeclarations, type FabricCoreOverrideTypeSource } from "./core-override-guest-types.js";
@@ -14,11 +20,11 @@ import { buildCoreOverrideGuestDeclarations, type FabricCoreOverrideTypeSource }
 export class TypeScriptKernelRuntime implements FabricKernelRuntime {
   readonly #runtime: FabricKernelRuntime;
 
-  constructor(runtime: FabricExecutorRuntime) {
+  constructor(runtime: FabricExecutorRuntime, options?: { standby?: boolean }) {
     this.#runtime = runtime === "node-process"
-      ? new NodeProcessRuntime()
+      ? new NodeProcessRuntime("node", options)
       : runtime === "bun-process"
-        ? new BunProcessRuntime()
+        ? new BunProcessRuntime(options)
         : new QuickJsRuntime();
   }
 
@@ -30,6 +36,7 @@ export class TypeScriptKernelRuntime implements FabricKernelRuntime {
     overrides: FabricCoreOverrideTypeSource[],
     includeTypeCorrectness = false,
     codemodeProfile: "additive" | "native" = "additive",
+    typeCheckMode: FabricExecutorTypeCheckMode = "full",
   ): { code: string; checked: FabricTypeCheckResult } {
     // Native scripts are JavaScript, not repaired/type-checked TypeScript.
     // Dispatch still validates every tool argument and applies all policy.
@@ -38,12 +45,53 @@ export class TypeScriptKernelRuntime implements FabricKernelRuntime {
     const coreOverrides = fullCodeMode
       ? buildCoreOverrideGuestDeclarations(overrides)
       : undefined;
-    const checked = typeCheckFabricCode(code, guestTypeDeclarations(fullCodeMode, {
+    const declarations = guestTypeDeclarations(fullCodeMode, {
       excludeGlobals: unavailable,
       dynamic: buildDynamicGuestDeclarations(sources),
       ...(coreOverrides ? { coreOverrides } : {}),
-    }), includeTypeCorrectness);
+    });
+    const checked = typeCheckMode === "fast" && !includeTypeCorrectness
+      ? fastTypeCheckFabricCode(code, declarations, {
+          unavailableGlobals: unavailable,
+          providerGlobals: sources.providers?.map((entry) => entry.provider) ?? [],
+          includeTypeCorrectness,
+        })
+      : typeCheckFabricCode(code, declarations, includeTypeCorrectness);
     return { code, checked };
+  }
+
+  /** Pre-warm the QuickJS/Node standby worker and (when full type-checking) the TypeScript checker. */
+  prewarm(options: {
+    fullCodeMode: boolean;
+    unavailable: string[];
+    codemodeProfile: "additive" | "native";
+    typeCheckMode: FabricExecutorTypeCheckMode;
+    piToolCanonicalFields?: Record<string, string[]>;
+    nativeStoreEnabled?: boolean;
+    providerGlobals?: readonly string[];
+    memoryLimitBytes?: number;
+  }): void {
+    const inner = this.#runtime as {
+      prewarm?(opts?: Record<string, unknown>): void;
+    };
+    inner.prewarm?.({
+      piToolCanonicalFields: options.piToolCanonicalFields,
+      nativeStoreEnabled: options.nativeStoreEnabled,
+      codemodeProfile: options.codemodeProfile,
+      nativeToolsEnabled: true,
+      providerGlobals: options.providerGlobals,
+      memoryLimitBytes: options.memoryLimitBytes,
+    });
+    if (options.codemodeProfile !== "native" && options.typeCheckMode === "full") {
+      prewarmTypeChecker(guestTypeDeclarations(options.fullCodeMode, {
+        excludeGlobals: options.unavailable,
+      }));
+    }
+  }
+
+  dispose(): void {
+    const inner = this.#runtime as { dispose?(): void };
+    inner.dispose?.();
   }
 
   execute(code: string, hostCall: FabricHostCall, options: FabricSandboxOptions) {

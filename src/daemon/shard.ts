@@ -29,7 +29,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { AgentUsage } from "../agents/types.js";
 import { validateAgentResult } from "../agents/result.js";
 import { DecisionStore } from "../decisions/store.js";
-import { createFabricExtension, FabricDurableRefusal, type FabricDurableProvider } from "../durable-extension.js";
+import { createFabricExtension, FabricDurableRefusal, prewarmFabricDurableKernel, type FabricDurableProvider } from "../durable-extension.js";
 import { MeshStore } from "../mesh/store.js";
 import { StateStore } from "../state/store.js";
 import {
@@ -71,6 +71,7 @@ import {
   type DaemonConversationMeta,
 } from "./policy-extension.js";
 import { createDaemonCodingExtensions, DAEMON_CODING_TOOL_NAMES } from "./tools.js";
+import { DaemonWorkspaceCache } from "./repo-index.js";
 
 export interface DaemonShardCoordinatorBridge {
   spawnAgent(parentMeta: DaemonConversationMeta, request: Record<string, unknown>): Promise<DaemonConversationSummary>;
@@ -289,6 +290,7 @@ export class DaemonShard {
   readonly #watches = new Map<string, { conversationId: string; watch: ConversationWatch }>();
   readonly #activeRuns = new Set<string>();
   readonly #meshStores = new Map<string, MeshStore>();
+  readonly #workspaceCache: DaemonWorkspaceCache;
   #closed = false;
 
   private constructor(
@@ -305,6 +307,7 @@ export class DaemonShard {
     externalToDurable: Map<string, ConversationId>,
     durableToExternal: Map<ConversationId, string>,
     interactiveUiConversations: Set<string>,
+    workspaceCache: DaemonWorkspaceCache,
   ) {
     this.shardId = shardId;
     this.#harness = harness;
@@ -319,6 +322,7 @@ export class DaemonShard {
     this.#durableToExternal = durableToExternal;
     this.#interactiveUiConversations = interactiveUiConversations;
     this.#bridgedCustomTools = piBridge?.customToolNames ?? [];
+    this.#workspaceCache = workspaceCache;
     for (const [name, tool] of toolsByName) this.#toolsByName.set(name, tool);
   }
 
@@ -611,9 +615,11 @@ export class DaemonShard {
     let harnessRef: Harness | undefined;
     let piBridge: PiExtensionBridge | undefined;
 
+    const workspaceCache = new DaemonWorkspaceCache();
     const registry = createRegistry();
-    const codingExtensions = options.replaceCodingTools ? [] : createDaemonCodingExtensions();
+    const codingExtensions = options.replaceCodingTools ? [] : createDaemonCodingExtensions({ workspaceCache });
     const policyExtension = createDaemonPolicyExtension({
+      workspaceCache,
       onApprovalRequested: (approval) => {
         options.bridge.onApprovalRequested(approval);
         const durableId = externalToDurable.get(approval.conversationId);
@@ -829,6 +835,7 @@ export class DaemonShard {
       externalToDurable,
       durableToExternal,
       interactiveUiConversations,
+      workspaceCache,
     );
     for (const [k, v] of meshStores) shard.#meshStores.set(k, v);
     await shard.#rehydrateIndex();
@@ -1115,6 +1122,8 @@ export class DaemonShard {
         submitContent = inputDecision.content;
       }
     }
+    // Warm QuickJS WASM + 1-deep standby context while the model thinks.
+    prewarmFabricDurableKernel();
     const submission = await conversation.submit(
       {
         type: "input",
@@ -1132,6 +1141,8 @@ export class DaemonShard {
 
   async continueConversation(externalId: string): Promise<{ submissionId: number; conversationId: string }> {
     const { conversation, meta } = await this.#resolveConversation(externalId);
+    // Warm QuickJS WASM + 1-deep standby context while the model thinks.
+    prewarmFabricDurableKernel();
     const submission = await conversation.submit({ type: "continue" }, BACKGROUND_CONTEXT);
     this.#trackSubmission(externalId, conversation, submission, meta.schema);
     return { submissionId: Number(submission.id), conversationId: externalId };
@@ -1632,6 +1643,7 @@ export class DaemonShard {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#workspaceCache.dispose();
     await Promise.all([...this.#watches.values()].map((w) => w.watch.stop().catch(() => undefined)));
     this.#watches.clear();
     await this.#piBridge?.close().catch(() => undefined);

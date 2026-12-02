@@ -264,19 +264,19 @@ globalThis.pi = new Proxy({}, {
   },
 });
 const __piToolNames = ${JSON.stringify(PI_CORE_TOOL_NAMES)};
-const __piStrings = (typeof globalThis["π"] === "object" && globalThis["π"] !== null) ? globalThis["π"] : {};
-globalThis["π"] = new Proxy(__piStrings, {
-  get(target, property) {
+let __piStrings = (typeof globalThis["π"] === "object" && globalThis["π"] !== null) ? globalThis["π"] : {};
+globalThis["π"] = new Proxy(Object.create(null), {
+  get(_target, property) {
     if (typeof property === "symbol") return undefined;
     const name = String(property);
     if (name === "then" || name === "toJSON" || name === "constructor") return undefined;
-    if (Object.prototype.hasOwnProperty.call(target, name)) return target[name];
+    if (Object.prototype.hasOwnProperty.call(__piStrings, name)) return __piStrings[name];
     if (__piToolNames.indexOf(name) >= 0) {
       throw new Error(
         "π." + name + " is the strings accessor, not a tool. For the Pi core tool, call pi." + name + "(args)."
       );
     }
-    const provided = Object.keys(target);
+    const provided = Object.keys(__piStrings);
     throw new Error(
       "π." + name + " is not defined. π only exposes keys from the fabric_exec payloads parameter" +
       (provided.length ? " (provided: " + provided.join(", ") + ")" : " (none provided)") +
@@ -284,9 +284,12 @@ globalThis["π"] = new Proxy(__piStrings, {
       " For large or quote-heavy content, keep it in top-level payloads and reference π." + name + " instead of escaping it inside code."
     );
   },
-  ownKeys(target) { return Reflect.ownKeys(target); },
-  getOwnPropertyDescriptor(target, prop) { return Reflect.getOwnPropertyDescriptor(target, prop); },
-  has(target, prop) { return Object.prototype.hasOwnProperty.call(target, prop); }
+  ownKeys() { return Reflect.ownKeys(__piStrings); },
+  getOwnPropertyDescriptor(_target, prop) {
+    const desc = Reflect.getOwnPropertyDescriptor(__piStrings, prop);
+    return desc ? { ...desc, configurable: true } : undefined;
+  },
+  has(_target, prop) { return Object.prototype.hasOwnProperty.call(__piStrings, prop); }
 });
 // Stable providers share a lazy dispatch proxy; the guest declarations keep
 // their known actions typed while the registry remains the runtime authority.
@@ -572,9 +575,16 @@ globalThis.mcp = new Proxy({}, {
   },
 });
 let __workflowSpentTokens = 0;
-const __workflowBudgetTotal = Number.isFinite(globalThis.__fabricTokenBudget)
+let __workflowBudgetTotal = Number.isFinite(globalThis.__fabricTokenBudget)
   ? Math.max(0, globalThis.__fabricTokenBudget)
   : Number.POSITIVE_INFINITY;
+globalThis.__fabricConfigureTurn = (strings, budget) => {
+  delete globalThis.__fabricConfigureTurn;
+  if (strings && typeof strings === "object") __piStrings = strings;
+  __workflowBudgetTotal = Number.isFinite(budget)
+    ? Math.max(0, budget)
+    : Number.POSITIVE_INFINITY;
+};
 const __recordAgentUsage = (result) => {
   const usage = result && result.usage;
   if (usage) __workflowSpentTokens += Number(usage.input || 0) + Number(usage.output || 0);
@@ -850,10 +860,260 @@ const disposeQuickJsContext = (context: any): void => {
   }
 };
 
+const OPAQUE_BLOB_MIN_CHARS = 16_384;
+const OPAQUE_BLOB_KEY = "__fabricBlobRef";
+
+/**
+ * Sound static check: returns true only when every `pi.read(...)` result in
+ * `code` is passed through verbatim (into `return`, object/array literals, or
+ * arguments of another call) without any property access, indexing, `typeof`,
+ * concatenation, or user-function inspection inside the guest.
+ */
+const canUseOpaqueReadHandles = (code: string): boolean => {
+  if (!code.includes("pi.read")) return false;
+  let source: ts.SourceFile;
+  try {
+    source = ts.createSourceFile(
+      "opaque-check.ts",
+      `async function __fabricProgram() {\n${code}\n}`,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS,
+    );
+  } catch {
+    return false;
+  }
+  const trackedNames = new Set<string>();
+  const isPiReadCall = (node: ts.Node): boolean =>
+    ts.isCallExpression(node) &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    ts.isIdentifier(node.expression.expression) &&
+    node.expression.expression.text === "pi" &&
+    node.expression.name.text === "read";
+
+  const isSafeReadParent = (node: ts.Node): boolean => {
+    const parent = node.parent;
+    if (!parent) return false;
+    if (ts.isAwaitExpression(parent)) return isSafeReadParent(parent);
+    if (ts.isParenthesizedExpression(parent)) return isSafeReadParent(parent);
+    if (ts.isReturnStatement(parent)) return true;
+    if (ts.isArrayLiteralExpression(parent)) return true;
+    if (ts.isPropertyAssignment(parent) && parent.initializer === node) return true;
+    if (ts.isShorthandPropertyAssignment(parent)) return true;
+    if (ts.isVariableDeclaration(parent) && parent.initializer === node) {
+      if (ts.isIdentifier(parent.name)) {
+        trackedNames.add(parent.name.text);
+        return true;
+      }
+      return false;
+    }
+    if (ts.isCallExpression(parent)) {
+      // Allow Promise.all([...]) wrapping read calls. Never pass an opaque handle
+      // into arbitrary function calls (e.g. JSON.stringify, console.log, Object.keys).
+      if (
+        ts.isPropertyAccessExpression(parent.expression) &&
+        ts.isIdentifier(parent.expression.expression) &&
+        parent.expression.expression.text === "Promise" &&
+        parent.expression.name.text === "all"
+      ) {
+        return isSafeReadParent(parent);
+      }
+    }
+    return false;
+  };
+
+  let safe = true;
+  let sawRead = false;
+  const collectCalls = (node: ts.Node): void => {
+    if (!safe) return;
+    if (isPiReadCall(node)) {
+      sawRead = true;
+      if (!isSafeReadParent(node)) {
+        safe = false;
+        return;
+      }
+    }
+    // Check `const [a, b] = await Promise.all([pi.read(...), ...])`
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isArrayBindingPattern(node.name) &&
+      node.initializer &&
+      ts.isAwaitExpression(node.initializer) &&
+      ts.isCallExpression(node.initializer.expression) &&
+      ts.isPropertyAccessExpression(node.initializer.expression.expression) &&
+      ts.isIdentifier(node.initializer.expression.expression.expression) &&
+      node.initializer.expression.expression.expression.text === "Promise" &&
+      node.initializer.expression.expression.name.text === "all"
+    ) {
+      for (const el of node.name.elements) {
+        if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) trackedNames.add(el.name.text);
+        else { safe = false; return; }
+      }
+    }
+    ts.forEachChild(node, collectCalls);
+  };
+  collectCalls(source);
+  if (!safe || !sawRead) return false;
+  if (trackedNames.size === 0) return true;
+
+  // Verify every reference to a tracked variable is only used in a safe pass-through position.
+  const verifyUses = (node: ts.Node): void => {
+    if (!safe) return;
+    if (ts.isIdentifier(node) && trackedNames.has(node.text)) {
+      const parent = node.parent;
+      if (!parent) { safe = false; return; }
+      if ((ts.isVariableDeclaration(parent) || ts.isBindingElement(parent)) && parent.name === node) return;
+      if (ts.isPropertyAssignment(parent) && parent.name === node) return;
+      if (ts.isReturnStatement(parent) && parent.expression === node) return;
+      if (ts.isArrayLiteralExpression(parent)) return;
+      if (ts.isPropertyAssignment(parent) && parent.initializer === node) return;
+      if (ts.isShorthandPropertyAssignment(parent) && parent.name === node) return;
+      safe = false;
+      return;
+    }
+    ts.forEachChild(node, verifyUses);
+  };
+  verifyUses(source);
+  return safe;
+};
+
+interface StandbyQuickJsSlot {
+  setupKey: string;
+  context: any;
+  jsonObject: any;
+  jsonParse: any;
+  setHostHandler(fn: ((refHandle: any, argsHandle: any) => any) | undefined): void;
+  setPrintHandler(fn: ((...handles: any[]) => void) | undefined): void;
+  dispose(): void;
+}
+
 export class QuickJsRuntime {
   readonly #wasmModule: WebAssembly.Module | undefined;
+  #standby: StandbyQuickJsSlot | undefined;
+  #replenishTimer: ReturnType<typeof setTimeout> | undefined;
+  #disposed = false;
+
   constructor(options: QuickJsRuntimeOptions = {}) {
     this.#wasmModule = options.wasmModule;
+  }
+
+  /** Pre-warm the QuickJS WASM module and a 1-deep single-use standby context during streaming. */
+  prewarm(setupOptions: {
+    piToolCanonicalFields?: Record<string, string[]>;
+    nativeStoreEnabled?: boolean;
+    codemodeProfile?: "additive" | "native";
+    nativeToolsEnabled?: boolean;
+    providerGlobals?: readonly string[];
+  } = {}): void {
+    if (this.#disposed) return;
+    const setupKey = guestSetupSource(
+      setupOptions.piToolCanonicalFields,
+      setupOptions.nativeStoreEnabled,
+      setupOptions.codemodeProfile,
+      setupOptions.nativeToolsEnabled,
+      setupOptions.providerGlobals,
+    );
+    if (this.#standby?.setupKey === setupKey) return;
+    void quickJsModule(this.#wasmModule).then((module) => {
+      if (this.#disposed || this.#standby?.setupKey === setupKey) return;
+      this.#disposeStandby();
+      try {
+        this.#standby = this.#buildStandbySlot(module, setupKey);
+      } catch {
+        // Pre-warm is opportunistic; normal execute builds a fresh context.
+      }
+    }, () => undefined);
+  }
+
+  dispose(): void {
+    if (this.#replenishTimer !== undefined) {
+      clearTimeout(this.#replenishTimer);
+      this.#replenishTimer = undefined;
+    }
+    this.#disposeStandby();
+  }
+
+  #disposeStandby(): void {
+    const slot = this.#standby;
+    this.#standby = undefined;
+    if (slot) {
+      try { slot.dispose(); } catch { /* best effort */ }
+    }
+  }
+
+  #buildStandbySlot(module: QuickJsModule, setupKey: string): StandbyQuickJsSlot {
+    const context = module.newContext();
+    const jsonObject = context.getProp(context.global, "JSON");
+    const jsonParse = context.getProp(jsonObject, "parse");
+    let hostHandler: ((refHandle: any, argsHandle: any) => any) | undefined;
+    let printHandler: ((...handles: any[]) => void) | undefined;
+    try {
+      const hostFunction = context.newFunction("__fabricHostCall", (refHandle: any, argsHandle: any) => {
+        if (!hostHandler) return context.undefined;
+        return hostHandler(refHandle, argsHandle);
+      });
+      context.setProp(context.global, "__fabricHostCall", hostFunction);
+      hostFunction.dispose();
+
+      const printFunction = context.newFunction("print", (...handles: any[]) => {
+        printHandler?.(...handles);
+      });
+      context.setProp(context.global, "print", printFunction);
+      printFunction.dispose();
+
+      const emptyStrings = context.newObject();
+      context.setProp(context.global, "π", emptyStrings);
+      emptyStrings.dispose();
+      const budget = context.newNumber(Number.POSITIVE_INFINITY);
+      context.setProp(context.global, "__fabricTokenBudget", budget);
+      budget.dispose();
+
+      const setupResult = context.evalCode(setupKey, "pi-fabric-setup.js");
+      if (setupResult.error) {
+        const message = formatValue(context.dump(setupResult.error));
+        setupResult.error.dispose();
+        throw new Error(message);
+      }
+      setupResult.value.dispose();
+    } catch (error) {
+      jsonParse.dispose();
+      jsonObject.dispose();
+      disposeQuickJsContext(context);
+      throw error;
+    }
+    return {
+      setupKey,
+      context,
+      jsonObject,
+      jsonParse,
+      setHostHandler(fn) { hostHandler = fn; },
+      setPrintHandler(fn) { printHandler = fn; },
+      dispose() {
+        hostHandler = undefined;
+        printHandler = undefined;
+        jsonParse.dispose();
+        jsonObject.dispose();
+        disposeQuickJsContext(context);
+      },
+    };
+  }
+
+  #scheduleStandbyReplenish(module: QuickJsModule, setupKey: string): void {
+    if (this.#disposed || this.#standby?.setupKey === setupKey || this.#replenishTimer !== undefined) return;
+    const timer = setTimeout(() => {
+      this.#replenishTimer = undefined;
+      if (this.#disposed || this.#standby?.setupKey === setupKey) return;
+      this.#disposeStandby();
+      try {
+        this.#standby = this.#buildStandbySlot(module, setupKey);
+      } catch {
+        // Opportunistic warm-up failure never surfaces.
+      }
+    }, 0);
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
+    this.#replenishTimer = timer;
   }
 
   async execute(
@@ -915,10 +1175,68 @@ export class QuickJsRuntime {
       };
     }
     const module = await quickJsModule(this.#wasmModule);
-    const context = module.newContext();
+    const setupKey = guestSetupSource(
+      options.piToolCanonicalFields,
+      options.nativeStoreEnabled,
+      options.codemodeProfile,
+      options.nativeToolsEnabled,
+      options.providerGlobals,
+    );
+    const eligibleStandby = !this.#disposed && options.memoryLimitBytes >= 4 * 1024 * 1024;
+    let standbySlot: StandbyQuickJsSlot | undefined;
+    if (eligibleStandby && this.#standby?.setupKey === setupKey) {
+      standbySlot = this.#standby;
+      this.#standby = undefined;
+    }
+    const context = standbySlot ? standbySlot.context : module.newContext();
     const runtime = context.runtime;
-    const jsonObject = context.getProp(context.global, "JSON");
-    const jsonParse = context.getProp(jsonObject, "parse");
+    const jsonObject = standbySlot ? standbySlot.jsonObject : context.getProp(context.global, "JSON");
+    const jsonParse = standbySlot ? standbySlot.jsonParse : context.getProp(jsonObject, "parse");
+    const useOpaqueBlobs = !options.journal && canUseOpaqueReadHandles(code);
+    const opaqueBlobs = new Map<string, string>();
+    let nextBlobId = 1;
+    const materializeBlobs = (value: unknown): unknown => {
+      if (!useOpaqueBlobs || opaqueBlobs.size === 0 || value === null || typeof value !== "object") return value;
+      if (Array.isArray(value)) {
+        let changed = false;
+        const mapped = value.map((item) => {
+          const next = materializeBlobs(item);
+          if (next !== item) changed = true;
+          return next;
+        });
+        return changed ? mapped : value;
+      }
+      const record = value as Record<string, unknown>;
+      const blobId = record[OPAQUE_BLOB_KEY];
+      if (typeof blobId === "string" && opaqueBlobs.has(blobId) && Object.keys(record).length === 1) {
+        return opaqueBlobs.get(blobId);
+      }
+      let changed = false;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(record)) {
+        const next = materializeBlobs(v);
+        if (next !== v) changed = true;
+        out[k] = next;
+      }
+      return changed ? out : value;
+    };
+    const toGuestValueHandle = (reference: string, value: unknown): any => {
+      if (
+        useOpaqueBlobs &&
+        reference === "pi.read" &&
+        typeof value === "string" &&
+        value.length >= OPAQUE_BLOB_MIN_CHARS
+      ) {
+        const id = `__fb_${nextBlobId++}`;
+        opaqueBlobs.set(id, value);
+        const obj = context.newObject();
+        const idHandle = context.newString(id);
+        context.setProp(obj, OPAQUE_BLOB_KEY, idHandle);
+        idHandle.dispose();
+        return obj;
+      }
+      return jsonHandle(context, jsonObject, jsonParse, value);
+    };
     const executionStartedAt = Date.now();
     let effectiveTimeoutMs = options.timeoutMs;
     let executionDeadlineAt = executionStartedAt + effectiveTimeoutMs;
@@ -1195,7 +1513,7 @@ export class QuickJsRuntime {
           .then((value) => {
             if (closing || promise.alive === false) return;
             cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
-            const handle = jsonHandle(context, jsonObject, jsonParse, value);
+            const handle = toGuestValueHandle(reference, value);
             promise.resolve(handle);
             handle.dispose();
           })
@@ -1265,49 +1583,44 @@ export class QuickJsRuntime {
     };
 
     try {
-      const hostFunction = context.newFunction(
-        "__fabricHostCall",
-        (referenceHandle: any, argsHandle: any) => {
-          const reference = context.getString(referenceHandle);
-          const dumpedArgs = context.dump(argsHandle);
-          const args =
-            typeof dumpedArgs === "object" && dumpedArgs !== null && !Array.isArray(dumpedArgs)
-              ? (dumpedArgs as Record<string, unknown>)
-              : {};
-          const seq = journal ? issued++ : -1;
-          extendExecutionTimeout(reference, args);
-          const promise = context.newPromise();
-          pendingHostPromises.add(promise);
-          void promise.settled.then(() => pendingHostPromises.delete(promise));
-          if (reference === "fabric.$timer") {
-            if (timerCount >= (options.maxPendingTimers ?? Infinity)) {
-              const errorHandle = context.newError("Guest pending timer limit exceeded");
-              promise.reject(errorHandle);
-              errorHandle.dispose();
-              return promise.handle;
-            }
-            timerCount++;
-            void promise.settled.then(() => {
-              timerCount--;
-            });
-            if (replaying || journalFailure !== undefined) held.set(seq, { ref: reference, args, promise });
-            else startTimer(seq, args, promise);
+      const handleHostCall = (referenceHandle: any, argsHandle: any) => {
+        const reference = context.getString(referenceHandle);
+        const dumpedArgs = materializeBlobs(context.dump(argsHandle));
+        const args =
+          typeof dumpedArgs === "object" && dumpedArgs !== null && !Array.isArray(dumpedArgs)
+            ? (dumpedArgs as Record<string, unknown>)
+            : {};
+        const seq = journal ? issued++ : -1;
+        extendExecutionTimeout(reference, args);
+        const promise = context.newPromise();
+        pendingHostPromises.add(promise);
+        void promise.settled.then(() => pendingHostPromises.delete(promise));
+        if (reference === "fabric.$timer") {
+          if (timerCount >= (options.maxPendingTimers ?? Infinity)) {
+            const errorHandle = context.newError("Guest pending timer limit exceeded");
+            promise.reject(errorHandle);
+            errorHandle.dispose();
             return promise.handle;
           }
-          if (replaying || journalFailure !== undefined) {
-            held.set(seq, { ref: reference, args, promise });
-            return promise.handle;
-          }
-          startHostCall(seq, reference, args, promise);
+          timerCount++;
+          void promise.settled.then(() => {
+            timerCount--;
+          });
+          if (replaying || journalFailure !== undefined) held.set(seq, { ref: reference, args, promise });
+          else startTimer(seq, args, promise);
           return promise.handle;
-        },
-      );
-      context.setProp(context.global, "__fabricHostCall", hostFunction);
-      hostFunction.dispose();
+        }
+        if (replaying || journalFailure !== undefined) {
+          held.set(seq, { ref: reference, args, promise });
+          return promise.handle;
+        }
+        startHostCall(seq, reference, args, promise);
+        return promise.handle;
+      };
 
-      const printFunction = context.newFunction("print", (...handles: any[]) => {
+      const handlePrint = (...handles: any[]) => {
         if (logsTruncated) return;
-        const line = handles.map((handle) => formatValue(context.dump(handle))).join(" ");
+        const line = handles.map((handle) => formatValue(materializeBlobs(context.dump(handle)))).join(" ");
         const remaining = maxLogChars - logChars;
         if (line.length > remaining) {
           if (remaining > 0) logs.push(line.slice(0, remaining));
@@ -1317,41 +1630,71 @@ export class QuickJsRuntime {
         }
         logs.push(line);
         logChars += line.length;
-      });
-      context.setProp(context.global, "print", printFunction);
-      printFunction.dispose();
+      };
 
-      const strings = jsonHandle(context, jsonObject, jsonParse, options.strings ?? {});
-      context.setProp(context.global, "π", strings);
-      strings.dispose();
-      const tokenBudget = context.newNumber(options.tokenBudget ?? Number.POSITIVE_INFINITY);
-      context.setProp(context.global, "__fabricTokenBudget", tokenBudget);
-      tokenBudget.dispose();
+      if (standbySlot) {
+        standbySlot.setHostHandler(handleHostCall);
+        standbySlot.setPrintHandler(handlePrint);
+        const configureFn = context.getProp(context.global, "__fabricConfigureTurn");
+        const strings = jsonHandle(context, jsonObject, jsonParse, options.strings ?? {});
+        const tokenBudget = context.newNumber(options.tokenBudget ?? Number.POSITIVE_INFINITY);
+        try {
+          const configured = context.callFunction(configureFn, context.global, strings, tokenBudget);
+          if (configured.error) {
+            const message = formatValue(context.dump(configured.error));
+            configured.error.dispose();
+            throw new Error(message);
+          }
+          configured.value.dispose();
+        } finally {
+          tokenBudget.dispose();
+          strings.dispose();
+          configureFn.dispose();
+        }
+      } else {
+        const hostFunction = context.newFunction("__fabricHostCall", handleHostCall);
+        context.setProp(context.global, "__fabricHostCall", hostFunction);
+        hostFunction.dispose();
 
-      cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
-      const setupResult = context.evalCode(guestSetupSource(options.piToolCanonicalFields, options.nativeStoreEnabled, options.codemodeProfile, options.nativeToolsEnabled, options.providerGlobals), "pi-fabric-setup.js");
-      if (setupResult.error) {
-        const deadlineExceeded = interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
-        if (deadlineExceeded) timedOut = true;
-        const error = options.signal?.aborted
-          ? "Execution cancelled"
-          : deadlineExceeded
-            ? timeoutMessage()
-            : formatValue(context.dump(setupResult.error));
-        setupResult.error.dispose();
-        abortHostCalls(error);
-        return {
-          value: undefined,
-          logs,
-          terminationReason: options.signal?.aborted
-            ? "aborted"
+        const printFunction = context.newFunction("print", handlePrint);
+        context.setProp(context.global, "print", printFunction);
+        printFunction.dispose();
+
+        const strings = jsonHandle(context, jsonObject, jsonParse, options.strings ?? {});
+        context.setProp(context.global, "π", strings);
+        strings.dispose();
+        const tokenBudget = context.newNumber(options.tokenBudget ?? Number.POSITIVE_INFINITY);
+        context.setProp(context.global, "__fabricTokenBudget", tokenBudget);
+        tokenBudget.dispose();
+
+        cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
+        const setupResult = context.evalCode(setupKey, "pi-fabric-setup.js");
+        if (setupResult.error) {
+          const deadlineExceeded = interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
+          if (deadlineExceeded) timedOut = true;
+          const error = options.signal?.aborted
+            ? "Execution cancelled"
             : deadlineExceeded
-              ? "timed_out"
-              : "runtime_error",
-          error,
-        };
+              ? timeoutMessage()
+              : formatValue(context.dump(setupResult.error));
+          setupResult.error.dispose();
+          abortHostCalls(error);
+          return {
+            value: undefined,
+            logs,
+            terminationReason: options.signal?.aborted
+              ? "aborted"
+              : deadlineExceeded
+                ? "timed_out"
+                : "runtime_error",
+            error,
+          };
+        }
+        setupResult.value.dispose();
+        const delResult = context.evalCode("delete globalThis.__fabricConfigureTurn;", "pi-fabric-setup-clean.js");
+        if (delResult.error) delResult.error.dispose();
+        else delResult.value.dispose();
       }
-      setupResult.value.dispose();
       if (journal) {
         // Pin the clock, Math.random, and the time zone so a resume reproduces
         // the program's calls. The guest clock reads `logicalNow`.
@@ -1474,7 +1817,7 @@ export class QuickJsRuntime {
           error,
         };
       }
-      const value = context.dump(resolution.value);
+      const value = materializeBlobs(context.dump(resolution.value));
       resolution.value.dispose();
       const emittedHandle = context.getProp(context.global, "__fabricEmitted");
       const emitted = context.dump(emittedHandle) as unknown[];
@@ -1540,9 +1883,16 @@ export class QuickJsRuntime {
       if (activePromiseHandle?.alive !== false) activePromiseHandle?.dispose();
       if (executionGate?.alive !== false) executionGate?.dispose();
       pumpJobs();
-      jsonParse.dispose();
-      jsonObject.dispose();
-      disposeQuickJsContext(context);
+      if (standbySlot) {
+        standbySlot.dispose();
+      } else {
+        jsonParse.dispose();
+        jsonObject.dispose();
+        disposeQuickJsContext(context);
+      }
+      if (eligibleStandby && !this.#disposed) {
+        this.#scheduleStandbyReplenish(module, setupKey);
+      }
     }
   }
 }

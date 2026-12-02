@@ -57,6 +57,7 @@ type FabricToolDisplayMode = "full" | "compact";
 export type FabricResultFormat = "auto" | "yaml" | "json" | "text";
 export type FabricPrewalkMode = "in-place" | "trajectory";
 export type FabricExecutorRuntime = "quickjs" | "node-process" | "bun-process";
+export type FabricExecutorTypeCheckMode = "full" | "fast";
 export type FabricConfigScope = "global" | "project";
 type FabricCompactionEngine = "pi" | "fabric";
 type FabricActorScope = "project" | "session";
@@ -77,6 +78,12 @@ interface FabricExecutorConfig {
   runtime: FabricExecutorRuntime;
   /** Add native tool aliases, or opt into Pi's script-level naming/result ergonomics. */
   codemodeProfile: "additive" | "native";
+  /** TypeScript pre-execution gate: "full" (default, incremental tsc) or "fast" (Node C++ stripTypeScriptTypes + lexical global guard with tsc fallback on error). */
+  typeCheck: FabricExecutorTypeCheckMode;
+  /** Bypass tsc + QuickJS for pure literal single-call or flat Promise.all forwarding programs while preserving the full registry/approval/audit pipeline. */
+  zeroVmBypass: boolean;
+  /** Use the zero-heap C11 posix_spawn forwarder for simple direct non-shell pi.bash commands on POSIX. */
+  nativeExecForwarder: boolean;
   timeoutMs: number;
   /** Policy maximum for any executor deadline, including per-invocation
    * requests and per-ref floors. Values above this are visibly normalized. */
@@ -505,6 +512,10 @@ export interface FabricSpeculationConfig {
    * annotations with destructiveHint=true always refuse.
    */
   mcpAllowlist: string[];
+  /** Allow strictly parsed read-only shell commands (`git status/diff/log/show/rev-parse/branch --list`, `wc`, `ls`, `pwd`, `uname`) to speculate with freshness checks when execute approval is allow. */
+  safeBash: boolean;
+  /** Pre-warm QuickJS/compiler/standby zygotes on `toolcall_start` and pre-compile on `toolcall_end`. */
+  prewarm: boolean;
 }
 
 
@@ -580,6 +591,9 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     jevFabric: { binary: "", home: "", timeoutMs: 3_600_000 },
     runtime: "quickjs",
     codemodeProfile: "additive",
+    typeCheck: "full",
+    zeroVmBypass: true,
+    nativeExecForwarder: true,
     timeoutMs: 120_000,
     maxTimeoutMs: 900_000,
     maxCpuSliceMs: 0,
@@ -762,6 +776,8 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     maxBufferBytes: 2 * 1024 * 1024,
     entryTtlMs: 180_000,
     mcpAllowlist: [],
+    safeBash: true,
+    prewarm: true,
   },
   thinking: { bounds: {} },
   foreground: { tools: [], maxTools: 4 },
@@ -1167,6 +1183,15 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
       },
       runtime: executorRuntime,
       codemodeProfile: executor.codemodeProfile === "native" ? "native" : "additive",
+      typeCheck: executor.typeCheck === "fast" ? "fast" : "full",
+      zeroVmBypass: booleanValue(
+        executor.zeroVmBypass,
+        DEFAULT_FABRIC_CONFIG.executor.zeroVmBypass,
+      ),
+      nativeExecForwarder: booleanValue(
+        executor.nativeExecForwarder,
+        DEFAULT_FABRIC_CONFIG.executor.nativeExecForwarder,
+      ),
       maxTimeoutMs: boundedInteger(
         executor.maxTimeoutMs,
         DEFAULT_FABRIC_CONFIG.executor.maxTimeoutMs,
@@ -1769,6 +1794,14 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
             .map((entry) => entry.trim().slice(0, 256)),
         ),
       ].slice(0, 256),
+      safeBash: booleanValue(
+        speculation.safeBash,
+        DEFAULT_FABRIC_CONFIG.speculation.safeBash,
+      ),
+      prewarm: booleanValue(
+        speculation.prewarm,
+        DEFAULT_FABRIC_CONFIG.speculation.prewarm,
+      ),
     },
     thinking: {
       // Bounds are a ceiling policy: malformed values fail closed.

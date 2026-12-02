@@ -244,8 +244,39 @@ const resolveDescriptor = (
 
 const descriptorHash = stableJsonHash;
 
-const actionDescriptorHash = (action: ResolvedFabricAction): string =>
-  descriptorHash({
+interface CachedDescriptorHash {
+  ref: string;
+  description: string;
+  inputSchema: unknown;
+  outputSchema: unknown;
+  risk: string;
+  namespace: unknown;
+  effect: unknown;
+  hash: string;
+}
+
+const descriptorHashCache = new WeakMap<FabricActionDescriptor, CachedDescriptorHash>();
+
+const actionDescriptorHash = (
+  action: ResolvedFabricAction,
+  sourceDescriptor?: FabricActionDescriptor,
+): string => {
+  if (sourceDescriptor) {
+    const cached = descriptorHashCache.get(sourceDescriptor);
+    if (
+      cached &&
+      cached.ref === action.ref &&
+      cached.description === action.description &&
+      cached.inputSchema === action.inputSchema &&
+      cached.outputSchema === action.outputSchema &&
+      cached.risk === action.risk &&
+      cached.namespace === action.namespace &&
+      cached.effect === action.effect
+    ) {
+      return cached.hash;
+    }
+  }
+  const hash = descriptorHash({
     ref: action.ref,
     description: action.description,
     inputSchema: action.inputSchema,
@@ -254,6 +285,20 @@ const actionDescriptorHash = (action: ResolvedFabricAction): string =>
     namespace: action.namespace,
     effect: action.effect,
   });
+  if (sourceDescriptor) {
+    descriptorHashCache.set(sourceDescriptor, {
+      ref: action.ref,
+      description: action.description,
+      inputSchema: action.inputSchema,
+      outputSchema: action.outputSchema,
+      risk: action.risk,
+      namespace: action.namespace,
+      effect: action.effect,
+      hash,
+    });
+  }
+  return hash;
+};
 
 const discoveryTerms = (value: string): string[] =>
   [...value.normalize("NFKC").matchAll(/[\p{L}\p{N}]+/gu)]
@@ -335,7 +380,7 @@ export class ActionRegistry {
   #unavailableResolver: ((name: string) => string | undefined) | undefined;
   #hostPolicy: FabricHostPolicy | undefined;
   #speculation: FabricSpeculationRuntime | undefined;
-  #speculationEligibility: ((action: ResolvedFabricAction) => boolean) | undefined;
+  #speculationEligibility: ((action: ResolvedFabricAction, args?: Record<string, unknown>) => boolean) | undefined;
 
   constructor(readonly toolResultProxy?: FabricNestedToolResultProxy) {
     this.#providerBindings.subscribe(() => this.#speculation?.reset?.());
@@ -348,20 +393,23 @@ export class ActionRegistry {
    */
   setSpeculation(
     runtime: FabricSpeculationRuntime | undefined,
-    eligibility?: (action: ResolvedFabricAction) => boolean,
+    eligibility?: (action: ResolvedFabricAction, args?: Record<string, unknown>) => boolean,
   ): void {
     this.#speculation = runtime;
     this.#speculationEligibility = eligibility;
   }
 
-  #allowsSpeculation(action: ResolvedFabricAction): boolean {
+  #allowsSpeculation(action: ResolvedFabricAction, args?: Record<string, unknown>): boolean {
     const localRead = action.risk === "read" && action.effect?.kind === "none";
     // MCP keeps its conservative network/effect classification. Only the live
     // eligibility callback can attest an allowlisted read; explicit unsafe
     // annotations still refuse even if a custom callback opts it in.
     const mcpRead = action.provider === "mcp" && action.risk === "network" &&
       action.annotations?.destructiveHint !== true && action.annotations?.readOnlyHint !== false;
-    return (localRead || mcpRead) && this.#speculationEligibility?.(structuredClone(action)) === true;
+    // Strictly parsed read-only `pi.bash` commands may speculate only when the
+    // live eligibility gate explicitly attests `safeBash` + `approvals.execute === "allow"`.
+    const safeBashRead = action.ref === "pi.bash" && action.provider === "pi" && action.risk === "execute";
+    return (localRead || mcpRead || safeBashRead) && this.#speculationEligibility?.(structuredClone(action), args) === true;
   }
 
   register(provider: FabricProvider, options: { overwrite?: boolean } = {}): void {
@@ -961,8 +1009,9 @@ export class ActionRegistry {
       const action = resolved.action;
       this.#assertResolvedAllowed(action);
       const providerActionName = resolved.repairedFrom === undefined ? actionName : action.name;
-      const authority = { ref: action.ref, descriptor: actionDescriptorHash(action) };
-      if (expectedDescriptorHash && actionDescriptorHash(action) !== expectedDescriptorHash) {
+      const computedDescriptorHash = actionDescriptorHash(action, resolved.descriptor);
+      const authority = { ref: action.ref, descriptor: computedDescriptorHash };
+      if (expectedDescriptorHash && computedDescriptorHash !== expectedDescriptorHash) {
         throw new FabricResolutionError(`Fabric capability descriptor changed: ${ref}`);
       }
       if (action.effect?.kind !== "scoped") {
@@ -1048,8 +1097,9 @@ export class ActionRegistry {
       const action = resolved.action;
       this.#assertResolvedAllowed(action);
       const providerActionName = resolved.repairedFrom === undefined ? actionName : action.name;
-      const authority = { ref: action.ref, descriptor: actionDescriptorHash(action) };
-      if (expectedDescriptorHash && actionDescriptorHash(action) !== expectedDescriptorHash) {
+      const computedDescriptorHash = actionDescriptorHash(action, resolved.descriptor);
+      const authority = { ref: action.ref, descriptor: computedDescriptorHash };
+      if (expectedDescriptorHash && computedDescriptorHash !== expectedDescriptorHash) {
         throw new FabricResolutionError(`Fabric capability descriptor changed: ${ref}`);
       }
       traceOperation?.resolved(action.provider, action.name);
@@ -1203,7 +1253,7 @@ export class ActionRegistry {
       let providerValue: unknown;
       let providerInvoked = false;
       try {
-      if (this.#speculation && this.#allowsSpeculation(action)) {
+      if (this.#speculation && this.#allowsSpeculation(action, catalog.args)) {
         const served = await runAbortable(context.signal, () =>
           this.#speculation!.tryServe(context.parentToolCallId, ref, snapshotArguments(catalog.args), JSON.stringify([binding.id, authority.descriptor, context.capabilityView?.id ?? null, context.scope?.digest ?? null, context.nativeToolResult === true])));
         if (served.hit) {
@@ -1392,14 +1442,15 @@ export class ActionRegistry {
       if (!descriptor) return undefined;
       const action = resolveDescriptor(provider, descriptor);
       if (this.#hostPolicy?.refDenial(action.provider, action.name)) return undefined;
-      if (expectedDescriptorHash && actionDescriptorHash(action) !== expectedDescriptorHash) {
+      const computedDescriptorHash = actionDescriptorHash(action, descriptor);
+      if (expectedDescriptorHash && computedDescriptorHash !== expectedDescriptorHash) {
         return undefined;
       }
       if (isActiveQuarantine(provider.name, actionName, descriptor.inputSchema)) {
         return undefined;
       }
-      const authority = { ref: action.ref, descriptor: actionDescriptorHash(action) };
-      if (!this.#allowsSpeculation(action)) return undefined;
+      const authority = { ref: action.ref, descriptor: computedDescriptorHash };
+      if (!this.#allowsSpeculation(action, args)) return undefined;
       const effectiveSchema = effectiveInputSchema(
         action.ref,
         action.inputSchema,
@@ -1420,6 +1471,8 @@ export class ActionRegistry {
         applyActiveArgRepairs(action.ref, snapshotArguments(preparedArgs), effectiveSchema),
       ).args;
       if (validationMessage(effectiveSchema, repairedArgs)) return undefined;
+      // Re-check eligibility after argument preparation/normalization (critical for safeBash).
+      if (!this.#allowsSpeculation(action, repairedArgs)) return undefined;
       const nestedToolCallId = `${NESTED_TOOL_CALL_ID_PREFIX}spec-${randomUUID()}`;
       const execute = await this.#preparePlanned(binding, action.name, authority, "speculate", repairedArgs, this.#bindingContext(binding, {
         ...context, nestedToolCallId, update() {}, activity() {},
@@ -1609,7 +1662,7 @@ export class ActionRegistry {
     actionName: string,
     context: FabricInvocationContext,
     allowRepair: boolean,
-  ): Promise<{ action?: ResolvedFabricAction; suggestions: string[]; repairedFrom?: string }> {
+  ): Promise<{ action?: ResolvedFabricAction; descriptor?: FabricActionDescriptor; suggestions: string[]; repairedFrom?: string }> {
     const descriptor = await runAbortable(context.signal, () =>
       this.#providerBindings.trackProvider(provider, () => provider.describe(actionName, context)),
     );
@@ -1619,6 +1672,7 @@ export class ActionRegistry {
     if (descriptor && !isActiveQuarantine(provider.name, actionName, descriptor.inputSchema)) {
       return {
         action: resolveDescriptor(provider, descriptor),
+        descriptor,
         suggestions: [],
         ...(descriptor.name !== actionName ? { repairedFrom: actionName } : {}),
       };
@@ -1639,6 +1693,7 @@ export class ActionRegistry {
       if (catalogDescriptor) {
         return {
           action: resolveDescriptor(provider, catalogDescriptor),
+          descriptor: catalogDescriptor,
           suggestions: [],
           repairedFrom: actionName,
         };
@@ -1656,6 +1711,7 @@ export class ActionRegistry {
       if (repairedDescriptor) {
         return {
           action: resolveDescriptor(provider, repairedDescriptor),
+          descriptor: repairedDescriptor,
           suggestions: [],
           repairedFrom: actionName,
         };

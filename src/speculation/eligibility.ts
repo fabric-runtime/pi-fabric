@@ -1,4 +1,5 @@
 import type { FabricRisk } from "../protocol.js";
+import { parseSafeReadOnlyBashCommand } from "./safe-bash.js";
 
 // Tier A: refs whose speculation is guaranteed correct under the epoch +
 // freshness rules in ./store.ts. Every entry is risk "read" with a declared
@@ -44,6 +45,13 @@ export interface SpeculationActionView {
   };
 }
 
+export interface SpeculationEligibilityOptions {
+  /** Allow strictly parsed read-only shell commands (`git status/diff/log/rev-parse`, `wc`, `ls`, `pwd`, `uname`). */
+  safeBash?: boolean;
+  /** Prepared or literal call arguments, required to authorize `safeBash` candidates. */
+  args?: Record<string, unknown>;
+}
+
 /** Match `server.tool` / `server.*` allowlist patterns against an MCP ref tail. */
 export const mcpAllowlistMatch = (
   refWithoutProvider: string,
@@ -59,6 +67,13 @@ export const mcpAllowlistMatch = (
   return false;
 };
 
+/** True when a `pi.bash` call satisfies the strict read-only shell speculation contract. */
+export const isSafeReadOnlyBashArgs = (args: Record<string, unknown> | undefined): boolean => {
+  if (!args) return false;
+  if (args.background === true || args.durable === true || args.monitor !== undefined) return false;
+  return parseSafeReadOnlyBashCommand(args.command) !== undefined;
+};
+
 /**
  * Static per-ref gate used both by the stream tap (cheap) and by
  * ActionRegistry.speculate (authoritative, post-descriptor-resolution).
@@ -66,9 +81,18 @@ export const mcpAllowlistMatch = (
 export const isSpeculationEligible = (
   action: SpeculationActionView,
   mcpAllowlist: readonly string[],
+  options?: SpeculationEligibilityOptions,
 ): boolean => {
   if (TIER_A_SPECULATION_REFS.has(action.ref)) {
     return action.risk === "read" && action.effectKind === "none";
+  }
+  if (
+    options?.safeBash === true &&
+    action.ref === "pi.bash" &&
+    action.provider === "pi" &&
+    action.risk === "execute"
+  ) {
+    return isSafeReadOnlyBashArgs(options.args);
   }
   if (action.provider !== "mcp" || action.risk !== "network") return false;
   if (mcpAllowlist.length === 0) return false;

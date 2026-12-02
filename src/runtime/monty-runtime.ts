@@ -29,8 +29,134 @@ async function loadNative(): Promise<{ native: typeof MontyNative; binaryPath: s
   }
 }
 
-/** Opt-in Python subset, in fresh native Monty subprocesses; not CPython or WASM. */
+const WARM_POOL_IDLE_TTL_MS = 60_000;
+
+const montyExitCleanups = new Set<() => void>();
+let montyExitHookInstalled = false;
+
+const registerMontyExitCleanup = (cleanup: () => void): () => void => {
+  montyExitCleanups.add(cleanup);
+  if (!montyExitHookInstalled) {
+    montyExitHookInstalled = true;
+    process.once("exit", () => {
+      for (const fn of montyExitCleanups) {
+        try { fn(); } catch { /* ignore */ }
+      }
+      montyExitCleanups.clear();
+    });
+  }
+  return () => { montyExitCleanups.delete(cleanup); };
+};
+
+interface WarmMontyPoolEntry {
+  key: "extendable" | "fixed";
+  pool: MontyNative.Monty;
+  idleTimer: NodeJS.Timeout;
+  unregisterExit: () => void;
+}
+
+/** Opt-in Python subset, in fresh native Monty subprocesses (with optional warm single-use worker pool); not CPython or WASM. */
 export class MontyRuntime implements FabricKernelRuntime {
+  #warmPoolEnabled: boolean;
+  #warmPool: WarmMontyPoolEntry | undefined;
+  #warmPoolInFlight: { key: "extendable" | "fixed"; promise: Promise<MontyNative.Monty> } | undefined;
+  #warmNative: Promise<{ native: typeof MontyNative; binaryPath: string }> | undefined;
+  #warmGeneration = 0;
+
+  constructor(options?: { warmPool?: boolean }) {
+    this.#warmPoolEnabled = options?.warmPool === true;
+  }
+
+  #closeWarmPool(entry: WarmMontyPoolEntry | undefined): void {
+    if (!entry) return;
+    clearTimeout(entry.idleTimer);
+    entry.unregisterExit();
+    void entry.pool.close().catch(() => undefined);
+  }
+
+  #touchWarmPool(entry: WarmMontyPoolEntry): void {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = setTimeout(() => {
+      if (this.#warmPool === entry) {
+        this.#warmPool = undefined;
+        this.#closeWarmPool(entry);
+      }
+    }, WARM_POOL_IDLE_TTL_MS);
+    entry.idleTimer.unref?.();
+  }
+
+  async #getWarmPool(
+    native: typeof MontyNative,
+    binaryPath: string,
+    key: "extendable" | "fixed",
+  ): Promise<MontyNative.Monty> {
+    if (this.#warmPool && this.#warmPool.key === key) {
+      this.#touchWarmPool(this.#warmPool);
+      return this.#warmPool.pool;
+    }
+    if (this.#warmPoolInFlight && this.#warmPoolInFlight.key === key) {
+      return this.#warmPoolInFlight.promise;
+    }
+    if (this.#warmPool) {
+      this.#closeWarmPool(this.#warmPool);
+      this.#warmPool = undefined;
+    }
+    const generation = this.#warmGeneration;
+    const promise = native.Monty.create({
+      binaryPath,
+      minProcesses: 1,
+      maxProcesses: 4,
+      maxCheckoutsPerWorker: 1,
+      ...(key === "extendable"
+        ? { durationLimitGrace: null, requestTimeout: MAX_EXECUTOR_TIMEOUT_MS / 1000 + 1 }
+        : { durationLimitGrace: 1, requestTimeout: MAX_EXECUTOR_TIMEOUT_MS / 1000 + 1 }),
+    }).then((created) => {
+      if (generation !== this.#warmGeneration || !this.#warmPoolEnabled) {
+        void created.close().catch(() => undefined);
+        return created;
+      }
+      const unregisterExit = registerMontyExitCleanup(() => {
+        void created.close().catch(() => undefined);
+      });
+      const entry: WarmMontyPoolEntry = {
+        key,
+        pool: created,
+        idleTimer: setTimeout(() => {
+          if (this.#warmPool === entry) {
+            this.#warmPool = undefined;
+            this.#closeWarmPool(entry);
+          }
+        }, WARM_POOL_IDLE_TTL_MS),
+        unregisterExit,
+      };
+      entry.idleTimer.unref?.();
+      this.#warmPool = entry;
+      return created;
+    });
+    const tracked = { key, promise };
+    this.#warmPoolInFlight = tracked;
+    try {
+      return await promise;
+    } finally {
+      if (this.#warmPoolInFlight === tracked) this.#warmPoolInFlight = undefined;
+    }
+  }
+
+  prewarm(options?: { extendable?: boolean }): void {
+    this.#warmPoolEnabled = true;
+    const key = (options?.extendable ?? true) ? "extendable" : "fixed";
+    void loadNative()
+      .then(({ native, binaryPath }) => this.#getWarmPool(native, binaryPath, key))
+      .catch(() => undefined);
+  }
+
+  dispose(): void {
+    this.#warmGeneration += 1;
+    this.#warmPoolInFlight = undefined;
+    this.#closeWarmPool(this.#warmPool);
+    this.#warmPool = undefined;
+  }
+
   async execute(code: string, hostCall: FabricHostCall, options: FabricSandboxOptions): Promise<FabricSandboxResult> {
     const failure = (terminationReason: FabricSandboxResult["terminationReason"], error: string): FabricSandboxResult =>
       ({ value: undefined, logs: [], terminationReason, error });
@@ -115,31 +241,53 @@ export class MontyRuntime implements FabricKernelRuntime {
     if (options.signal?.aborted) abort();
     let result: FabricSandboxResult;
     try {
-      const { native, binaryPath } = await runAbortable(hostAbort.signal, loadNative);
-      pool = await runAbortable(hostAbort.signal, async () => {
-        const created = await native.Monty.create({
-          binaryPath, minProcesses: 0, maxProcesses: 1, maxCheckoutsPerWorker: 1,
-          // A fixed VM/per-turn limit would defeat a longer host-call floor. In that
-          // mode the reschedulable host watchdog hard-kills the captured native PID.
-          ...(options.minimumTimeoutMsForHostCall ? {
-            durationLimitGrace: null, requestTimeout: MAX_EXECUTOR_TIMEOUT_MS / 1000 + 1,
-          } : {
-            requestTimeout: options.timeoutMs / 1000 + 1, durationLimitGrace: 1,
-          }),
+      const { native, binaryPath } = await runAbortable(hostAbort.signal, () => {
+        if (!this.#warmPoolEnabled) return loadNative();
+        this.#warmNative ??= loadNative().catch((err) => {
+          this.#warmNative = undefined;
+          throw err;
         });
-        if (hostAbort.signal.aborted) { await created.close(); throw hostAbort.signal.reason; }
-        return created;
+        return this.#warmNative;
       });
-      const ownedPool = pool;
-      session = await runAbortable(hostAbort.signal, async () => {
-        const checkedOut = await ownedPool.checkout({
-          scriptName: "fabric-exec.py", printFlushInterval: 0,
-          limits: { maxMemory: options.memoryLimitBytes, maxRecursionDepth: 500, maxSuspensions: 10_000,
-            ...(!options.minimumTimeoutMsForHostCall ? { maxDurationSecs: options.timeoutMs / 1000 } : {}),
-          },
+      let activePool: MontyNative.Monty;
+      if (this.#warmPoolEnabled) {
+        const poolKey = options.minimumTimeoutMsForHostCall ? "extendable" : "fixed";
+        activePool = await runAbortable(hostAbort.signal, () => this.#getWarmPool(native, binaryPath, poolKey));
+      } else {
+        pool = await runAbortable(hostAbort.signal, async () => {
+          const created = await native.Monty.create({
+            binaryPath, minProcesses: 0, maxProcesses: 1, maxCheckoutsPerWorker: 1,
+            // A fixed VM/per-turn limit would defeat a longer host-call floor. In that
+            // mode the reschedulable host watchdog hard-kills the captured native PID.
+            ...(options.minimumTimeoutMsForHostCall ? {
+              durationLimitGrace: null, requestTimeout: MAX_EXECUTOR_TIMEOUT_MS / 1000 + 1,
+            } : {
+              requestTimeout: options.timeoutMs / 1000 + 1, durationLimitGrace: 1,
+            }),
+          });
+          if (hostAbort.signal.aborted) { await created.close(); throw hostAbort.signal.reason; }
+          return created;
         });
-        if (hostAbort.signal.aborted) { await checkedOut.close(); throw hostAbort.signal.reason; }
-        return checkedOut;
+        activePool = pool;
+      }
+      session = await runAbortable(hostAbort.signal, async () => {
+        try {
+          const checkedOut = await activePool.checkout({
+            scriptName: "fabric-exec.py", printFlushInterval: 0,
+            limits: { maxMemory: options.memoryLimitBytes, maxRecursionDepth: 500, maxSuspensions: 10_000,
+              ...(!options.minimumTimeoutMsForHostCall ? { maxDurationSecs: options.timeoutMs / 1000 } : {}),
+            },
+          });
+          if (hostAbort.signal.aborted) { await checkedOut.close(); throw hostAbort.signal.reason; }
+          return checkedOut;
+        } catch (error) {
+          if (this.#warmPool?.pool === activePool) {
+            const stale = this.#warmPool;
+            this.#warmPool = undefined;
+            this.#closeWarmPool(stale);
+          }
+          throw error;
+        }
       });
       workerPid = session.workerPid;
       if (!Number.isSafeInteger(workerPid) || workerPid! <= 0) throw new Error("Monty native worker PID unavailable; refusing execution without hard cancellation");
@@ -201,15 +349,33 @@ export class MontyRuntime implements FabricKernelRuntime {
       hostAbort.abort(fabricControlAbort("Monty execution ended"));
       // Initiate pool closure first to prevent worker replacement. Native cleanup
       // is best effort and bounded: its failures must not replace the guest result.
-      let cleanupFailed = false;
-      const closing = [pool, session].filter((resource) => resource !== undefined).map(async (resource) => {
-        try { await resource.close(); } catch { cleanupFailed = true; }
-      });
-      if (stopped) kill();
-      const closed = await settleWithin(closing, 250);
-      if (!closed || cleanupFailed) {
-        kill();
-        await settleWithin(closing, 250);
+      // For warm single-use pools on a clean completion, retire the session
+      // asynchronously so replacement worker spawn stays off this turn's critical path.
+      const deferWarmSessionClose =
+        this.#warmPoolEnabled &&
+        pool === undefined &&
+        session !== undefined &&
+        !stopped &&
+        result!.terminationReason === "completed";
+      if (deferWarmSessionClose) {
+        const closingSession = session!;
+        const closingPid = workerPid;
+        void closingSession.close().catch(() => {
+          if (closingPid !== undefined) {
+            try { process.kill(closingPid, "SIGKILL"); } catch { /* ignore */ }
+          }
+        });
+      } else {
+        let cleanupFailed = false;
+        const closing = [pool, session].filter((resource) => resource !== undefined).map(async (resource) => {
+          try { await resource.close(); } catch { cleanupFailed = true; }
+        });
+        if (stopped) kill();
+        const closed = await settleWithin(closing, 250);
+        if (!closed || cleanupFailed) {
+          kill();
+          await settleWithin(closing, 250);
+        }
       }
       workerPid = undefined;
       await settleWithin([...tasks, ...(feed ? [feed] : [])], 250);

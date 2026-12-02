@@ -3,6 +3,8 @@ import vm from "node:vm";
 
 const pending = new Map();
 let nextCallId = 0;
+// Probe the Bun module namespace once at worker boot (hidden during standby).
+const __bunPromise = import("bun").catch(() => undefined);
 
 const send = (message) => {
   if (process.connected) process.send?.(message);
@@ -58,11 +60,8 @@ const run = async (message) => {
     logChars += line.length;
   };
 
-  // Bun module namespace for the guest. The child resolves the specifier in
-  // its own module context; under the node runtime it fails and the binding
-  // stays undefined. Namespace objects come from this realm, so instanceof
-  // against guest-realm classes fails (same caveat as other sandbox bridges).
-  const __bun = await import("bun").catch(() => undefined);
+  // Bun module namespace for the guest (already resolved at worker boot).
+  const __bun = await __bunPromise;
   const sandbox = {
     __fabricHostCall: hostCall,
     __fabricEmitImage: image => send({ type: "output", image }),

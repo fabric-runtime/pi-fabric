@@ -1,3 +1,4 @@
+import { Compile } from "typebox/compile";
 import { Value } from "typebox/value";
 import { normalizeActiveArguments } from "../entropy/active.js";
 import type { NormalFormWitness } from "../entropy/normal-form.js";
@@ -5,6 +6,22 @@ import { applyActiveArgRepairs, getActiveRepairCompiler } from "../repairs/activ
 import { truncateString } from "./action-result.js";
 
 const MAX_VALIDATION_MESSAGE_CHARS = 2_000;
+
+type CompiledValidator = { Check(value: unknown): boolean };
+const compiledValidators = new WeakMap<object, CompiledValidator | null>();
+
+const checkSchema = (schema: Record<string, unknown>, value: Record<string, unknown>): boolean => {
+  let compiled = compiledValidators.get(schema);
+  if (compiled === undefined) {
+    try {
+      compiled = Compile(schema as Parameters<typeof Compile>[0]) as CompiledValidator;
+    } catch {
+      compiled = null;
+    }
+    compiledValidators.set(schema, compiled);
+  }
+  return compiled !== null ? compiled.Check(value) : Value.Check(schema, value);
+};
 
 // TypeBox reports additionalProperties failures against the object root
 // without naming the offending keys; name them so a rejected near-miss call
@@ -27,7 +44,7 @@ export const validationMessage = (
   value: Record<string, unknown>,
 ): string | undefined => {
   try {
-    if (Value.Check(schema, value)) return undefined;
+    if (checkSchema(schema, value)) return undefined;
     const messages = [...Value.Errors(schema, value)]
       .slice(0, 5)
       .map((error) => {
