@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import { nativeToolResult } from "../core/native-tool-result.js";
 import { readChildToolAllowlist } from "../core/child-tool-allowlist.js";
@@ -64,28 +65,87 @@ const asInvocationResult = (
   source: entry.sourceInfo,
 });
 
+interface ActiveSchedulerFrame {
+  readonly ancestors: ReadonlySet<CapturedToolScheduler>;
+  readonly nested: Map<CapturedToolScheduler, CapturedToolScheduler>;
+}
+
+const activeSchedulerStorage = new AsyncLocalStorage<ActiveSchedulerFrame>();
+
 class CapturedToolScheduler {
   #sequentialTail: Promise<void> = Promise.resolve();
   readonly #parallel = new Set<Promise<unknown>>();
+  #pending = 0;
 
-  run<T>(mode: "sequential" | "parallel" | undefined, operation: () => Promise<T>): Promise<T> {
+  get idle(): boolean {
+    return this.#pending === 0;
+  }
+
+  run<T>(
+    mode: "sequential" | "parallel" | undefined,
+    signal: AbortSignal | undefined,
+    operation: () => Promise<T>,
+    onIdle?: () => void,
+  ): Promise<T> {
+    const frame = activeSchedulerStorage.getStore();
+    // Nested captured-tool calls made from inside a running operation cannot
+    // wait behind that scheduler's own barrier without deadlocking (e.g. a
+    // running parallel tool calls a nested tool after a sequential tool queues
+    // behind it). Give each active frame its own child scheduler so nested
+    // calls still honor sequential barriers among themselves without cycling.
+    if (frame?.ancestors.has(this)) {
+      let nested = frame.nested.get(this);
+      if (!nested) {
+        nested = new CapturedToolScheduler();
+        frame.nested.set(this, nested);
+      }
+      return nested.run(mode, signal, operation, () => {
+        if (nested!.idle && frame.nested.get(this) === nested) {
+          frame.nested.delete(this);
+        }
+      });
+    }
+
+    const executeInFrame = (): Promise<T> => {
+      const ancestors = new Set(frame?.ancestors);
+      ancestors.add(this);
+      return activeSchedulerStorage.run(
+        { ancestors, nested: new Map() },
+        () => runAbortable(signal, operation),
+      );
+    };
+
+    this.#pending += 1;
+    const finish = (): void => {
+      this.#pending -= 1;
+      if (this.#pending === 0) onIdle?.();
+    };
+
     if (mode === "sequential") {
+      const previousTail = this.#sequentialTail;
       const precedingParallel = [...this.#parallel];
-      const result = this.#sequentialTail
-        .then(() => Promise.allSettled(precedingParallel))
-        .then(operation);
-      this.#sequentialTail = result.then(
-        () => undefined,
+      const result = runAbortable(signal, () =>
+        previousTail.then(() => Promise.allSettled(precedingParallel)),
+      ).then(executeInFrame);
+      this.#sequentialTail = Promise.allSettled([previousTail, result]).then(
         () => undefined,
       );
+      void result.then(finish, finish);
       return result;
     }
 
-    const result = this.#sequentialTail.then(operation);
+    const previousTail = this.#sequentialTail;
+    const result = runAbortable(signal, () => previousTail).then(executeInFrame);
     this.#parallel.add(result);
     void result.then(
-      () => this.#parallel.delete(result),
-      () => this.#parallel.delete(result),
+      () => {
+        this.#parallel.delete(result);
+        finish();
+      },
+      () => {
+        this.#parallel.delete(result);
+        finish();
+      },
     );
     return result;
   }
@@ -99,7 +159,7 @@ export class CapturedToolsProvider implements FabricProvider {
   readonly description =
     "Tools captured from other Pi extensions and invoked lazily through Fabric";
 
-  readonly #scheduler = new CapturedToolScheduler();
+  readonly #schedulers = new Map<string, CapturedToolScheduler>();
   readonly #allowedTools = readChildToolAllowlist();
 
   constructor(
@@ -150,8 +210,21 @@ export class CapturedToolsProvider implements FabricProvider {
   ): Promise<unknown> {
     this.#assertAllowed(actionName);
     const entry = this.catalog.require(actionName);
-    const result = await this.#scheduler.run(entry.definition.executionMode, () =>
-      runAbortable(context.signal, () => this.#invokeCaptured(entry, args, context)),
+    const invocationKey = context.parentToolCallId || "";
+    let scheduler = this.#schedulers.get(invocationKey);
+    if (!scheduler) {
+      scheduler = new CapturedToolScheduler();
+      this.#schedulers.set(invocationKey, scheduler);
+    }
+    const result = await scheduler.run(
+      entry.definition.executionMode,
+      context.signal,
+      () => this.#invokeCaptured(entry, args, context),
+      () => {
+        if (scheduler.idle && this.#schedulers.get(invocationKey) === scheduler) {
+          this.#schedulers.delete(invocationKey);
+        }
+      },
     );
     // Native projection drops the flag, so report it out of band.
     if (result.terminate === true && !result.isError) context.requestTerminate?.();

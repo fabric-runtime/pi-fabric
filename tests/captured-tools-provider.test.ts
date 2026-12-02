@@ -583,4 +583,514 @@ describe("CapturedToolsProvider", () => {
       "parallel:last",
     ]);
   });
+
+  describe("scheduler scoping and re-entrancy", () => {
+    const deferred = <T = void>() => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    const settleWithoutDeadlock = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+      let settled = false;
+      let value: T | undefined;
+      let error: unknown;
+      let rejected = false;
+      const observed = promise.then(
+        (v) => {
+          settled = true;
+          value = v;
+        },
+        (e) => {
+          settled = true;
+          rejected = true;
+          error = e;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      if (!settled) {
+        throw new Error(`Deadlock: ${label} did not settle`);
+      }
+      await observed;
+      if (rejected) throw error;
+      return value as T;
+    };
+
+    const makeRunner = () =>
+      ({
+        createContext: () => ({ cwd: process.cwd() }),
+        getActiveTools: () => [],
+        emit: vi.fn(async () => {}),
+        emitToolCall: vi.fn(async () => undefined),
+        emitToolResult: vi.fn(async () => undefined),
+      }) as unknown as ExtensionRunner;
+
+    const makeInvocationContext = (
+      parentToolCallId: string,
+      signal: AbortSignal = new AbortController().signal,
+    ) => ({
+      ...context,
+      parentToolCallId,
+      nestedToolCallId: `${parentToolCallId}:nested`,
+      signal,
+      update: vi.fn(),
+      approve: vi.fn(async () => {}),
+      audits: [],
+    });
+
+    it("does not deadlock when a running parallel tool makes a nested call after a sequential tool queues", async () => {
+      vi.useFakeTimers();
+      try {
+        const timeline: string[] = [];
+        const outerStarted = deferred();
+        const proceedNested = deferred();
+        const invocationContext = makeInvocationContext("nested-reentrant");
+        const catalog = new CapturedToolCatalog();
+        const provider = new CapturedToolsProvider(catalog);
+
+        const outer = defineTool({
+          name: "outer_parallel",
+          label: "Outer parallel",
+          description: "Runs nested captured tool while a sequential tool is queued",
+          parameters: Type.Object({}),
+          async execute() {
+            timeline.push("outer:start");
+            outerStarted.resolve();
+            await proceedNested.promise;
+            const nested = (await provider.invoke("inner_parallel", {}, invocationContext)) as { text: string };
+            timeline.push("outer:end");
+            return { content: [{ type: "text" as const, text: `outer->${nested.text}` }], details: {} };
+          },
+        });
+        const inner = defineTool({
+          name: "inner_parallel",
+          label: "Inner parallel",
+          description: "Nested captured tool",
+          parameters: Type.Object({}),
+          async execute() {
+            timeline.push("inner");
+            return { content: [{ type: "text" as const, text: "inner-ok" }], details: {} };
+          },
+        });
+        const sequential = defineTool({
+          name: "interleaved_seq",
+          label: "Interleaved sequential",
+          description: "Queues behind outer while outer is still running",
+          parameters: Type.Object({}),
+          executionMode: "sequential",
+          async execute() {
+            timeline.push("seq");
+            return { content: [{ type: "text" as const, text: "seq-ok" }], details: {} };
+          },
+        });
+        catalog.replace(
+          [outer, inner, sequential].map((definition) => ({
+            definition,
+            sourceInfo: createSyntheticSourceInfo(`/extensions/${definition.name}.ts`, { source: "test" }),
+          })),
+          makeRunner(),
+          DEFAULT_FABRIC_CONFIG.capture,
+          "/extensions/pi-fabric/index.ts",
+        );
+
+        const outerPromise = provider.invoke("outer_parallel", {}, invocationContext);
+        await outerStarted.promise;
+        const seqPromise = provider.invoke("interleaved_seq", {}, invocationContext);
+        proceedNested.resolve();
+
+        const [outerResult, seqResult] = await settleWithoutDeadlock(
+          Promise.all([outerPromise, seqPromise]),
+          "re-entrant nested call with queued sequential tool",
+        );
+        expect(outerResult).toMatchObject({ text: "outer->inner-ok", isError: false });
+        expect(seqResult).toMatchObject({ text: "seq-ok", isError: false });
+        expect(timeline).toEqual(["outer:start", "inner", "outer:end", "seq"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("does not deadlock when a sequential tool makes nested calls and preserves nested sequential order", async () => {
+      vi.useFakeTimers();
+      try {
+        const timeline: string[] = [];
+        const outerStarted = deferred();
+        const proceedOuter = deferred();
+        const innerParallelStarted = deferred();
+        const releaseInnerParallel = deferred();
+        const invocationContext = makeInvocationContext("nested-from-sequential");
+        const catalog = new CapturedToolCatalog();
+        const provider = new CapturedToolsProvider(catalog);
+
+        const outerSeq = defineTool({
+          name: "outer_seq",
+          label: "Outer sequential",
+          description: "Sequential tool making nested parallel and sequential calls",
+          parameters: Type.Object({}),
+          executionMode: "sequential",
+          async execute() {
+            timeline.push("outer_seq:start");
+            outerStarted.resolve();
+            await proceedOuter.promise;
+            const innerParallel = provider.invoke("inner_parallel", {}, invocationContext);
+            await innerParallelStarted.promise;
+            const innerSeq = provider.invoke("inner_seq", {}, invocationContext);
+            releaseInnerParallel.resolve();
+            await Promise.all([innerParallel, innerSeq]);
+            timeline.push("outer_seq:end");
+            return { content: [{ type: "text" as const, text: "outer-seq-ok" }], details: {} };
+          },
+        });
+        const innerParallel = defineTool({
+          name: "inner_parallel",
+          label: "Inner parallel",
+          description: "Nested parallel call inside sequential tool",
+          parameters: Type.Object({}),
+          async execute() {
+            timeline.push("inner_parallel:start");
+            innerParallelStarted.resolve();
+            await releaseInnerParallel.promise;
+            timeline.push("inner_parallel:end");
+            return { content: [{ type: "text" as const, text: "inner-parallel-ok" }], details: {} };
+          },
+        });
+        const innerSeq = defineTool({
+          name: "inner_seq",
+          label: "Inner sequential",
+          description: "Nested sequential call inside sequential tool",
+          parameters: Type.Object({}),
+          executionMode: "sequential",
+          async execute() {
+            timeline.push("inner_seq");
+            return { content: [{ type: "text" as const, text: "inner-seq-ok" }], details: {} };
+          },
+        });
+        const afterOuter = defineTool({
+          name: "after_outer",
+          label: "After outer",
+          description: "Sibling call queued behind outer_seq",
+          parameters: Type.Object({}),
+          async execute() {
+            timeline.push("after_outer");
+            return { content: [{ type: "text" as const, text: "after-outer-ok" }], details: {} };
+          },
+        });
+        catalog.replace(
+          [outerSeq, innerParallel, innerSeq, afterOuter].map((definition) => ({
+            definition,
+            sourceInfo: createSyntheticSourceInfo(`/extensions/${definition.name}.ts`, { source: "test" }),
+          })),
+          makeRunner(),
+          DEFAULT_FABRIC_CONFIG.capture,
+          "/extensions/pi-fabric/index.ts",
+        );
+
+        const outerPromise = provider.invoke("outer_seq", {}, invocationContext);
+        await outerStarted.promise;
+        const afterPromise = provider.invoke("after_outer", {}, invocationContext);
+        proceedOuter.resolve();
+
+        await settleWithoutDeadlock(
+          Promise.all([outerPromise, afterPromise]),
+          "nested calls from inside a sequential tool",
+        );
+        expect(timeline).toEqual([
+          "outer_seq:start",
+          "inner_parallel:start",
+          "inner_parallel:end",
+          "inner_seq",
+          "outer_seq:end",
+          "after_outer",
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("isolates scheduling across independent invocations including overridden pi.read", async () => {
+      vi.useFakeTimers();
+      try {
+        const bgStarted = deferred();
+        const allowBgRead = deferred();
+        const bgReadDone = deferred<string>();
+        const releaseBg = deferred();
+        const fgSeqStarted = deferred();
+        const releaseFgSeq = deferred();
+
+        const catalog = new CapturedToolCatalog();
+        const capturedProvider = new CapturedToolsProvider(catalog);
+        const registry = new ActionRegistry();
+        registry.register(capturedProvider);
+        registry.register(new PiToolsProvider(process.cwd(), catalog, capturedProvider));
+
+        const bgContext = makeInvocationContext("bg-exec-1");
+        const fgQuickSeqContext = makeInvocationContext("fg-exec-2");
+        const fgHeldSeqContext = makeInvocationContext("fg-exec-3");
+        const siblingContext = makeInvocationContext("fg-exec-4");
+
+        const definitions = [
+          defineTool({
+            name: "background_workflow",
+            label: "Background workflow",
+            description: "Long-running parallel tool in a background invocation",
+            parameters: Type.Object({}),
+            async execute() {
+              bgStarted.resolve();
+              await allowBgRead.promise;
+              const readResult = (await registry.invoke("pi.read", { path: "bg.txt" }, bgContext)) as string;
+              bgReadDone.resolve(readResult);
+              await releaseBg.promise;
+              return { content: [{ type: "text" as const, text: `bg:${readResult}` }], details: {} };
+            },
+          }),
+          defineTool({
+            name: "quick_seq",
+            label: "Quick sequential",
+            description: "Foreground sequential tool",
+            parameters: Type.Object({}),
+            executionMode: "sequential",
+            async execute() {
+              return { content: [{ type: "text" as const, text: "quick-seq-ok" }], details: {} };
+            },
+          }),
+          defineTool({
+            name: "held_seq",
+            label: "Held sequential",
+            description: "In-flight sequential tool in another invocation",
+            parameters: Type.Object({}),
+            executionMode: "sequential",
+            async execute() {
+              fgSeqStarted.resolve();
+              await releaseFgSeq.promise;
+              return { content: [{ type: "text" as const, text: "held-seq-ok" }], details: {} };
+            },
+          }),
+          defineTool({
+            name: "read",
+            label: "Overridden read",
+            description: "Captured core read override",
+            parameters: Type.Object({ path: Type.String() }),
+            async execute(_id, params) {
+              return { content: [{ type: "text" as const, text: `override:${params.path}` }], details: {} };
+            },
+          }),
+          defineTool({
+            name: "sibling_ext",
+            label: "Sibling extension",
+            description: "Parallel extension tool in a sibling invocation",
+            parameters: Type.Object({}),
+            async execute() {
+              return { content: [{ type: "text" as const, text: "sibling-ok" }], details: {} };
+            },
+          }),
+        ];
+        catalog.replace(
+          definitions.map((definition) => ({
+            definition,
+            sourceInfo: createSyntheticSourceInfo(`/extensions/${definition.name}.ts`, { source: "test" }),
+          })),
+          makeRunner(),
+          DEFAULT_FABRIC_CONFIG.capture,
+          "/extensions/pi-fabric/index.ts",
+        );
+
+        const bgPromise = registry.invoke("extensions.background_workflow", {}, bgContext);
+        await bgStarted.promise;
+
+        // A long parallel tool in one invocation must not block a sequential tool in another.
+        const quickSeqResult = await settleWithoutDeadlock(
+          registry.invoke("extensions.quick_seq", {}, fgQuickSeqContext),
+          "foreground sequential tool while background parallel tool runs",
+        );
+        expect(quickSeqResult).toMatchObject({ text: "quick-seq-ok", isError: false });
+
+        // Start a sequential tool in a third invocation and hold it open.
+        const heldSeqPromise = registry.invoke("extensions.held_seq", {}, fgHeldSeqContext);
+        await settleWithoutDeadlock(fgSeqStarted.promise, "foreground sequential tool start");
+
+        // Neither the running background parallel tool nor the running foreground sequential tool
+        // may block overridden pi.read or sibling extension calls in unrelated invocations.
+        const [siblingRead, siblingExt] = await settleWithoutDeadlock(
+          Promise.all([
+            registry.invoke("pi.read", { path: "README.md" }, siblingContext),
+            registry.invoke("extensions.sibling_ext", {}, siblingContext),
+          ]),
+          "sibling pi.read and extension calls during concurrent invocations",
+        );
+        expect(siblingRead).toBe("override:README.md");
+        expect(siblingExt).toMatchObject({ text: "sibling-ok", isError: false });
+
+        // Nested pi.read inside the background workflow also proceeds immediately.
+        allowBgRead.resolve();
+        await expect(
+          settleWithoutDeadlock(bgReadDone.promise, "nested pi.read inside background workflow"),
+        ).resolves.toBe("override:bg.txt");
+
+        releaseFgSeq.resolve();
+        releaseBg.resolve();
+        await expect(settleWithoutDeadlock(heldSeqPromise, "held sequential completion")).resolves.toMatchObject({
+          text: "held-seq-ok",
+          isError: false,
+        });
+        await expect(settleWithoutDeadlock(bgPromise, "background workflow completion")).resolves.toMatchObject({
+          text: "bg:override:bg.txt",
+          isError: false,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("serializes distinct sequential tools within the same invocation", async () => {
+      vi.useFakeTimers();
+      try {
+        const timeline: string[] = [];
+        const firstStarted = deferred();
+        const releaseFirst = deferred();
+        const invocationContext = makeInvocationContext("same-invocation-seq");
+        const catalog = new CapturedToolCatalog();
+        const provider = new CapturedToolsProvider(catalog);
+
+        const definitions = [
+          defineTool({
+            name: "seq_a",
+            label: "Sequential A",
+            description: "First sequential tool",
+            parameters: Type.Object({}),
+            executionMode: "sequential",
+            async execute() {
+              timeline.push("seq_a:start");
+              firstStarted.resolve();
+              await releaseFirst.promise;
+              timeline.push("seq_a:end");
+              return { content: [{ type: "text" as const, text: "a" }], details: {} };
+            },
+          }),
+          defineTool({
+            name: "seq_b",
+            label: "Sequential B",
+            description: "Second sequential tool",
+            parameters: Type.Object({}),
+            executionMode: "sequential",
+            async execute() {
+              timeline.push("seq_b:start");
+              timeline.push("seq_b:end");
+              return { content: [{ type: "text" as const, text: "b" }], details: {} };
+            },
+          }),
+        ];
+        catalog.replace(
+          definitions.map((definition) => ({
+            definition,
+            sourceInfo: createSyntheticSourceInfo(`/extensions/${definition.name}.ts`, { source: "test" }),
+          })),
+          makeRunner(),
+          DEFAULT_FABRIC_CONFIG.capture,
+          "/extensions/pi-fabric/index.ts",
+        );
+
+        const first = provider.invoke("seq_a", {}, invocationContext);
+        await firstStarted.promise;
+        const second = provider.invoke("seq_b", {}, invocationContext);
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(timeline).toEqual(["seq_a:start"]);
+
+        releaseFirst.resolve();
+        await settleWithoutDeadlock(Promise.all([first, second]), "same-invocation sequential tools");
+        expect(timeline).toEqual(["seq_a:start", "seq_a:end", "seq_b:start", "seq_b:end"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("aborts a queued sequential call immediately without breaking an active sequential barrier", async () => {
+      vi.useFakeTimers();
+      try {
+        const timeline: string[] = [];
+        const firstStarted = deferred();
+        const releaseFirst = deferred();
+        const abortedExecute = vi.fn(async () => {
+          timeline.push("seq_aborted");
+          return { content: [{ type: "text" as const, text: "should-not-run" }], details: {} };
+        });
+        const catalog = new CapturedToolCatalog();
+        const provider = new CapturedToolsProvider(catalog);
+
+        const definitions = [
+          defineTool({
+            name: "seq_first",
+            label: "Sequential first",
+            description: "Active sequential call holding the barrier",
+            parameters: Type.Object({}),
+            executionMode: "sequential",
+            async execute() {
+              timeline.push("seq_first:start");
+              firstStarted.resolve();
+              await releaseFirst.promise;
+              timeline.push("seq_first:end");
+              return { content: [{ type: "text" as const, text: "first" }], details: {} };
+            },
+          }),
+          defineTool({
+            name: "seq_aborted",
+            label: "Sequential aborted",
+            description: "Queued sequential call that aborts before running",
+            parameters: Type.Object({}),
+            executionMode: "sequential",
+            execute: abortedExecute,
+          }),
+          defineTool({
+            name: "parallel_after",
+            label: "Parallel after",
+            description: "Parallel call queued behind seq_aborted",
+            parameters: Type.Object({}),
+            async execute() {
+              timeline.push("parallel_after");
+              return { content: [{ type: "text" as const, text: "after" }], details: {} };
+            },
+          }),
+        ];
+        catalog.replace(
+          definitions.map((definition) => ({
+            definition,
+            sourceInfo: createSyntheticSourceInfo(`/extensions/${definition.name}.ts`, { source: "test" }),
+          })),
+          makeRunner(),
+          DEFAULT_FABRIC_CONFIG.capture,
+          "/extensions/pi-fabric/index.ts",
+        );
+
+        const firstContext = makeInvocationContext("abort-queued-seq");
+        const controller = new AbortController();
+        const abortedContext = makeInvocationContext("abort-queued-seq", controller.signal);
+        const afterContext = makeInvocationContext("abort-queued-seq");
+
+        const first = provider.invoke("seq_first", {}, firstContext);
+        await firstStarted.promise;
+        const queued = provider.invoke("seq_aborted", {}, abortedContext);
+        const after = provider.invoke("parallel_after", {}, afterContext);
+
+        controller.abort(new Error("cancel queued sequential"));
+        await expect(
+          settleWithoutDeadlock(queued, "aborted queued sequential call"),
+        ).rejects.toThrow("cancel queued sequential");
+        expect(abortedExecute).not.toHaveBeenCalled();
+
+        // parallel_after must still wait until seq_first completes.
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(timeline).toEqual(["seq_first:start"]);
+
+        releaseFirst.resolve();
+        await settleWithoutDeadlock(Promise.all([first, after]), "remaining barrier calls after queued abort");
+        expect(timeline).toEqual(["seq_first:start", "seq_first:end", "parallel_after"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
 });
