@@ -29,6 +29,7 @@ import {
   type InteractiveHostStatusSnapshot,
   type InteractiveHostTerminalEnv,
 } from "./protocol.js";
+import { collectWindowIdentity } from "./window-scope.js";
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 20_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
@@ -875,6 +876,7 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
         columns: process.stdout.columns || Number(process.env.COLUMNS) || 80,
         rows: process.stdout.rows || Number(process.env.LINES) || 24,
         terminalEnv: collectTerminalEnv(),
+        windowIdentity: collectWindowIdentity(),
         ...(programResumeToken ? { programResumeToken } : {}),
         ...(attachWindowId ? { windowId: attachWindowId } : {}),
       });

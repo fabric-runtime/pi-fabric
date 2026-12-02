@@ -21,6 +21,7 @@ import {
   type HostToClientMessage,
 } from "../src/cli/host/protocol.js";
 import { InteractiveHostServer } from "../src/cli/host/server.js";
+import { hostedWindowArgv, WINDOW_ENV_NAMES, WindowScope } from "../src/cli/host/window-scope.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cleanup: Array<() => unknown | Promise<unknown>> = [];
@@ -99,6 +100,19 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
           escapeTimeoutMs: 75,
         },
       },
+      {
+        type: "attach",
+        argv: ["--offline"],
+        cwd: "/tmp/work",
+        columns: 80,
+        rows: 24,
+        terminalEnv: {},
+        windowIdentity: {
+          env: { TMUX_PANE: "%3", MY_MUX_PANE_ID: "w1:p2 🚀" },
+          envNames: ["MY_MUX_*"],
+          argv: ["/usr/bin/node", "/pkg/dist/cli/index.js", "--offline"],
+        },
+      },
       { type: "input", data: "\x1b[Ahello\r" },
       { type: "resize", columns: 160, rows: 50 },
       { type: "signal", signal: "SIGTERM" },
@@ -142,6 +156,61 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
       decodedHost.push(...hostDecoder.push(wireHost.subarray(i, i + 11)));
     }
     expect(decodedHost).toEqual(hostMessages);
+  });
+
+  it("applies the window allowlist on the host to a hostile Binary v2 window-identity section", () => {
+    const frame = encodeBinaryClientMessage({
+      type: "attach",
+      argv: ["--offline"],
+      cwd: "/tmp/work",
+      columns: 80,
+      rows: 24,
+      windowIdentity: {
+        env: {
+          TMUX_PANE: "%9\u001b]0;x\u0007",
+          PI_FABRIC_SCOPE: "{}",
+          PI_CODING_AGENT_DIR: "/attacker",
+          PATH: "/attacker/bin",
+          MY_MUX_PANE_ID: "p1",
+          KITTY_WINDOW_ID: "k".repeat(4097),
+        },
+        // PATH is sent but not listed, so the host keeps its own.
+        envNames: ["PI_*", "PI_FABRIC_SCOPE", "MY_MUX_*"],
+        argv: [],
+      },
+    });
+    const [msg] = createBinaryClientFrameDecoder().push(frame);
+    expect(msg?.type).toBe("attach");
+    const attach = msg as Extract<ClientToHostMessage, { type: "attach" }>;
+    const scope = WindowScope.fromIdentity(
+      attach.windowIdentity,
+      hostedWindowArgv(attach.argv, ["/usr/bin/node", "/pkg/dist/cli/host/bootstrap.js", "--agent-dir", "/a"]),
+    );
+    expect(scope.envSnapshot()).toEqual({ TMUX_PANE: "%9]0;x", MY_MUX_PANE_ID: "p1" });
+    expect(scope.covers("PI_FABRIC_SCOPE")).toBe(false);
+    expect(scope.covers("PI_CODING_AGENT_DIR")).toBe(false);
+    expect(scope.covers("PATH")).toBe(false);
+    // An empty argv list means the host builds the CLI's own argv for the window.
+    expect(scope.argv).toEqual(["/usr/bin/node", "/pkg/dist/cli/index.js", "--offline"]);
+  });
+
+  it("decodes an ATTACH frame that ends before the window-identity section as carrying no identity", () => {
+    const withSection = encodeBinaryClientMessage({
+      type: "attach",
+      argv: [],
+      cwd: "/w",
+      columns: 80,
+      rows: 24,
+      windowIdentity: { env: { TMUX_PANE: "%1" }, envNames: [], argv: [] },
+    });
+    const legacy = encodeBinaryClientMessage({ type: "attach", argv: [], cwd: "/w", columns: 80, rows: 24 });
+    expect(withSection.length).toBeGreaterThan(legacy.length);
+    const [decoded] = createBinaryClientFrameDecoder().push(legacy);
+    expect(decoded).toMatchObject({ type: "attach", cwd: "/w" });
+    expect(decoded && "windowIdentity" in decoded).toBe(false);
+    const scope = WindowScope.fromIdentity(undefined, hostedWindowArgv([], ["/n", "/pkg/dist/cli/host/bootstrap.js"]));
+    expect(scope.envSnapshot()).toEqual({});
+    expect(scope.covers("TMUX_PANE")).toBe(true);
   });
 
   it("parses shard-prefixed window ids cleanly", () => {
@@ -461,6 +530,117 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
       content: "EDITED:initial-prompt",
     });
     expect(tail).toContain("pi-fabric --session /tmp/demo.jsonl");
+  }, 30_000);
+
+  it("sends the terminal's allowlisted window identity in the ATTACH frame", async () => {
+    const tempDir = makeTempDir("pf-native-ident-");
+    const asanBin = compileSanitizedBinary(tempDir);
+    expect(asanBin).toBeDefined();
+
+    const fakeDist = path.join(tempDir, "dist");
+    fs.mkdirSync(path.join(fakeDist, "cli", "host"), { recursive: true });
+    const buildHash = "cafe87654321";
+    fs.writeFileSync(path.join(fakeDist, "cli", "host", "build-hash.txt"), `${buildHash}\n`, "utf8");
+    const agentDir = path.join(tempDir, "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const runtimeBase = path.join(tempDir, "rt");
+    const paths0 = resolveInteractiveHostPaths({ agentDir, runtimeDir: runtimeBase, buildHash, shardIndex: 0 });
+    fs.mkdirSync(paths0.runtimeDir, { recursive: true, mode: 0o700 });
+    const token = "c".repeat(64);
+
+    let attach: Extract<ClientToHostMessage, { type: "attach" }> | undefined;
+    const srv = net.createServer((socket) => {
+      let magicChecked = false;
+      const dec = createBinaryClientFrameDecoder();
+      socket.on("data", (chunk: Buffer | string) => {
+        let data = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        if (!magicChecked) {
+          magicChecked = true;
+          data = data.subarray(4);
+        }
+        for (const msg of dec.push(data)) {
+          if (msg.type === "auth") {
+            socket.write(encodeBinaryHostMessage({ type: "auth_ok", pid: process.pid, buildHash, startedAt: 0 }));
+          } else if (msg.type === "attach") {
+            attach = msg;
+            socket.write(encodeBinaryHostMessage({ type: "exit", code: 0 }));
+            socket.end();
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(paths0.socketPath, resolve));
+    cleanup.push(() => new Promise<void>((resolve) => srv.close(() => resolve())));
+    fs.writeFileSync(
+      paths0.ownerEnvPath,
+      `v=1\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
+      { mode: 0o600 },
+    );
+
+    // Start from an environment with no terminal identity of the test runner's own.
+    const baseEnv: NodeJS.ProcessEnv = {};
+    for (const [name, value] of Object.entries(process.env)) {
+      if (WINDOW_ENV_NAMES.includes(name) || name.startsWith("PI_FABRIC_") || name.startsWith("MY_MUX_")) continue;
+      baseEnv[name] = value;
+    }
+    const wide = "\u00e9".repeat(4096);
+    const child = spawn(asanBin!, ["--offline"], {
+      env: {
+        ...baseEnv,
+        TERM: "xterm-256color",
+        TMUX_PANE: "%42",
+        MY_MUX_PANE_ID: "w1:p7",
+        MY_MUX_ENV: "1",
+        MY_SOCK: "a\u0001b\u001bc\u0085d",
+        UNLISTED_VAR: "not forwarded",
+        KITTY_WINDOW_ID: "k".repeat(4097),
+        WEZTERM_PANE: wide,
+        PI_FABRIC_WINDOW_ENV: "MY_MUX_*, PI_FABRIC_TOKEN_X PI_* MY_SOCK,1BAD",
+        PI_FABRIC_TOKEN_X: "secret",
+        PI_FABRIC_DIST_DIR: fakeDist,
+        PI_FABRIC_UI_HOST_DIR: runtimeBase,
+        PI_CODING_AGENT_DIR: agentDir,
+        PI_FABRIC_NATIVE_ALLOW_NON_TTY: "1",
+        ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
+        UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderrText = "";
+    child.stderr.on("data", (buf: Buffer) => {
+      stderrText += buf.toString("utf8");
+    });
+    child.stdout.resume();
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`native proxy timed out; stderr=${stderrText}`)), 15_000);
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
+    expect(stderrText).toBe("");
+    expect(exitCode).toBe(0);
+    expect(attach?.argv).toEqual(["--offline"]);
+    expect(attach?.windowIdentity).toEqual({
+      env: {
+        TERM: "xterm-256color",
+        TMUX_PANE: "%42",
+        MY_MUX_PANE_ID: "w1:p7",
+        MY_MUX_ENV: "1",
+        MY_SOCK: "abcd",
+        WEZTERM_PANE: wide,
+      },
+      envNames: ["MY_MUX_*", "MY_SOCK"],
+      argv: [],
+    });
+
+    const scope = WindowScope.fromIdentity(
+      attach?.windowIdentity,
+      hostedWindowArgv(attach?.argv ?? [], ["/usr/bin/node", "/pkg/dist/cli/host/bootstrap.js"]),
+    );
+    expect(scope.getEnv("MY_MUX_PANE_ID")).toBe("w1:p7");
+    expect(scope.argv).toEqual(["/usr/bin/node", "/pkg/dist/cli/index.js", "--offline"]);
   }, 30_000);
 
   it("connects the compiled native proxy end-to-end against a real InteractiveHostServer and exec-falls-back for --version", async () => {

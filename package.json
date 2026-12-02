@@ -65,6 +65,10 @@
     "./scope": {
       "types": "./dist/scope.d.ts",
       "import": "./dist/scope.js"
+    },
+    "./window": {
+      "types": "./dist/window.d.ts",
+      "import": "./dist/window.js"
     }
   },
   "files": [
