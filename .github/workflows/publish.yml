@@ -50,7 +50,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.14.1
+          version: 0.17.1
 
       - name: Find versions npm does not have
         id: release
