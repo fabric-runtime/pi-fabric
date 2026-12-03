@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   writeJsonAtomic,
   ownerHeartbeatFields,
@@ -24,6 +24,7 @@ import {
 import { ActorDirectory } from "../actors/directory.js";
 import type { FabricActorInfo } from "../actors/types.js";
 import { AgentManager } from "../agents/manager.js";
+import { loadRunnerModule, loadRunnerModules } from "../agents/runner-modules.js";
 import { cancelOrphanedChildQuestions, routeChildQuestion } from "../decisions/host.js";
 import { DecisionStore } from "../decisions/store.js";
 import { launchScope } from "../scope.js";
@@ -84,23 +85,6 @@ const processAlive = (pid: number): boolean => {
 // in another PID namespace is judged by its heartbeat, and "unknown" is not death.
 const ownerAlive = (record: unknown): boolean =>
   recordOwnerLiveness(record, { legacyAlive: processAlive }) !== "dead";
-
-// The resident host runs Pi with --no-extensions, so a custom runner is only
-// registered here when its residentModule is imported (once per process).
-const runnerModules = new Map<string, Promise<void>>();
-const loadRunnerModule = (specifier: string): Promise<void> => {
-  if (!/^(?:\/|[A-Za-z]:[\\/]|file:)/.test(specifier)) {
-    return Promise.reject(new Error(`Fabric runner module must be absolute: ${specifier}`));
-  }
-  const url = specifier.startsWith("file:") ? specifier : pathToFileURL(specifier).href;
-  let pending = runnerModules.get(url);
-  if (!pending) {
-    pending = import(url).then(() => undefined);
-    runnerModules.set(url, pending);
-    pending.catch(() => runnerModules.delete(url));
-  }
-  return pending;
-};
 
 class ResidentHostAlreadyRunning extends Error {}
 
@@ -174,6 +158,9 @@ export const residentIdleDecision = (input: {
   return { busy, exit, ...(wakeAt !== undefined ? { wakeAt } : {}) };
 };
 
+const actorModuleFilename = (actorId: string): string =>
+  `${createHash("sha256").update(actorId).digest("hex")}.json`;
+
 class ResidentHost {
   readonly hostId: string;
   readonly identity: MeshIdentity;
@@ -181,7 +168,7 @@ class ResidentHost {
   readonly participants: ParticipantDirectory;
   readonly control: FabricControlPlane;
   readonly agents: AgentManager;
-  readonly actors: ActorDirectory;
+  actors!: ActorDirectory;
   readonly lifecycle: LifecycleBroker;
   readonly #decisions: DecisionStore;
   readonly #ownerPath: string;
@@ -191,6 +178,8 @@ class ResidentHost {
   readonly #processingPath: string;
   readonly #responsesPath: string;
   readonly #agentsPath: string;
+  readonly #actorsPath: string;
+  readonly #createActors: () => ActorDirectory;
   readonly #deliveryPrefix: string;
   readonly #token = randomUUID();
   #requestTimer: NodeJS.Timeout | undefined;
@@ -215,6 +204,7 @@ class ResidentHost {
     this.#processingPath = path.join(config.residencyRoot, "processing");
     this.#responsesPath = path.join(config.residencyRoot, "responses");
     this.#agentsPath = path.join(config.residencyRoot, "agents");
+    this.#actorsPath = path.join(config.residencyRoot, "actors");
     this.#deliveryPrefix = residentDeliveryPrefix(config.rootId);
     this.mesh = new MeshStore(config.meshRoot, config.mesh.maxEventBytes, config.mesh.maxReadEvents, {
       durability: config.mesh.durability,
@@ -332,7 +322,7 @@ class ResidentHost {
       : config.mesh.actorScope === "session"
         ? { project: path.dirname(config.actorRoot), session: config.actorRoot }
         : { project: config.actorRoot, session: path.join(config.actorRoot, config.sessionId) };
-    this.actors = new ActorDirectory([
+    this.#createActors = () => new ActorDirectory([
       config.sessionId,
       this.identity,
       this.mesh,
@@ -393,6 +383,7 @@ class ResidentHost {
     fs.mkdirSync(this.#processingPath, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.#responsesPath, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.#agentsPath, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.#actorsPath, { recursive: true, mode: 0o700 });
     this.#recoverInterruptedRequests();
     // An earlier host that died left its routed questions open, and their answers
     // would reach nothing. Cancel them before re-attaching runs, whose runners ask
@@ -404,6 +395,18 @@ class ResidentHost {
       );
       return [];
     });
+    if (this.config.agents.runnerModules?.length) {
+      await loadRunnerModules(this.config.agents.runnerModules).catch((error: unknown) => {
+        process.stderr.write(
+          `[pi-fabric] resident host ${this.hostId} failed to preload configured agents.runnerModules: ${errorMessage(error)}\n`,
+        );
+      });
+    }
+    await this.#preloadRecordedRunnerModules();
+    // Construct ActorDirectory only after approved runner modules have loaded so
+    // restored durable actors cannot drain queued mailbox messages before their
+    // custom runner is registered.
+    this.actors = this.#createActors();
     await this.#recoverHostedRuns();
     const firstSeenAgents = new Map<string, number>();
     this.participants.registerSource(() =>
@@ -466,7 +469,7 @@ class ResidentHost {
     await this.lifecycle.close().catch(() => undefined);
     await this.control.close().catch(() => undefined);
     try {
-      await this.actors.close();
+      if (this.actors) await this.actors.close();
     } finally {
       await this.agents.close();
       await this.participants.close().catch(() => undefined);
@@ -804,22 +807,54 @@ class ResidentHost {
         if (command.request.residency !== "durable") {
           throw new Error("Resident host createActor only supports durable residency");
         }
+        if (command.runnerModule) await loadRunnerModule(command.runnerModule);
         // This handler already runs inside the authoritative durable host.
         // Keep the new actor locally owned; ceding it here created a needless
         // self-transfer window that blocked the next recruitment request.
         const actor = await this.actors.create(command.request, { asRegistryOwner: true });
-        response = {
-          format: RESIDENT_HOST_FORMAT,
-          requestId,
-          ok: true,
-          actor: actor as FabricActorInfo,
-          completedAt: Date.now(),
-        };
+        let indeterminateError: string | undefined;
+        if (command.runnerModule) {
+          try {
+            atomicWrite(path.join(this.#actorsPath, actorModuleFilename(actor.id)), {
+              format: RESIDENT_HOST_FORMAT,
+              rootId: this.config.rootId,
+              actorId: actor.id,
+              runnerModule: command.runnerModule,
+            });
+          } catch (writeError) {
+            try {
+              await this.actors.remove(actor.id);
+            } catch (rollbackError) {
+              indeterminateError =
+                `Failed to record runner module for durable actor ${actor.id} (${errorMessage(writeError)}) ` +
+                `and rollback removal failed (${errorMessage(rollbackError)})`;
+            }
+            if (!indeterminateError) throw writeError;
+          }
+        }
+        response = indeterminateError
+          ? {
+              format: RESIDENT_HOST_FORMAT,
+              requestId,
+              ok: false,
+              actor: actor as FabricActorInfo,
+              outcome: "indeterminate",
+              error: indeterminateError,
+              completedAt: Date.now(),
+            }
+          : {
+              format: RESIDENT_HOST_FORMAT,
+              requestId,
+              ok: true,
+              actor: actor as FabricActorInfo,
+              completedAt: Date.now(),
+            };
       } else {
         if (!this.actors.owns(command.id)) {
           throw new Error(`Resident host does not own ${command.id}`);
         }
         await this.actors.remove(command.id);
+        fs.rmSync(path.join(this.#actorsPath, actorModuleFilename(command.id)), { force: true });
         response = {
           format: RESIDENT_HOST_FORMAT,
           requestId,
@@ -842,25 +877,35 @@ class ResidentHost {
   }
 
   /**
-   * Re-import the runner modules recorded for this host's durable runs, then
-   * re-attach their hosted runs from the persisted locators. A run whose
-   * runner cannot be loaded settles indeterminate; nothing is re-submitted.
+   * Re-import host-recorded runner modules scoped to this host's rootId
+   * (agents and durable actors created through this host). Project-level
+   * actor registry rows are never trusted to select import paths.
    */
-  async #recoverHostedRuns(): Promise<void> {
-    let entries: string[];
-    try {
-      entries = fs.readdirSync(this.#agentsPath).filter((entry) => entry.endsWith(".json"));
-    } catch {
-      entries = [];
-    }
+  async #preloadRecordedRunnerModules(): Promise<void> {
     const modules = new Set<string>();
-    for (const entry of entries) {
-      const metadata = readJson<ResidentAgentMetadata>(path.join(this.#agentsPath, entry));
-      if (metadata?.rootId === this.config.rootId && typeof metadata.runnerModule === "string") {
-        modules.add(metadata.runnerModule);
+    for (const dir of [this.#agentsPath, this.#actorsPath]) {
+      let entries: string[];
+      try {
+        entries = fs.readdirSync(dir).filter((entry) => entry.endsWith(".json"));
+      } catch {
+        entries = [];
+      }
+      for (const entry of entries) {
+        const metadata = readJson<{ rootId?: unknown; runnerModule?: unknown }>(path.join(dir, entry));
+        if (metadata?.rootId === this.config.rootId && typeof metadata.runnerModule === "string") {
+          modules.add(metadata.runnerModule);
+        }
       }
     }
     for (const module of modules) await loadRunnerModule(module).catch(() => undefined);
+  }
+
+  /**
+   * Re-attach hosted and opted-in durable worker runs after runner modules
+   * have been preloaded. A run whose runner cannot be loaded settles
+   * indeterminate; nothing is re-submitted.
+   */
+  async #recoverHostedRuns(): Promise<void> {
     await this.agents.recoverHostedRuns().catch(() => []);
     // Opted-in pi-durable worker runs (agents.durableWorkerRecovery at launch).
     await this.agents.recoverWorkerRuns().catch(() => []);

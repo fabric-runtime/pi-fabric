@@ -383,6 +383,8 @@ export interface AgentLaunchWrapper {
   writePolicy?: FabricWritePolicy;
   /** Recursion depth of the child being launched (the root is 0). */
   depth: number;
+  /** Effective runner id (built-in or custom, e.g. "pi", "pi-durable", "claude", "veda", "agy"). */
+  runner?: string;
 }
 
 export interface AgentTransportLaunch {

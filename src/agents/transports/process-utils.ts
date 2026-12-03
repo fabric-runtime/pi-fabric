@@ -225,6 +225,7 @@ export const launchWrapperEnvironment = (request: AgentTransportLaunch): Record<
     PI_FABRIC_LAUNCH_RUN_DIRECTORY: wrapper.runDirectory,
     ...(wrapper.writePolicy ? { PI_FABRIC_LAUNCH_WRITE_POLICY: JSON.stringify(wrapper.writePolicy) } : {}),
     PI_FABRIC_LAUNCH_DEPTH: String(wrapper.depth),
+    ...(wrapper.runner ? { PI_FABRIC_LAUNCH_RUNNER: wrapper.runner } : {}),
   };
 };
 
@@ -329,8 +330,9 @@ export const spawnLaunch = async (
   const [command, ...args] = await launchArgv(request);
   if (!request.launchWrapper) return spawnArgv(command!, args, request.cwd, options);
   const env: NodeJS.ProcessEnv = { ...process.env, ...launchWrapperEnvironment(request) };
-  // Never leak an ancestor wrapper's write policy into an unconfined launch.
+  // Never leak an ancestor wrapper's write policy or runner into a child launch.
   if (!request.launchWrapper.writePolicy) delete env.PI_FABRIC_LAUNCH_WRITE_POLICY;
+  if (!request.launchWrapper.runner) delete env.PI_FABRIC_LAUNCH_RUNNER;
   return spawnArgv(command!, args, request.cwd, {
     ...options,
     env,

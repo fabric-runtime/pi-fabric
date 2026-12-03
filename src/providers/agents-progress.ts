@@ -1,3 +1,4 @@
+import { isFabricRunnerId } from "../agents/runner-registry.js";
 import type { AgentManager } from "../agents/manager.js";
 import type { AgentRunRecord, AgentRunResult, AgentWaitOptions, AgentWaitResult } from "../agents/types.js";
 import type { FabricActorMessage } from "../actors/types.js";
@@ -53,7 +54,7 @@ export const collectAgentToolPreviewNodes = (
       id: record.id,
       name: record.actorName ?? record.name,
       status: record.status,
-      ...(record.runner === "pi" || record.runner === "pi-durable" || record.runner === "claude" || record.runner === "veda"
+      ...(isFabricRunnerId(record.runner)
         ? { runner: record.runner }
         : {}),
       owner: record.actorId ? "actor" : "agent",

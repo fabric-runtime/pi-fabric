@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "../core/atomic-write.js";
 import type { FabricActorInfo, FabricActorRequest } from "../actors/types.js";
+import { BUILT_IN_RUNNER_IDS, requireAgentRunner } from "../agents/runner-registry.js";
+import { loadRunnerModules } from "../agents/runner-modules.js";
 import {
   abandonResidentRequest,
   RESIDENT_HOST_FORMAT,
@@ -30,32 +32,54 @@ const readJson = <T>(filePath: string): T | undefined => {
  */
 export class ResidentActorClient {
   readonly #rootId: string;
+  readonly #configPath: string;
   readonly #requestsPath: string;
   readonly #responsesPath: string;
   readonly #ownerPath: string;
+  readonly #defaultRunner: string | undefined;
 
-  constructor(meshRoot: string, rootId: string) {
+  constructor(meshRoot: string, rootId: string, options: { defaultRunner?: string } = {}) {
     this.#rootId = rootId;
     const residencyDir = residentRoot(meshRoot, rootId);
+    this.#configPath = path.join(residencyDir, "config.json");
     this.#requestsPath = path.join(residencyDir, "requests");
     this.#responsesPath = path.join(residencyDir, "responses");
     this.#ownerPath = path.join(residencyDir, "owner.json");
+    this.#defaultRunner = options.defaultRunner;
   }
 
-  static fromEnv(): ResidentActorClient | undefined {
+  static fromEnv(options: { defaultRunner?: string } = {}): ResidentActorClient | undefined {
     const rootId = process.env.PI_FABRIC_MAIN_AGENT_ID;
     const meshRoot = process.env.PI_FABRIC_MESH_ROOT;
     if (!rootId || !meshRoot) return undefined;
-    return new ResidentActorClient(meshRoot, rootId);
+    return new ResidentActorClient(meshRoot, rootId, options);
   }
 
   async createActor(request: FabricActorRequest, signal?: AbortSignal): Promise<FabricActorInfo> {
+    const hostConfig = readJson<{ agents?: { runner?: unknown; runnerModules?: unknown } }>(this.#configPath);
+    const configuredModules = Array.isArray(hostConfig?.agents?.runnerModules)
+      ? hostConfig.agents.runnerModules.filter((entry): entry is string => typeof entry === "string")
+      : undefined;
+    if (configuredModules?.length) await loadRunnerModules(configuredModules);
+    const configuredRunner =
+      typeof hostConfig?.agents?.runner === "string" ? hostConfig.agents.runner : undefined;
+    const runner = request.runner ?? this.#defaultRunner ?? configuredRunner;
+    const runnerModule =
+      runner && !BUILT_IN_RUNNER_IDS.has(runner) ? requireAgentRunner(runner).residentModule : undefined;
+    if (runner && !BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
+      throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
+    }
+    const forwardedRequest =
+      request.runner === undefined && runner !== undefined
+        ? { ...request, runner }
+        : request;
     const response = await this.#send({
       format: RESIDENT_HOST_FORMAT,
       operation: "createActor",
       requestId: randomUUID(),
       rootId: this.#rootId,
-      request,
+      request: forwardedRequest,
+      ...(runnerModule ? { runnerModule } : {}),
       createdAt: Date.now(),
     }, signal);
     if (!response.actor) throw new Error("Resident host returned no actor from createActor");
