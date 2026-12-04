@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { modelsAreEqual, type ImageContent, type Model } from "@earendil-works/pi-ai";
+import type { ImageContent, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Terminal } from "@earendil-works/pi-tui";
 import type {
@@ -21,7 +21,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { openInteractiveDurableStorage } from "../durable/interactive-storage.js";
 import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
-import { createDurableInteractiveSession } from "../durable/session.js";
 
 const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
 
@@ -527,6 +526,10 @@ export async function createDurableInteractiveRuntime(
     resolveCliModel,
     resolveModelScopeWithDiagnostics,
   } = sdk;
+  // Pi SDK and peer values load lazily so the caller's worker SDK hooks decide
+  // which copy they bind. A static import would evaluate the peer copy first.
+  const { modelsAreEqual } = await import("@earendil-works/pi-ai");
+  const { createDurableInteractiveSession } = await import("../durable/session.js");
 
   const { parsed } = options;
   const trustStore = new ProjectTrustStore(options.agentDir);
