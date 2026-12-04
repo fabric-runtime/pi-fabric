@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { InteractiveHostClient } from "../src/cli/host/client.js";
-import type { HostToClientMessage } from "../src/cli/host/protocol.js";
+import type { HostToClientMessage, InteractiveHostWindowIdentity } from "../src/cli/host/protocol.js";
 import { InteractiveHostServer } from "../src/cli/host/server.js";
 import { openInteractiveDurableStorage } from "../src/durable/interactive-storage.js";
 
@@ -60,7 +60,14 @@ interface AttachedHarness {
 
 async function attachWindow(
   server: InteractiveHostServer,
-  options: { cwd: string; argv: string[]; windowId?: string; columns?: number; rows?: number },
+  options: {
+    cwd: string;
+    argv: string[];
+    windowId?: string;
+    columns?: number;
+    rows?: number;
+    windowIdentity?: InteractiveHostWindowIdentity;
+  },
 ): Promise<AttachedHarness> {
   const client = await InteractiveHostClient.connectExisting({
     agentDir: server.paths.agentDir,
@@ -111,6 +118,7 @@ async function attachWindow(
     columns: options.columns ?? 120,
     rows: options.rows ?? 40,
     ...(options.windowId ? { windowId: options.windowId } : {}),
+    ...(options.windowIdentity ? { windowIdentity: options.windowIdentity } : {}),
   });
   // Answer DA1 probe immediately so InteractiveThemeController doesn't wait 100ms.
   setTimeout(() => client.send({ type: "input", data: "\x1b[?62;c" }), 10);
@@ -217,6 +225,109 @@ describe("shared InteractiveHostServer + SocketTerminal", () => {
     });
     expect(releasedWin1.persistent).toBe(true);
     await releasedWin1.close();
+  });
+
+  it("gives each concurrent window its own terminal identity env and launch argv, in process and in child processes", async () => {
+    const root = makeTempDir("pf-ui-host-identity-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "rt");
+    const cwd = path.join(root, "proj");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+
+    // A window-identity probe extension: `/probe <label>` records what the session sees, waits
+    // until the test releases it (so both windows are mid-command at once), then records again
+    // and spawns a child process without an explicit env.
+    const extensionPath = path.join(root, "identity-probe.mjs");
+    fs.writeFileSync(
+      extensionPath,
+      `import { execFileSync } from "node:child_process";
+export default function (pi) {
+  pi.registerCommand("probe", {
+    description: "window identity probe",
+    handler: async (args) => {
+      const hooks = globalThis.__pfWindowIdentityProbe;
+      const label = String(args).trim();
+      const before = process.env.TMUX_PANE;
+      hooks.started(label);
+      await hooks.barrier;
+      const child = execFileSync(process.execPath, ["-e", "process.stdout.write(String(process.env.TMUX_PANE))"], { encoding: "utf8" });
+      hooks.done(label, { before, after: process.env.TMUX_PANE, child, argv: [...process.argv] });
+    },
+  });
+}
+`,
+    );
+
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Map<string, () => void>();
+    const finished = new Map<string, (value: unknown) => void>();
+    const startedPromises = ["one", "two"].map((label) => new Promise<void>((resolve) => started.set(label, resolve)));
+    const donePromises = ["one", "two"].map((label) => new Promise<unknown>((resolve) => finished.set(label, resolve)));
+    const probeHolder = globalThis as typeof globalThis & { __pfWindowIdentityProbe?: unknown };
+    probeHolder.__pfWindowIdentityProbe = {
+      barrier,
+      started: (label: string) => started.get(label)?.(),
+      done: (label: string, value: unknown) => finished.get(label)?.(value),
+    };
+    cleanup.push(() => {
+      delete probeHolder.__pfWindowIdentityProbe;
+    });
+
+    const previousPane = process.env.TMUX_PANE;
+    process.env.TMUX_PANE = "%host";
+    cleanup.push(() => {
+      if (previousPane === undefined) delete process.env.TMUX_PANE;
+      else process.env.TMUX_PANE = previousPane;
+    });
+
+    const server = await InteractiveHostServer.start({
+      agentDir,
+      runtimeDir,
+      buildHash: "test-identity",
+      idleExitMs: 0,
+      skipPrewarm: true,
+      modelRuntimeFactory: createOfflineModelRuntime,
+    });
+    cleanup.push(() => server.close());
+
+    const argvFor = (label: string) => [
+      "--no-extensions",
+      "--no-mcp",
+      "--no-skills",
+      "--no-themes",
+      "--offline",
+      "-e",
+      extensionPath,
+      "--session-id",
+      `win-${label}`,
+    ];
+    const clientArgv = (label: string) => ["/client/node", "/client/pi-fabric/dist/cli/index.js", ...argvFor(label)];
+    const w1 = await attachWindow(server, {
+      cwd,
+      argv: argvFor("one"),
+      windowIdentity: { env: { TMUX_PANE: "%1" }, envNames: [], argv: clientArgv("one") },
+    });
+    const w2 = await attachWindow(server, {
+      cwd,
+      argv: argvFor("two"),
+      windowIdentity: { env: { TMUX_PANE: "%2" }, envNames: [], argv: clientArgv("two") },
+    });
+
+    w1.client.send({ type: "input", data: "/probe one\r" });
+    w2.client.send({ type: "input", data: "/probe two\r" });
+    await Promise.all(startedPromises);
+    release();
+    const [one, two] = await Promise.all(donePromises);
+
+    expect(one).toEqual({ before: "%1", after: "%1", child: "%1", argv: clientArgv("one") });
+    expect(two).toEqual({ before: "%2", after: "%2", child: "%2", argv: clientArgv("two") });
+    // The host process itself keeps its own values.
+    expect(process.env.TMUX_PANE).toBe("%host");
+    expect(process.argv).not.toContain("win-one");
   });
 
   it("supports detaching a live interactive window and reattaching from a new socket", async () => {

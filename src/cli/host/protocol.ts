@@ -22,6 +22,15 @@ export const DEFAULT_INTERACTIVE_HOST_MAX_SHARDS = 8;
 /** Default soft window cap per UI host shard before spilling new windows to the next shard. */
 export const DEFAULT_INTERACTIVE_HOST_MAX_WINDOWS = 256;
 export const MAX_INTERACTIVE_HOST_FRAME_BYTES = 32 * 1024 * 1024;
+/**
+ * Version byte of the optional window-identity section at the end of a Binary v2
+ * ATTACH frame (`native/pi-fabric-tty.c` sends it). Layout:
+ * `[u8 version][u16 n]{u16 str name}*n [u16 n]{u32 str arg}*n [u16 n]{u16 str name, u32 str value}*n`:
+ * the client's listed `PI_FABRIC_WINDOW_ENV` names, its argv (empty: the host
+ * builds it), and its forwarded variables. A frame that ends before the section
+ * carries no identity; a section with another version is ignored.
+ */
+export const BINARY_WINDOW_IDENTITY_VERSION = 1;
 
 export const BinaryClientTag = {
   AUTH: 0x01,
@@ -86,6 +95,19 @@ export interface InteractiveHostTerminalEnv {
   escapeTimeoutMs?: number;
 }
 
+/**
+ * Per-window identity a client sends on attach. The host makes it the window's
+ * view of `process.env` and `process.argv` (see `window-scope.ts`).
+ */
+export interface InteractiveHostWindowIdentity {
+  /** Values of the forwarded variables that are set in the client. */
+  env: Record<string, string>;
+  /** Extra names and `PREFIX*` patterns the client forwards beyond the built-in list, set or not. */
+  envNames: string[];
+  /** The client's full `process.argv`. */
+  argv: string[];
+}
+
 export interface InteractiveHostWindowSummary {
   windowId: string;
   sessionId: string;
@@ -128,6 +150,7 @@ export type ClientToHostMessage =
       columns: number;
       rows: number;
       terminalEnv?: InteractiveHostTerminalEnv;
+      windowIdentity?: InteractiveHostWindowIdentity;
       programResumeToken?: string;
       /** Reattach to a previously detached window by id. */
       windowId?: string;
@@ -545,6 +568,7 @@ export function encodeBinaryClientMessage(message: ClientToHostMessage): Buffer 
         encodeU16Str(env?.termProgram),
         encodeU16Str(env?.colorTerm),
         encodeU16Str(env?.programStatusOverride),
+        ...(message.windowIdentity ? encodeBinaryWindowIdentity(message.windowIdentity) : []),
       ]);
     }
     case "input":
@@ -582,6 +606,27 @@ export function encodeBinaryClientMessage(message: ClientToHostMessage): Buffer 
     case "shutdown_host":
       throw new Error(`Binary client message not supported: ${message.type}`);
   }
+}
+
+function encodeU16Count(count: number): Buffer {
+  const out = Buffer.allocUnsafe(2);
+  out.writeUInt16BE(Math.min(0xffff, count), 0);
+  return out;
+}
+
+function encodeBinaryWindowIdentity(identity: InteractiveHostWindowIdentity): Buffer[] {
+  const names = identity.envNames.slice(0, 0xffff);
+  const argv = identity.argv.slice(0, 0xffff);
+  const env = Object.entries(identity.env).slice(0, 0xffff);
+  return [
+    Buffer.from([BINARY_WINDOW_IDENTITY_VERSION]),
+    encodeU16Count(names.length),
+    ...names.map((name) => encodeU16Str(name)),
+    encodeU16Count(argv.length),
+    ...argv.map((arg) => encodeU32Str(arg)),
+    encodeU16Count(env.length),
+    ...env.flatMap(([name, value]) => [encodeU16Str(name), encodeU32Str(value)]),
+  ];
 }
 
 class BinaryCursor {
@@ -631,11 +676,32 @@ class BinaryCursor {
     this.offset += len;
     return s;
   }
+  get remaining(): number {
+    return this.buf.length - this.offset;
+  }
   restStr(): string {
     const s = this.buf.toString("utf8", this.offset);
     this.offset = this.buf.length;
     return s;
   }
+}
+
+/**
+ * Read the optional window-identity section. Values are untrusted: the host
+ * applies the allowlist and limits in `WindowScope`, not here.
+ */
+function decodeBinaryWindowIdentity(c: BinaryCursor): InteractiveHostWindowIdentity | undefined {
+  if (c.u8() !== BINARY_WINDOW_IDENTITY_VERSION) return undefined;
+  const envNames: string[] = [];
+  for (let n = c.u16(); n > 0; n--) envNames.push(c.u16Str());
+  const argv: string[] = [];
+  for (let n = c.u16(); n > 0; n--) argv.push(c.u32Str());
+  const env: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (let n = c.u16(); n > 0; n--) {
+    const name = c.u16Str();
+    env[name] = c.u32Str();
+  }
+  return { env: { ...env }, envNames, argv };
 }
 
 function decodeBinaryClientFrame(tag: number, payload: Buffer): ClientToHostMessage {
@@ -661,6 +727,7 @@ function decodeBinaryClientFrame(tag: number, payload: Buffer): ClientToHostMess
       const termProgram = c.u16Str();
       const colorTerm = c.u16Str();
       const programStatusOverride = c.u16Str();
+      const windowIdentity = c.remaining > 0 ? decodeBinaryWindowIdentity(c) : undefined;
       const terminalEnv: InteractiveHostTerminalEnv = {
         ...(term ? { term } : {}),
         ...(termProgram ? { termProgram } : {}),
@@ -679,6 +746,7 @@ function decodeBinaryClientFrame(tag: number, payload: Buffer): ClientToHostMess
         terminalEnv,
         ...(windowId ? { windowId } : {}),
         ...(programResumeToken ? { programResumeToken } : {}),
+        ...(windowIdentity ? { windowIdentity } : {}),
       };
     }
     case BinaryClientTag.INPUT:

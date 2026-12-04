@@ -42,6 +42,7 @@ import {
   type InteractiveHostWindowSummary,
 } from "./protocol.js";
 import { SocketTerminal } from "./socket-terminal.js";
+import { hostedWindowArgv, installWindowScopes, runInWindowScope, WindowScope } from "./window-scope.js";
 
 const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
 
@@ -62,6 +63,8 @@ interface HostedInteractiveWindow {
   cwd: string;
   createdAt: number;
   terminal: SocketTerminal;
+  /** The window's `process.env` / `process.argv` identity; every call into the window runs inside it. */
+  scope: WindowScope;
   runtime: AgentSessionRuntime;
   closeActiveDurable: () => Promise<void>;
   shutdown: (options?: { fromSignal?: boolean; exitCode?: number; stderr?: string }) => Promise<void>;
@@ -183,6 +186,7 @@ export class InteractiveHostServer {
 
   static async start(options: InteractiveHostServerOptions = {}): Promise<InteractiveHostServer> {
     process.setMaxListeners(0);
+    installWindowScopes();
     const paths = resolveInteractiveHostPaths({
       ...(options.agentDir ? { agentDir: options.agentDir } : {}),
       ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
@@ -422,7 +426,9 @@ export class InteractiveHostServer {
     let attachedWindow: HostedInteractiveWindow | undefined;
     let attachInFlight = false;
     let pendingTerminal: SocketTerminal | undefined;
+    let pendingScope: WindowScope | undefined;
     let disconnectedBeforeReady = false;
+    const activeScope = () => attachedWindow?.scope ?? pendingScope;
 
     const authTimer = setTimeout(() => {
       if (!authenticated) {
@@ -513,15 +519,25 @@ export class InteractiveHostServer {
           }
           attachInFlight = true;
           this.#clearIdleTimer();
-          void this.#handleAttach(socket, msg, {
-            onTerminalCreated: (terminal) => {
-              pendingTerminal = terminal;
-            },
-            isDisconnected: () => disconnectedBeforeReady,
-          })
+          // Everything the new window's session does (extension load, input handling,
+          // tools, child processes) runs inside this window's identity scope.
+          const scope = WindowScope.fromIdentity(
+            msg.windowIdentity,
+            hostedWindowArgv(Array.isArray(msg.argv) ? msg.argv : []),
+          );
+          pendingScope = scope;
+          void runInWindowScope(scope, () =>
+            this.#handleAttach(socket, msg, scope, {
+              onTerminalCreated: (terminal) => {
+                pendingTerminal = terminal;
+              },
+              isDisconnected: () => disconnectedBeforeReady,
+            }),
+          )
             .then((win) => {
               attachInFlight = false;
               pendingTerminal = undefined;
+              pendingScope = undefined;
               if (!win) return;
               if (disconnectedBeforeReady) {
                 void win.shutdown({ fromSignal: true });
@@ -532,6 +548,7 @@ export class InteractiveHostServer {
             .catch((error: unknown) => {
               attachInFlight = false;
               pendingTerminal = undefined;
+              pendingScope = undefined;
               const message = error instanceof Error ? error.message : String(error);
               this.#send(socket, { type: "exit", code: 1, stderr: `pi-fabric: ${message}` });
               this.#armIdleTimer();
@@ -540,12 +557,14 @@ export class InteractiveHostServer {
         }
 
         if (msg.type === "input") {
-          (attachedWindow?.terminal ?? pendingTerminal)?.feedInput(msg.data);
+          const terminal = attachedWindow?.terminal ?? pendingTerminal;
+          if (terminal) runInWindowScope(activeScope(), () => terminal.feedInput(msg.data));
           continue;
         }
 
         if (msg.type === "resize") {
-          (attachedWindow?.terminal ?? pendingTerminal)?.updateSize(msg.columns, msg.rows);
+          const terminal = attachedWindow?.terminal ?? pendingTerminal;
+          if (terminal) runInWindowScope(activeScope(), () => terminal.updateSize(msg.columns, msg.rows));
           continue;
         }
 
@@ -559,13 +578,17 @@ export class InteractiveHostServer {
         }
 
         if (msg.type === "resumed") {
-          if (attachedWindow?.onResumed) {
-            const cb = attachedWindow.onResumed;
-            attachedWindow.onResumed = undefined;
-            cb(msg.columns, msg.rows);
-          } else {
-            attachedWindow?.terminal.updateSize(msg.columns, msg.rows);
-          }
+          const win = attachedWindow;
+          if (!win) continue;
+          runInWindowScope(win.scope, () => {
+            if (win.onResumed) {
+              const cb = win.onResumed;
+              win.onResumed = undefined;
+              cb(msg.columns, msg.rows);
+            } else {
+              win.terminal.updateSize(msg.columns, msg.rows);
+            }
+          });
           continue;
         }
 
@@ -631,6 +654,7 @@ export class InteractiveHostServer {
   async #handleAttach(
     socket: net.Socket,
     msg: Extract<ClientToHostMessage, { type: "attach" }>,
+    scope: WindowScope,
     hooks: {
       onTerminalCreated: (terminal: SocketTerminal) => void;
       isDisconnected: () => boolean;
@@ -653,8 +677,12 @@ export class InteractiveHostServer {
       this.#activeWindows.set(existing.windowId, existing);
       existing.detached = false;
       existing.socket = socket;
-      existing.terminal.attachClient((out) => this.#send(existing.socket, out), msg.columns, msg.rows);
-      existing.requestRender();
+      // The window now belongs to the reattaching terminal: adopt its identity.
+      existing.scope.assign(msg.windowIdentity, scope.argv);
+      runInWindowScope(existing.scope, () => {
+        existing.terminal.attachClient((out) => this.#send(existing.socket, out), msg.columns, msg.rows);
+        existing.requestRender();
+      });
       this.#send(socket, {
         type: "ready",
         windowId: existing.windowId,
@@ -682,7 +710,7 @@ export class InteractiveHostServer {
       this.#scheduleOwnerRefresh(false);
     }
     try {
-      const result = await this.#handleNewWindowAttach(socket, msg, hooks, t0);
+      const result = await this.#handleNewWindowAttach(socket, msg, scope, hooks, t0);
       admitted = Boolean(result);
       return result;
     } finally {
@@ -696,6 +724,7 @@ export class InteractiveHostServer {
   async #handleNewWindowAttach(
     socket: net.Socket,
     msg: Extract<ClientToHostMessage, { type: "attach" }>,
+    scope: WindowScope,
     hooks: {
       onTerminalCreated: (terminal: SocketTerminal) => void;
       isDisconnected: () => boolean;
@@ -914,7 +943,9 @@ export class InteractiveHostServer {
     let shutdownPromise: Promise<void> | undefined;
     const shutdownWindow = (opts?: { fromSignal?: boolean; exitCode?: number; stderr?: string }): Promise<void> => {
       if (shutdownPromise) return shutdownPromise;
-      shutdownPromise = (async () => {
+      // Shutdown can be triggered from outside the window (socket close, host close); extension
+      // shutdown hooks still act for this window.
+      shutdownPromise = runInWindowScope(scope, async () => {
         mode.isShuttingDown = true;
         mode.onInputCallback = undefined;
         rejectWindowClosed(new HostedWindowClosedError());
@@ -976,7 +1007,7 @@ export class InteractiveHostServer {
           this.#scheduleOwnerRefresh(false);
           this.#armIdleTimer();
         }
-      })();
+      });
       return shutdownPromise;
     };
 
@@ -1055,6 +1086,7 @@ export class InteractiveHostServer {
       cwd: sessionCwd,
       createdAt: Date.now(),
       terminal: socketTerminal,
+      scope,
       runtime,
       closeActiveDurable,
       shutdown: shutdownWindow,

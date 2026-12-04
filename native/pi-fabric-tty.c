@@ -1190,6 +1190,197 @@ static bool handle_open_editor(int sock_fd, uint32_t frame_len) {
  * Attach packet builder and suspend handler
  * ========================================================================== */
 
+/*
+ * Per-window identity: the optional section at the end of the ATTACH frame
+ * (BINARY_WINDOW_IDENTITY_VERSION in src/cli/host/protocol.ts). It carries the
+ * terminal and multiplexer variables this terminal set, chosen by the same rules
+ * as collectWindowIdentity() in src/cli/host/window-scope.ts: the built-in names
+ * plus PI_FABRIC_WINDOW_ENV names and PREFIX* patterns, reserved PI_FABRIC_* and
+ * PI_CODING_AGENT* names refused, control characters stripped, values over 4096
+ * characters dropped. The host applies the same rules again to whatever arrives.
+ * The argv list is left empty: the host builds [node, <dist>/cli/index.js, ...args].
+ */
+extern char **environ;
+
+#define WINDOW_IDENTITY_VERSION     1u
+#define WINDOW_ENV_NAME_MAX         128u
+#define WINDOW_ENV_MIN_PATTERN      2u
+#define WINDOW_ENV_MAX_NAMES        128u  /* built-in plus listed names the host accepts */
+#define WINDOW_ENV_MAX_VALUES       256u
+#define WINDOW_ENV_MAX_VALUE_UNITS  4096u /* UTF-16 code units, as the host counts */
+#define WINDOW_ENV_VALUE_CAP        (WINDOW_ENV_MAX_VALUE_UNITS * 3u)
+#define WINDOW_ENV_SPEC_CAP         (WINDOW_ENV_MAX_NAMES * (WINDOW_ENV_NAME_MAX + 2u))
+
+static const char *const WINDOW_ENV_NAMES[] = {
+    "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "TERM_SESSION_ID",
+    "ITERM_SESSION_ID", "WINDOWID", "WT_SESSION", "TMUX", "TMUX_PANE", "STY", "WINDOW",
+    "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "WEZTERM_PANE", "WEZTERM_UNIX_SOCKET",
+    "KITTY_WINDOW_ID", "KITTY_LISTEN_ON", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"
+};
+#define WINDOW_ENV_BUILTIN_COUNT (sizeof(WINDOW_ENV_NAMES) / sizeof(WINDOW_ENV_NAMES[0]))
+
+static const char *const WINDOW_ENV_RESERVED[] = {"PI_FABRIC_", "PI_CODING_AGENT"};
+#define WINDOW_ENV_RESERVED_COUNT (sizeof(WINDOW_ENV_RESERVED) / sizeof(WINDOW_ENV_RESERVED[0]))
+
+static char g_window_env_spec[WINDOW_ENV_SPEC_CAP];
+static const char *g_window_env_listed[WINDOW_ENV_MAX_NAMES];
+static uint8_t g_window_env_value[WINDOW_ENV_VALUE_CAP];
+
+static bool ascii_alpha(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+/* ^[A-Za-z_][A-Za-z0-9_]{0,127}$ over name[0..len). */
+static bool window_env_name_valid(const char *name, size_t len) {
+    if (len == 0u || len > WINDOW_ENV_NAME_MAX) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (!(ascii_alpha(c) || c == '_' || (i > 0u && c >= '0' && c <= '9'))) return false;
+    }
+    return true;
+}
+
+static bool window_env_name_reserved(const char *name, size_t len) {
+    static const char proto[] = "__proto__";
+    if (len == sizeof(proto) - 1u) {
+        size_t i = 0;
+        while (i < len && tolower((unsigned char)name[i]) == proto[i]) i++;
+        if (i == len) return true;
+    }
+    for (size_t i = 0; i < WINDOW_ENV_RESERVED_COUNT; i++) {
+        size_t plen = strlen(WINDOW_ENV_RESERVED[i]);
+        if (len >= plen && memcmp(name, WINDOW_ENV_RESERVED[i], plen) == 0) return true;
+    }
+    return false;
+}
+
+/* A PREFIX* pattern may not be short, reserved, or cover a reserved prefix wholesale (PI_*). */
+static bool window_env_pattern_allowed(const char *prefix, size_t len) {
+    if (len < WINDOW_ENV_MIN_PATTERN || !window_env_name_valid(prefix, len)) return false;
+    if (window_env_name_reserved(prefix, len)) return false;
+    for (size_t i = 0; i < WINDOW_ENV_RESERVED_COUNT; i++) {
+        size_t plen = strlen(WINDOW_ENV_RESERVED[i]);
+        if (len <= plen && memcmp(WINDOW_ENV_RESERVED[i], prefix, len) == 0) return false;
+    }
+    return true;
+}
+
+static bool is_window_env_separator(char c) {
+    return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+/* Split PI_FABRIC_WINDOW_ENV into accepted names and patterns; returns how many. */
+static size_t parse_window_env_spec(void) {
+    const char *raw = getenv("PI_FABRIC_WINDOW_ENV");
+    if (!raw) return 0u;
+    size_t raw_len = strlen(raw);
+    if (raw_len >= WINDOW_ENV_SPEC_CAP) raw_len = WINDOW_ENV_SPEC_CAP - 1u;
+    memcpy(g_window_env_spec, raw, raw_len);
+    g_window_env_spec[raw_len] = '\0';
+
+    size_t count = 0u;
+    size_t i = 0u;
+    while (i < raw_len && count < WINDOW_ENV_MAX_NAMES - WINDOW_ENV_BUILTIN_COUNT) {
+        while (i < raw_len && is_window_env_separator(g_window_env_spec[i])) i++;
+        size_t start = i;
+        while (i < raw_len && !is_window_env_separator(g_window_env_spec[i])) i++;
+        if (i == start) break;
+        g_window_env_spec[i] = '\0';
+        size_t len = i - start;
+        const char *token = g_window_env_spec + start;
+        bool accepted = token[len - 1u] == '*'
+            ? window_env_pattern_allowed(token, len - 1u)
+            : window_env_name_valid(token, len) && !window_env_name_reserved(token, len);
+        if (accepted) g_window_env_listed[count++] = token;
+        i++;
+    }
+    return count;
+}
+
+static bool window_env_name_forwarded(const char *name, size_t len, size_t listed_count) {
+    if (!window_env_name_valid(name, len) || window_env_name_reserved(name, len)) return false;
+    for (size_t i = 0; i < WINDOW_ENV_BUILTIN_COUNT; i++) {
+        if (strlen(WINDOW_ENV_NAMES[i]) == len && memcmp(WINDOW_ENV_NAMES[i], name, len) == 0) return true;
+    }
+    for (size_t i = 0; i < listed_count; i++) {
+        const char *entry = g_window_env_listed[i];
+        size_t entry_len = strlen(entry);
+        if (entry[entry_len - 1u] == '*') {
+            if (len >= entry_len - 1u && memcmp(entry, name, entry_len - 1u) == 0) return true;
+        } else if (entry_len == len && memcmp(entry, name, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Copy value into g_window_env_value without C0 controls, DEL, or UTF-8 C1
+ * controls (0xC2 0x80..0x9F). Returns false when the cleaned value exceeds 4096
+ * UTF-16 code units: a cut socket path or pane id would address the wrong target.
+ */
+static bool sanitize_window_env_value(const char *value, size_t *out_len) {
+    size_t n = 0u;
+    size_t units = 0u;
+    for (size_t i = 0; value[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if (c < 0x20u || c == 0x7fu) continue;
+        if (c == 0xc2u && (unsigned char)value[i + 1u] >= 0x80u && (unsigned char)value[i + 1u] <= 0x9fu) {
+            i++;
+            continue;
+        }
+        if ((c & 0xc0u) != 0x80u) units++;
+        if (c >= 0xf0u) units++; /* outside the BMP: a surrogate pair */
+        if (units > WINDOW_ENV_MAX_VALUE_UNITS || n >= WINDOW_ENV_VALUE_CAP) return false;
+        g_window_env_value[n++] = c;
+    }
+    *out_len = n;
+    return true;
+}
+
+/*
+ * Append the window-identity section after the fixed ATTACH fields. A variable
+ * that does not fit is left out (the window sees it unset); if the section
+ * header itself does not fit, the frame ends without it.
+ */
+static void append_window_identity(size_t *pos) {
+    size_t start = *pos;
+    size_t listed_count = parse_window_env_spec();
+    bool ok = buf_append_u8(g_attach_buf, ATTACH_BUF_CAP, pos, (uint8_t)WINDOW_IDENTITY_VERSION) &&
+              buf_append_u16be(g_attach_buf, ATTACH_BUF_CAP, pos, (uint16_t)listed_count);
+    for (size_t i = 0; ok && i < listed_count; i++) {
+        ok = buf_append_u16_str(g_attach_buf, ATTACH_BUF_CAP, pos, g_window_env_listed[i]);
+    }
+    ok = ok && buf_append_u16be(g_attach_buf, ATTACH_BUF_CAP, pos, 0u); /* argv: built by the host */
+    size_t env_count_pos = *pos;
+    ok = ok && buf_append_u16be(g_attach_buf, ATTACH_BUF_CAP, pos, 0u);
+    if (!ok) {
+        *pos = start;
+        return;
+    }
+
+    uint16_t env_count = 0u;
+    for (char **entry = environ; entry && *entry && env_count < WINDOW_ENV_MAX_VALUES; entry++) {
+        const char *eq = strchr(*entry, '=');
+        if (!eq) continue;
+        size_t name_len = (size_t)(eq - *entry);
+        if (!window_env_name_forwarded(*entry, name_len, listed_count)) continue;
+        size_t value_len = 0u;
+        if (!sanitize_window_env_value(eq + 1, &value_len)) continue;
+        size_t mark = *pos;
+        bool fits = buf_append_u16be(g_attach_buf, ATTACH_BUF_CAP, pos, (uint16_t)name_len) &&
+                    buf_append_bytes(g_attach_buf, ATTACH_BUF_CAP, pos, *entry, name_len) &&
+                    buf_append_u32be(g_attach_buf, ATTACH_BUF_CAP, pos, (uint32_t)value_len) &&
+                    buf_append_bytes(g_attach_buf, ATTACH_BUF_CAP, pos, g_window_env_value, value_len);
+        if (!fits) {
+            *pos = mark;
+            continue;
+        }
+        env_count++;
+    }
+    put_u16be(g_attach_buf + env_count_pos, env_count);
+}
+
 static bool send_attach_frame(
     int sock_fd,
     int argc,
@@ -1245,6 +1436,7 @@ static bool send_attach_frame(
          buf_append_u16_str(g_attach_buf, ATTACH_BUF_CAP, &pos, prog_status);
 
     if (!ok) return false;
+    append_window_identity(&pos);
     return send_frame(sock_fd, TAG_C_ATTACH, g_attach_buf, (uint32_t)pos);
 }
 

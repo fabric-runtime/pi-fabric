@@ -147,6 +147,9 @@ export async function runFabricCli(argv: string[]): Promise<number> {
   // per-session pi-durable SQLite storage, hosted in the shared warm Pi-Fabric
   // UI host daemon so additional windows launch in ~100ms with minimal RSS.
   // Pass --isolated to force an in-process standalone Pi host instead.
+  // Name the terminal's process as Pi's own CLI does (`setupCli`: process.title = APP_NAME),
+  // so tools that identify agents by the foreground process name see "pi", not "node".
+  process.title = "pi";
   if (hasFlag(argv, ["--isolated"])) {
     const { runInteractivePiCli } = await import("./compat-pi.js");
     return runInteractivePiCli(argv);
