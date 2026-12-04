@@ -423,17 +423,13 @@ export class ParticipantDirectory implements FabricParticipantSource {
     });
   }
 
-  /** Publish every record and renew this host's lease, as the heartbeat does. */
+  /** Publish changed records and renew this host's lease, as the heartbeat does. */
   async refresh(): Promise<void> {
     return this.#run(true);
   }
 
-  // An event refresh (scheduleRefresh) publishes changed records only. Nested
-  // tool calls schedule one each, and re-stamping unchanged timestamps then
-  // rewrote the whole project mesh state three times per call, synchronously,
-  // on the interactive thread. Liveness stays with the heartbeat: a lease and
-  // its timestamps are renewed by refresh(), or by any refresh once the last
-  // renewal is a heartbeat old, so they are never older than before.
+  // Event refreshes publish changed records without writing a lease unless the
+  // last renewal is a heartbeat old. Explicit refreshes always renew the lease.
   async #run(renew: boolean): Promise<void> {
     if (this.#closed) return;
     if (this.#refreshing) {
@@ -818,9 +814,9 @@ export class ParticipantDirectory implements FabricParticipantSource {
     );
     for (const record of desired.values()) {
       const current = existingById.get(record.id);
-      if (current && (renew
-        ? JSON.stringify(current.participant) === JSON.stringify(record)
-        : sameExceptUpdatedAt(current.participant, record))) continue;
+      // Liveness comes from the host lease written below, so a renew does not
+      // rewrite a participant whose only change is its updatedAt stamp.
+      if (current && sameExceptUpdatedAt(current.participant, record)) continue;
       const key = keyFor(PARTICIPANT_PREFIX, record.id);
       const occupied = current?.entry ?? this.mesh.get(key);
       const occupiedParticipant = occupied && participantFromEntry(occupied);

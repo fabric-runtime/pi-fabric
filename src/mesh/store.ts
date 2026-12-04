@@ -131,7 +131,9 @@ const STALE_LOCK_MS = 30_000;
 const DEFAULT_MAX_EVENT_LOG_BYTES = 64 * 1024 * 1024;
 const DEFAULT_RETAINED_EVENT_LOG_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STATE_BYTES = 32 * 1024 * 1024;
-const DEFAULT_MAX_STATE_TOMBSTONES = 10_000;
+// The persisted high-water clock keeps evicted keys from reusing a revision,
+// so tombstones only need to cover recent deletes. Every reader parses them.
+const DEFAULT_MAX_STATE_TOMBSTONES = 1_000;
 const EVENT_READ_PAGE_BYTES = 4 * 1024 * 1024;
 const EVENT_READ_CHUNK_BYTES = 64 * 1024;
 const CURSOR_OFFSET_BASE = 2 ** 32;
@@ -266,8 +268,9 @@ const atomicWrite = (
   value: unknown,
   maxBytes = Number.POSITIVE_INFINITY,
   fsync = false,
+  indent?: number,
 ): void => {
-  const serialized = JSON.stringify(value, null, 2);
+  const serialized = JSON.stringify(value, null, indent);
   if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
     throw new Error(`Fabric mesh state exceeds ${maxBytes} bytes`);
   }
@@ -652,7 +655,7 @@ export class MeshStore {
       this.#scheduleCache = undefined;
       return;
     }
-    atomicWrite(this.#schedulesPath, { format: 1, schedules }, MAX_SCHEDULE_FILE_BYTES, this.durable);
+    atomicWrite(this.#schedulesPath, { format: 1, schedules }, MAX_SCHEDULE_FILE_BYTES, this.durable, 2);
     this.#scheduleCache = undefined;
   }
 
