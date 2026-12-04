@@ -73,4 +73,19 @@ describe("getWindowEnv", () => {
     });
     expect(copy.getWindowEnv()).toBeUndefined();
   });
+
+  it("does not allocate AsyncLocalStorage on globalThis when called outside a shared host", async () => {
+    const symbol = Symbol.for("pi-fabric.host-window-scope.v1");
+    const holder = globalThis as typeof globalThis & { [key: symbol]: unknown };
+    const previous = holder[symbol];
+    delete holder[symbol];
+    try {
+      const publicEntry = await import("../src/window.js");
+      expect(publicEntry.getWindowEnv()).toBeUndefined();
+      expect(getWindowEnv()).toBeUndefined();
+      expect(holder[symbol]).toBeUndefined();
+    } finally {
+      if (previous !== undefined) holder[symbol] = previous;
+    }
+  });
 });

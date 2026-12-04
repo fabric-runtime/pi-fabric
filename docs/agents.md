@@ -649,6 +649,7 @@ Fabric children may read these environment variables. They are stable and versio
 | `PI_FABRIC_SCOPE` | JSON `FabricScope` `{ version: 1, principal, grants, digest, parentDigest? }`. Present only when the parent is scoped: the inherited or narrowed scope. The worker always clears `PI_FABRIC_SCOPE_FILE`. A child Fabric reads it as its root scope and fails closed when it is malformed. See [principal and scope](providers.md#principal-and-scope). |
 | `PI_FABRIC_DEPTH` | Recursion depth of the child (the root is 0). |
 | `PI_FABRIC_AGENT_NAME` | The child's display name. |
+| `PI_FABRIC_CHILD_QUESTIONS` | Set to `"route"` inside a routed Pi RPC worker when `agents.childQuestions` is `"route"` and the worker can relay child questions; unset otherwise. Used by extensions emitting `pi-fabric:child-question:route:v1` (see [decisions](decisions.md#routing-external-record-child-asks)). |
 | `TRACEPARENT`, `TRACESTATE` | W3C Trace Context headers an extension supplied for this launch; see [child trace context](#child-trace-context). Without a reply the child keeps the values its worker inherited. |
 
 ### Child trace context

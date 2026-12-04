@@ -227,12 +227,15 @@ const staticClosure = (roots) => {
 };
 
 // Bootstrap diagnostics must survive missing runtime dependencies.
+// cli/compat-pi.js must also stay free of static external imports so
+// runInteractivePiCli can install worker SDK resolve hooks first.
 for (const file of staticClosure([
   join(dist, "worker.js"),
   join(dist, "durable/worker.js"),
   join(dist, "daemon/bootstrap.js"),
   join(dist, "daemon/shard-bootstrap.js"),
   join(dist, "cli/host/bootstrap.js"),
+  join(dist, "cli/compat-pi.js"),
 ])) {
   for (const match of readFileSync(file, "utf8").matchAll(staticImport)) {
     if (!match[1].startsWith(".") && !match[1].startsWith("node:")) {

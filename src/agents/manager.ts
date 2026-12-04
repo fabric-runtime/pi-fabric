@@ -3018,6 +3018,12 @@ export class AgentManager {
       // the journal it landed in.
       this.#drainLifecycle(managed);
       if (managed.settled || this.#closing || managed.stopRequested) return false;
+      // Abort any routed questions left open by the previous worker attempt so
+      // they cannot strand the relaunched run in "waiting" / blocked state.
+      if (managed.questions) {
+        managed.questions.abort(new Error("Worker relaunched"));
+        delete managed.questions;
+      }
       fs.rmSync(managed.statusFile, { force: true });
       // Reset the journal before the new child exists: a failure here must not
       // leave a relaunched child running behind a run that settles failed.
@@ -3107,7 +3113,9 @@ export class AgentManager {
           !previous ||
           previous.updatedAt !== record.updatedAt ||
           previous.status !== record.status ||
-          previous.currentTool !== record.currentTool
+          previous.currentTool !== record.currentTool ||
+          previous.blockedOn?.since !== record.blockedOn?.since ||
+          previous.blockedOn?.decisionId !== record.blockedOn?.decisionId
         ) {
           managed.latestUiRecord = compactUiRecord(record);
           this.#invalidateUiList();
@@ -3400,7 +3408,8 @@ export class AgentManager {
   #routeChildQuestion(managed: ManagedAgent, data: unknown): void {
     if (typeof data !== "object" || data === null || typeof (data as { requestId?: unknown }).requestId !== "string") return;
     const question = data as Record<string, unknown>;
-    const requestId = question.requestId as string;
+    const requestId = (question.requestId as string).trim();
+    if (!requestId) return;
     if (
       typeof question.childSessionId === "string" &&
       question.childSessionId.trim() &&
@@ -3420,26 +3429,43 @@ export class AgentManager {
       }
     };
     const respond = (response: AgentChildQuestionResponse): void =>
-      steer({ type: "ui_response", requestId, ...response });
+      steer({ type: "ui_response", requestId: question.requestId as string, ...response });
     if (!managed.runnerAdapter.capabilities.questions) {
       respond({ cancelled: true });
       return;
     }
+    const questionAbort = new AbortController();
+    const runQuestions = (managed.questions ??= new AbortController());
     // The worker records the decision in the run's status file, where a session
     // reading a durable run finds it.
-    void this.#askParent(managed, question, (decisionId) => {
-      if (!managed.settled) steer({ type: "ui_decision", requestId, decisionId });
-    }).then((response) => {
-      if (!managed.settled) respond(response);
+    void this.#askParent(
+      managed,
+      question,
+      (decisionId) => {
+        if (!managed.settled && !questionAbort.signal.aborted && !runQuestions.signal.aborted) {
+          steer({ type: "ui_decision", requestId: question.requestId as string, decisionId });
+        }
+      },
+      questionAbort,
+    ).then((response) => {
+      // Do not append a stale ui_response if the worker already withdrew this
+      // question or the attempt was aborted/relaunched (avoids racing a reused requestId).
+      if (!managed.settled && !questionAbort.signal.aborted && !runQuestions.signal.aborted) {
+        respond(response);
+      }
     });
   }
 
   #cancelChildQuestion(managed: ManagedAgent, data: unknown): void {
     if (typeof data !== "object" || data === null) return;
     const requestId = (data as { requestId?: unknown }).requestId;
-    if (typeof requestId !== "string" || !requestId) return;
-    const open = managed.openQuestions?.find((entry) => entry.requestId === requestId);
-    if (!open?.abort || open.abort.signal.aborted) return;
+    if (typeof requestId !== "string" || !requestId.trim()) return;
+    // Match only a live (non-aborted) entry so a reused requestId is never
+    // shadowed by an earlier withdrawn entry whose async cleanup is still settling.
+    const open = managed.openQuestions?.find(
+      (entry) => entry.requestId === requestId && entry.abort && !entry.abort.signal.aborted,
+    );
+    if (!open?.abort) return;
     const error = new Error("Child withdrew question");
     error.name = "ChildQuestionWithdrawnError";
     open.abort.abort(error);
@@ -3450,20 +3476,22 @@ export class AgentManager {
     managed: ManagedAgent,
     question: Record<string, unknown>,
     onDecision?: (decisionId: string) => void,
+    questionAbort = new AbortController(),
   ): Promise<AgentChildQuestionResponse> {
     if (!this.#onChildQuestion || managed.settled) return Promise.resolve({ cancelled: true });
     managed.questions ??= new AbortController();
-    const requestId = typeof question.requestId === "string" ? question.requestId : undefined;
+    const requestId =
+      typeof question.requestId === "string" && question.requestId.trim() ? question.requestId : undefined;
     const title =
       typeof question.title === "string" && question.title.trim() ? question.title.trim() : "question";
-    const questionAbort = new AbortController();
     const signal = AbortSignal.any([managed.questions.signal, questionAbort.signal]);
+    const statusSessionId = readRecord(managed.statusFile)?.runnerSessionId?.trim();
     const childSessionId =
       (typeof question.childSessionId === "string" && question.childSessionId.trim()
         ? question.childSessionId.trim()
         : undefined) ??
       managed.runnerSessionId ??
-      readRecord(managed.statusFile)?.runnerSessionId;
+      (statusSessionId || undefined);
     if (childSessionId && !managed.runnerSessionId) {
       managed.runnerSessionId = childSessionId;
     }

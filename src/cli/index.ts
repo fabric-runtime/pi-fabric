@@ -79,6 +79,7 @@ export async function runFabricCli(argv: string[]): Promise<number> {
       return 2;
     }
     installWorkerSdkHooks(import.meta.url);
+    process.title = "pi";
     const { runDurableTui } = await import("./tui.js");
     return runDurableTui(extraParsed, targetId);
   }
@@ -94,6 +95,7 @@ export async function runFabricCli(argv: string[]): Promise<number> {
       return 2;
     }
     installWorkerSdkHooks(import.meta.url);
+    process.title = "pi";
     const { runDurableTui } = await import("./tui.js");
     return runDurableTui(parsed);
   }

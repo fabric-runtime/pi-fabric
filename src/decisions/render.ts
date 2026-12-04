@@ -38,6 +38,14 @@ export const watchDecision = (store: DecisionStore, id: string, outer?: AbortSig
   const stopWaiting = new AbortController();
   const settledElsewhere = new AbortController();
   let final: DecisionRecord | undefined;
+  const onOuterAbort = (): void => {
+    stopWaiting.abort();
+  };
+  if (outer?.aborted) {
+    stopWaiting.abort();
+  } else {
+    outer?.addEventListener("abort", onOuterAbort, { once: true });
+  }
   void store.wait(id, { signal: stopWaiting.signal }).then(
     (record) => {
       final = record;
@@ -46,9 +54,14 @@ export const watchDecision = (store: DecisionStore, id: string, outer?: AbortSig
     () => undefined,
   );
   const signal = outer ? AbortSignal.any([outer, settledElsewhere.signal]) : settledElsewhere.signal;
-  // An outer abort ends the watch too, so no wait outlives the asker.
-  outer?.addEventListener("abort", () => stopWaiting.abort(), { once: true });
-  return { signal, current: () => final, stop: () => stopWaiting.abort() };
+  return {
+    signal,
+    current: () => final,
+    stop: () => {
+      outer?.removeEventListener("abort", onOuterAbort);
+      stopWaiting.abort();
+    },
+  };
 };
 
 export type RenderOutcome =
@@ -116,46 +129,54 @@ export const renderDecision = async (options: {
     const settled = watch.current();
     return settled ? { kind: "settled", record: settled } : { kind: "aborted" };
   };
+  let onStopAbort: (() => void) | undefined;
   const stop = new Promise<typeof STOPPED>((resolve) => {
     if (watch.signal.aborted) resolve(STOPPED);
-    else watch.signal.addEventListener("abort", () => resolve(STOPPED), { once: true });
+    else {
+      onStopAbort = () => resolve(STOPPED);
+      watch.signal.addEventListener("abort", onStopAbort, { once: true });
+    }
   });
-  for (const { render } of options.renderers.list()) {
-    if (watch.signal.aborted) return stopped();
-    // Each renderer gets its own copy of the decision.
-    const input: FabricQuestionRenderInputV1 = {
-      version: 1,
-      surface: options.surface,
-      ui: options.ui,
-      decision: renderCopy(record),
-      signal: watch.signal,
-    };
-    // An async wrapper turns a synchronous throw into a rejection.
-    const rendered = (async () => render(input))();
-    rendered.catch(() => undefined);
-    let value: unknown;
-    try {
-      value = await Promise.race([rendered, stop]);
-    } catch {
-      return watch.signal.aborted ? stopped() : { kind: "fallback" };
+  try {
+    for (const { render } of options.renderers.list()) {
+      if (watch.signal.aborted) return stopped();
+      // Each renderer gets its own copy of the decision.
+      const input: FabricQuestionRenderInputV1 = {
+        version: 1,
+        surface: options.surface,
+        ui: options.ui,
+        decision: renderCopy(record),
+        signal: watch.signal,
+      };
+      // An async wrapper turns a synchronous throw into a rejection.
+      const rendered = (async () => render(input))();
+      rendered.catch(() => undefined);
+      let value: unknown;
+      try {
+        value = await Promise.race([rendered, stop]);
+      } catch {
+        return watch.signal.aborted ? stopped() : { kind: "fallback" };
+      }
+      if (value === STOPPED || watch.signal.aborted) return stopped();
+      if (value === undefined) continue;
+      const result = parseResult(value, record.id);
+      if (!result) return { kind: "fallback" };
+      if (result.status === "dismissed") return { kind: "dismissed" };
+      try {
+        const settled = result.status === "answered"
+          ? await store.answer(record.id, result.answer, by)
+          : await store.cancel(record.id, by);
+        return { kind: "settled", record: settled };
+      } catch {
+        // Settled elsewhere in the meantime, or an answer the store refuses.
+        const latest = await store.get(record.id).catch(() => undefined);
+        return latest && latest.status !== "open" ? { kind: "settled", record: latest } : { kind: "fallback" };
+      }
     }
-    if (value === STOPPED || watch.signal.aborted) return stopped();
-    if (value === undefined) continue;
-    const result = parseResult(value, record.id);
-    if (!result) return { kind: "fallback" };
-    if (result.status === "dismissed") return { kind: "dismissed" };
-    try {
-      const settled = result.status === "answered"
-        ? await store.answer(record.id, result.answer, by)
-        : await store.cancel(record.id, by);
-      return { kind: "settled", record: settled };
-    } catch {
-      // Settled elsewhere in the meantime, or an answer the store refuses.
-      const latest = await store.get(record.id).catch(() => undefined);
-      return latest && latest.status !== "open" ? { kind: "settled", record: latest } : { kind: "fallback" };
-    }
+    return { kind: "fallback" };
+  } finally {
+    if (onStopAbort) watch.signal.removeEventListener("abort", onStopAbort);
   }
-  return { kind: "fallback" };
 };
 
 export type ExternalRenderOutcome =
@@ -198,33 +219,45 @@ export const renderExternalQuestion = async (options: {
   signal: AbortSignal;
 }): Promise<ExternalRenderOutcome> => {
   const { decision, signal } = options;
+  let onStopAbort: (() => void) | undefined;
   const stop = new Promise<typeof STOPPED>((resolve) => {
     if (signal.aborted) resolve(STOPPED);
-    else signal.addEventListener("abort", () => resolve(STOPPED), { once: true });
-  });
-  for (const { render } of options.renderers.list()) {
-    if (signal.aborted) return { kind: "aborted" };
-    const input: FabricQuestionRenderInputV1 = {
-      version: 1,
-      surface: options.surface,
-      ui: options.ui,
-      decision: cloneExternalDecision(decision),
-      signal,
-    };
-    const rendered = (async () => render(input))();
-    rendered.catch(() => undefined);
-    let value: unknown;
-    try {
-      value = await Promise.race([rendered, stop]);
-    } catch {
-      return signal.aborted ? { kind: "aborted" } : { kind: "fallback" };
+    else {
+      onStopAbort = () => resolve(STOPPED);
+      signal.addEventListener("abort", onStopAbort, { once: true });
     }
-    if (value === STOPPED || signal.aborted) return { kind: "aborted" };
-    if (value === undefined) continue;
-    const result = parseResult(value, decision.id);
-    if (!result) return { kind: "fallback" };
-    if (result.status === "dismissed") return { kind: "dismissed" };
-    return { kind: "settled" };
+  });
+  const system = decision.externalRecord?.system;
+  try {
+    for (const { render, externalSystems } of options.renderers.list()) {
+      if (signal.aborted) return { kind: "aborted" };
+      if (externalSystems !== undefined && (!system || !externalSystems.includes(system))) {
+        continue;
+      }
+      const input: FabricQuestionRenderInputV1 = {
+        version: 1,
+        surface: options.surface,
+        ui: options.ui,
+        decision: cloneExternalDecision(decision),
+        signal,
+      };
+      const rendered = (async () => render(input))();
+      rendered.catch(() => undefined);
+      let value: unknown;
+      try {
+        value = await Promise.race([rendered, stop]);
+      } catch {
+        return signal.aborted ? { kind: "aborted" } : { kind: "fallback" };
+      }
+      if (value === STOPPED || signal.aborted) return { kind: "aborted" };
+      if (value === undefined) continue;
+      const result = parseResult(value, decision.id);
+      if (!result) return { kind: "fallback" };
+      if (result.status === "dismissed") return { kind: "dismissed" };
+      return { kind: "settled" };
+    }
+    return { kind: "fallback" };
+  } finally {
+    if (onStopAbort) signal.removeEventListener("abort", onStopAbort);
   }
-  return { kind: "fallback" };
 };

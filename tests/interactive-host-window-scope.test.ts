@@ -5,6 +5,7 @@ import {
   collectWindowIdentity,
   installWindowScopes,
   runInWindowScope,
+  runOutsideWindowScope,
   WindowScope,
 } from "../src/cli/host/window-scope.js";
 
@@ -222,5 +223,67 @@ describe("window-scoped process.env and process.argv", () => {
       expect(process.env.TMUX_PANE).toBeUndefined();
     });
     expect(process.env.TMUX_PANE).toBe("%host");
+  });
+
+  it("handles { env: null }, Object.prototype methods under matching prefixes, argv reassignment, host extra names, and runOutsideWindowScope", () => {
+    process.env.TMUX_PANE = "%host";
+    process.env.PF_SCOPE_MUX_PANE = "host-custom";
+
+    const scope = WindowScope.fromIdentity(
+      { env: { TMUX_PANE: "%8" }, envNames: ["to*", "has*"], argv: ["node", "cli", "--orig"] },
+      [],
+      ["PF_SCOPE_MUX_*"],
+    );
+    const script = "process.stdout.write(String(process.env.TMUX_PANE))";
+
+    runInWindowScope(scope, () => {
+      // { env: null } must inherit the window's env, not Node's native host environ.
+      const withNullEnv = execFileSync(process.execPath, ["-e", script], {
+        encoding: "utf8",
+        env: null as unknown as NodeJS.ProcessEnv,
+      });
+      expect(withNullEnv).toBe("%8");
+
+      // Unset covered names must not shadow Object.prototype methods on process.env.
+      expect(typeof process.env.toString).toBe("function");
+      expect("toString" in process.env).toBe(true);
+      expect(typeof process.env.hasOwnProperty).toBe("function");
+      expect(Object.prototype.hasOwnProperty.call(process.env, "TMUX_PANE")).toBe(true);
+
+      // Host extraCoveredNames hide daemon-spawning custom vars from windows that lack them.
+      expect(process.env.PF_SCOPE_MUX_PANE).toBeUndefined();
+
+      // Reassigning process.argv stays inside this window scope.
+      process.argv = ["node", "cli", "--reassigned"];
+      expect(process.argv.slice(2)).toEqual(["--reassigned"]);
+
+      // runOutsideWindowScope sees the host env/argv and exits the window scope.
+      const outside = runOutsideWindowScope(() => ({
+        pane: process.env.TMUX_PANE,
+        mux: process.env.PF_SCOPE_MUX_PANE,
+        hasReassigned: process.argv.includes("--reassigned"),
+      }));
+      expect(outside).toEqual({ pane: "%host", mux: "host-custom", hasReassigned: false });
+    });
+
+    // Host process.argv proxy remains intact and unmutated after window reassignment.
+    expect(process.argv.includes("--reassigned")).toBe(false);
+    expect(process.env.TMUX_PANE).toBe("%host");
+
+    // Reattach assignEnv adopts new terminal env while preserving original launch argv.
+    scope.assignEnv({ env: { TMUX_PANE: "%99" }, envNames: [], argv: ["node", "cli", "--attach-ui", "s0-1"] }, ["PF_SCOPE_MUX_*"]);
+    expect(scope.getEnv("TMUX_PANE")).toBe("%99");
+    expect(scope.argv).toEqual(["node", "cli", "--reassigned"]);
+  });
+
+  it("prioritizes built-in WINDOW_ENV_NAMES over noisy custom wildcards at MAX_VALUES", () => {
+    const env: NodeJS.ProcessEnv = { PI_FABRIC_WINDOW_ENV: "NOISY_*" };
+    for (let i = 0; i < 300; i++) env[`NOISY_VAR_${i}`] = `v${i}`;
+    env.TMUX_PANE = "%important";
+    env.TERM = "xterm-256color";
+    const identity = collectWindowIdentity(env, ["node", "cli"]);
+    expect(identity.env.TMUX_PANE).toBe("%important");
+    expect(identity.env.TERM).toBe("xterm-256color");
+    expect(Object.keys(identity.env).length).toBeLessThanOrEqual(256);
   });
 });

@@ -118,7 +118,7 @@ export const PI_PROGRAM_DEADLINE_GRACE_MS = 5 * 60_000;
 
 // Widget and status chatter from extensions, and queue snapshots, are not
 // progress: a stalled child can emit several of these a second.
-const NOT_PROGRESS = new Set(["extension_ui_request", "queue_update"]);
+const NOT_PROGRESS = new Set(["extension_ui_request", "extension_ui_cancel", "queue_update"]);
 
 /**
  * Fails a Pi child whose turn goes silent, and a fabric_exec call that keeps

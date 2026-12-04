@@ -42,7 +42,15 @@ import {
   type InteractiveHostWindowSummary,
 } from "./protocol.js";
 import { SocketTerminal } from "./socket-terminal.js";
-import { hostedWindowArgv, installWindowScopes, runInWindowScope, WindowScope } from "./window-scope.js";
+import {
+  hostedWindowArgv,
+  installWindowScopes,
+  runInWindowScope,
+  runOutsideWindowScope,
+  splitWindowEnvNames,
+  WINDOW_ENV_EXTRA,
+  WindowScope,
+} from "./window-scope.js";
 
 const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
 
@@ -138,6 +146,7 @@ export class InteractiveHostServer {
   readonly #maxShards: number;
   readonly #maxWindows: number;
   readonly #idleExitMs: number;
+  readonly #hostWindowEnvNames: readonly string[];
   readonly #modelRuntimeFactory?: (agentDir: string) => Promise<ModelRuntime>;
 
   #server: net.Server | undefined;
@@ -179,6 +188,7 @@ export class InteractiveHostServer {
       (Number.isFinite(parsedEnvIdle) && parsedEnvIdle >= 0
         ? parsedEnvIdle
         : DEFAULT_INTERACTIVE_HOST_IDLE_EXIT_MS);
+    this.#hostWindowEnvNames = splitWindowEnvNames(process.env[WINDOW_ENV_EXTRA]);
     if (options.modelRuntimeFactory) {
       this.#modelRuntimeFactory = options.modelRuntimeFactory;
     }
@@ -215,28 +225,30 @@ export class InteractiveHostServer {
   }
 
   async #getSharedModelRuntime(agentDir: string): Promise<ModelRuntime> {
-    const key = path.resolve(agentDir);
-    let pending = this.#sharedModelRuntimes.get(key);
-    if (!pending) {
-      pending = (async () => {
-        if (this.#modelRuntimeFactory) {
-          return this.#modelRuntimeFactory(key);
-        }
-        const sdk = await this.#loadSdk();
-        const runtime = await sdk.ModelRuntime.create({
-          authPath: path.join(key, "auth.json"),
-          modelsPath: path.join(key, "models.json"),
-          signal: AbortSignal.timeout(15_000),
+    return runOutsideWindowScope(async () => {
+      const key = path.resolve(agentDir);
+      let pending = this.#sharedModelRuntimes.get(key);
+      if (!pending) {
+        pending = (async () => {
+          if (this.#modelRuntimeFactory) {
+            return this.#modelRuntimeFactory(key);
+          }
+          const sdk = await this.#loadSdk();
+          const runtime = await sdk.ModelRuntime.create({
+            authPath: path.join(key, "auth.json"),
+            modelsPath: path.join(key, "models.json"),
+            signal: AbortSignal.timeout(15_000),
+          });
+          await runtime.refresh({ allowNetwork: false });
+          return runtime;
+        })().catch((error) => {
+          this.#sharedModelRuntimes.delete(key);
+          throw error;
         });
-        await runtime.refresh({ allowNetwork: false });
-        return runtime;
-      })().catch((error) => {
-        this.#sharedModelRuntimes.delete(key);
-        throw error;
-      });
-      this.#sharedModelRuntimes.set(key, pending);
-    }
-    return pending;
+        this.#sharedModelRuntimes.set(key, pending);
+      }
+      return pending;
+    });
   }
 
   async #boot(skipPrewarm: boolean): Promise<void> {
@@ -325,16 +337,18 @@ export class InteractiveHostServer {
       return;
     }
     if (this.#ownerRefreshTimer) return;
-    this.#ownerRefreshTimer = setTimeout(() => {
-      this.#ownerRefreshTimer = undefined;
-      if (this.#closed) return;
-      try {
-        this.#writeOwnerFiles();
-      } catch {
-        // Best-effort owner count update.
-      }
-    }, 25);
-    this.#ownerRefreshTimer.unref?.();
+    runOutsideWindowScope(() => {
+      this.#ownerRefreshTimer = setTimeout(() => {
+        this.#ownerRefreshTimer = undefined;
+        if (this.#closed) return;
+        try {
+          this.#writeOwnerFiles();
+        } catch {
+          // Best-effort owner count update.
+        }
+      }, 25);
+      this.#ownerRefreshTimer.unref?.();
+    });
   }
 
   status(): InteractiveHostStatusSnapshot {
@@ -394,12 +408,14 @@ export class InteractiveHostServer {
     this.#clearIdleTimer();
     if (this.#closed || this.#idleExitMs <= 0) return;
     if (this.#activeWindows.size > 0 || this.#detachedWindows.size > 0) return;
-    this.#idleTimer = setTimeout(() => {
-      if (this.#activeWindows.size === 0 && this.#detachedWindows.size === 0) {
-        void this.close();
-      }
-    }, this.#idleExitMs);
-    this.#idleTimer.unref?.();
+    runOutsideWindowScope(() => {
+      this.#idleTimer = setTimeout(() => {
+        if (this.#activeWindows.size === 0 && this.#detachedWindows.size === 0) {
+          void this.close();
+        }
+      }, this.#idleExitMs);
+      this.#idleTimer.unref?.();
+    });
   }
 
   #send(socket: net.Socket | undefined, message: HostToClientMessage): void {
@@ -524,6 +540,7 @@ export class InteractiveHostServer {
           const scope = WindowScope.fromIdentity(
             msg.windowIdentity,
             hostedWindowArgv(Array.isArray(msg.argv) ? msg.argv : []),
+            this.#hostWindowEnvNames,
           );
           pendingScope = scope;
           void runInWindowScope(scope, () =>
@@ -677,8 +694,9 @@ export class InteractiveHostServer {
       this.#activeWindows.set(existing.windowId, existing);
       existing.detached = false;
       existing.socket = socket;
-      // The window now belongs to the reattaching terminal: adopt its identity.
-      existing.scope.assign(msg.windowIdentity, scope.argv);
+      // The window now belongs to the reattaching terminal: adopt its terminal env
+      // while preserving the window's original launch argv.
+      existing.scope.assignEnv(msg.windowIdentity, this.#hostWindowEnvNames);
       runInWindowScope(existing.scope, () => {
         existing.terminal.attachClient((out) => this.#send(existing.socket, out), msg.columns, msg.rows);
         existing.requestRender();
@@ -849,7 +867,9 @@ export class InteractiveHostServer {
     );
 
     if (!this.#themeInitialized) {
-      sdk.initTheme(settingsManager.getTheme(), true);
+      runOutsideWindowScope(() => {
+        sdk.initTheme(settingsManager.getTheme(), true);
+      });
       this.#themeInitialized = true;
     }
 

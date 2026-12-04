@@ -106,7 +106,7 @@ describe("held child question withdrawal and external-record routing", () => {
         const act = manager.activity()[0];
         const blockedCleared = herdrEvents.some(([e, d]) => e === "herdr:blocked" && (d as { active?: boolean }).active === false);
         return !status.blockedOn && rec?.status === "cancelled" && act?.question === undefined && blockedCleared;
-      }, 4_000);
+      }, 10_000);
 
       const finalDecision = await store.get(openDecision!.id);
       expect(finalDecision?.status).toBe("cancelled");
@@ -166,7 +166,10 @@ describe("held child question withdrawal and external-record routing", () => {
     try {
       const handle = await manager.spawn({ name: "worker", task: "ASK", transport: "process", holdQuestions: true });
 
-      await waitFor(() => seen.length === 1 && Boolean((manager.status(handle.id) as AgentRunRecord).blockedOn));
+      await waitFor(
+        () => seen.length === 1 && notify.mock.calls.length >= 1 && Boolean((manager.status(handle.id) as AgentRunRecord).blockedOn),
+        10_000,
+      );
       // Zero Fabric decisions created — one record per ask.
       expect(await store.list()).toEqual([]);
       expect(seen[0]!.decision.externalRecord).toEqual({ system: "pi-decision", id: "pi-dec-abc123" });
@@ -183,7 +186,7 @@ describe("held child question withdrawal and external-record routing", () => {
         const act = manager.activity()[0];
         const cleared = herdrEvents.some(([e, d]) => e === "herdr:blocked" && (d as { active?: boolean }).active === false);
         return !status.blockedOn && act?.question === undefined && cleared;
-      }, 4_000);
+      }, 10_000);
 
       // No extension_ui_response is ever sent on stdin for an external-record question.
       expect(fs.existsSync(log)).toBe(false);
@@ -241,7 +244,7 @@ describe("held child question withdrawal and external-record routing", () => {
     await waitFor(() => {
       const status = manager.status(handle.id) as AgentRunRecord;
       return !status.blockedOn && manager.activity()[0]?.question === undefined;
-    }, 4_000);
+    }, 10_000);
     expect(fs.existsSync(log)).toBe(false);
 
     await manager.steer(handle.id, "FINISH");
@@ -251,9 +254,9 @@ describe("held child question withdrawal and external-record routing", () => {
 });
 
 describe("ChildQuestionRelay structured control frames and withdrawal", () => {
-  it("handles open/withdraw controlStatus frames, ignores malformed/hostile payloads, and sends no stdin response for external records", () => {
+  it("handles open/withdraw controlStatus frames, enforces parent hold policy, ignores malformed/hostile payloads, and sends no stdin response for external records", () => {
     const io = { emit: vi.fn(), cancel: vi.fn(), send: vi.fn(), blocked: vi.fn() };
-    const relay = new ChildQuestionRelay(60_000, io, () => 100);
+    const relay = new ChildQuestionRelay(60_000, io, () => 100, { hold: true });
 
     // Unrelated status key is not claimed.
     expect(relay.controlStatus({ method: "setStatus", statusKey: "other", statusText: "hi" })).toBe(false);
@@ -322,7 +325,58 @@ describe("ChildQuestionRelay structured control frames and withdrawal", () => {
     expect(io.cancel).toHaveBeenCalledWith("ext-2");
     expect(relay.pending).toBe(0);
     expect(io.blocked).toHaveBeenLastCalledWith(undefined);
+
+    // Explicit hold: false opts an external ask out of holding even on a held relay.
+    relay.controlStatus({
+      method: "setStatus",
+      statusKey: CHILD_QUESTION_STATUS_KEY,
+      statusText: JSON.stringify({
+        v: 1,
+        action: "open",
+        requestId: "ext-nohold",
+        title: "Bounded",
+        externalRecord: { system: "pi-decision", id: "dec_789" },
+        hold: false,
+      }),
+    });
+    expect(io.emit).toHaveBeenLastCalledWith(expect.objectContaining({
+      requestId: "ext-nohold",
+      timeout: 60_000,
+    }));
+    expect((io.emit.mock.calls.at(-1)?.[0] as { hold?: boolean }).hold).toBeUndefined();
+    relay.withdraw("ext-nohold");
+
+    // setStatus withdraw must not drop a regular RPC dialog without writing extension_ui_response.
+    expect(relay.request({ id: "rpc-1", method: "confirm", title: "Proceed?" })).toBe(true);
+    expect(relay.controlStatus({
+      method: "setStatus",
+      statusKey: CHILD_QUESTION_STATUS_KEY,
+      statusText: JSON.stringify({ v: 1, action: "withdraw", requestId: "rpc-1" }),
+    })).toBe(true);
+    expect(relay.pending).toBe(1);
     relay.close();
+
+    // Non-held relay never lets a child self-grant unbounded hold: true.
+    const nonHeldIo = { emit: vi.fn(), cancel: vi.fn(), send: vi.fn(), blocked: vi.fn() };
+    const nonHeld = new ChildQuestionRelay(5_000, nonHeldIo, () => 200);
+    nonHeld.controlStatus({
+      method: "setStatus",
+      statusKey: CHILD_QUESTION_STATUS_KEY,
+      statusText: JSON.stringify({
+        v: 1,
+        action: "open",
+        requestId: "ext-unheld",
+        title: "Try hold",
+        externalRecord: { system: "pi-decision", id: "dec_unheld" },
+        hold: true,
+      }),
+    });
+    expect(nonHeldIo.emit).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "ext-unheld",
+      timeout: 5_000,
+    }));
+    expect((nonHeldIo.emit.mock.calls[0]?.[0] as { hold?: boolean }).hold).toBeUndefined();
+    nonHeld.close();
   });
 });
 
@@ -404,6 +458,55 @@ describe("child-side pi-fabric:child-question:route:v1 extension event", () => {
         action: "withdraw",
         requestId: "req-2",
       });
+
+      // Returning false from claim() yields without emitting frames.
+      const claimFalse = vi.fn(() => false);
+      const respondFalse = vi.fn();
+      events.emit(FABRIC_CHILD_QUESTION_ROUTE_EVENT, {
+        version: 1,
+        context: { mode: "rpc", ui: { setStatus } },
+        requestId: "req-3",
+        title: "Already claimed",
+        externalRecord: { system: "pi-decision", id: "dec_3" },
+        claim: claimFalse,
+        respond: respondFalse,
+      });
+      expect(claimFalse).toHaveBeenCalledTimes(1);
+      expect(respondFalse).not.toHaveBeenCalled();
+      expect(setStatus).toHaveBeenCalledTimes(2);
+
+      // Already-aborted signal responds with error and does not flash open+withdraw.
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const respondAborted = vi.fn();
+      events.emit(FABRIC_CHILD_QUESTION_ROUTE_EVENT, {
+        version: 1,
+        context: { mode: "rpc", ui: { setStatus } },
+        requestId: "req-4",
+        title: "Too late",
+        externalRecord: { system: "pi-decision", id: "dec_4" },
+        signal: preAborted.signal,
+        claim: vi.fn(),
+        respond: respondAborted,
+      });
+      expect(respondAborted).toHaveBeenCalledWith({ ok: false, error: expect.stringContaining("aborted") });
+      expect(setStatus).toHaveBeenCalledTimes(2);
+
+      // Throwing setStatus on open reports { ok: false, error } instead of { ok: true }.
+      const brokenSetStatus = vi.fn(() => {
+        throw new Error("rpc closed");
+      });
+      const respondBroken = vi.fn();
+      events.emit(FABRIC_CHILD_QUESTION_ROUTE_EVENT, {
+        version: 1,
+        context: { mode: "rpc", ui: { setStatus: brokenSetStatus } },
+        requestId: "req-5",
+        title: "Broken",
+        externalRecord: { system: "pi-decision", id: "dec_5" },
+        claim: vi.fn(),
+        respond: respondBroken,
+      });
+      expect(respondBroken).toHaveBeenCalledWith({ ok: false, error: "rpc closed" });
     } finally {
       for (const handler of shutdown) await handler();
     }

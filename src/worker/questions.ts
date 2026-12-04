@@ -117,7 +117,7 @@ export class ChildQuestionRelay {
       this.io.send({ type: "extension_ui_response", id, cancelled: true });
       return true;
     }
-    const requested = typeof event.timeout === "number" && Number.isFinite(event.timeout) && event.timeout > 0
+    const requested = typeof event.timeout === "number" && Number.isFinite(event.timeout) && event.timeout >= 1
       ? Math.floor(event.timeout)
       : undefined;
     const hold = this.options.hold === true && requested === undefined;
@@ -166,23 +166,29 @@ export class ChildQuestionRelay {
     const frame = payload as Record<string, unknown>;
     if (frame.v !== 1) return true;
     if (frame.action === "withdraw") {
-      if (typeof frame.requestId === "string" && frame.requestId && frame.requestId.length <= 256) {
-        this.withdraw(frame.requestId);
+      if (typeof frame.requestId === "string" && frame.requestId.trim() && frame.requestId.length <= 256) {
+        const pending = this.#pending.get(frame.requestId);
+        // Only external-record questions withdraw via setStatus; RPC dialogs use extension_ui_cancel.
+        if (pending?.externalRecord) {
+          this.withdraw(frame.requestId);
+        }
       }
       return true;
     }
     if (frame.action !== "open") return true;
     const requestId = frame.requestId;
-    if (typeof requestId !== "string" || !requestId || requestId.length > 256 || CONTROL_CHAR_RE.test(requestId)) {
+    if (typeof requestId !== "string" || !requestId.trim() || requestId.length > 256 || CONTROL_CHAR_RE.test(requestId)) {
       return true;
     }
     const externalRecord = parseExternalRecord(frame.externalRecord);
     if (!externalRecord) return true;
     if (this.#pending.has(requestId) || this.#pending.size >= MAX_PENDING) return true;
-    const requested = typeof frame.timeout === "number" && Number.isFinite(frame.timeout) && frame.timeout > 0
+    const requested = typeof frame.timeout === "number" && Number.isFinite(frame.timeout) && frame.timeout >= 1
       ? Math.floor(frame.timeout)
       : undefined;
-    const hold = (frame.hold === true || this.options.hold === true) && requested === undefined;
+    // Parent-owned hold policy: only runs launched with holdQuestions hold without a deadline,
+    // and an explicit frame.hold === false opts a specific ask out of holding.
+    const hold = this.options.hold === true && frame.hold !== false && requested === undefined;
     const timeout = hold ? MAX_TIMEOUT_MS : Math.min(requested ?? this.defaultTimeoutMs, MAX_TIMEOUT_MS);
     let timer: NodeJS.Timeout | undefined;
     if (!hold) {

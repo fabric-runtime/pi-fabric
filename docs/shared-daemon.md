@@ -185,12 +185,15 @@ environment too.
   ```ts
   import { getWindowEnv } from "pi-fabric/window";
 
-  const pane = getWindowEnv()?.TMUX_PANE ?? process.env.TMUX_PANE;
+  const windowEnv = getWindowEnv();
+  const pane = windowEnv ? windowEnv.TMUX_PANE : process.env.TMUX_PANE;
   ```
 
-The interactive client and the `--isolated` host set `process.title` to `pi`,
-as Pi's own CLI does, so tools that detect agents by the foreground process
-name recognise a `pi-fabric` window.
+Interactive Node paths (the shared-host Node client, `--isolated`, `--thin-tui`,
+and `attach`) set `process.title` to `pi`, as Pi's own CLI does. The native
+POSIX terminal proxy also sets its process/thread name to `pi` (`prctl(PR_SET_NAME)`
+and `argv[0]` on Linux; `pthread_setname_np` and `argv[0]` on macOS, where the
+kernel's executable basename remains `pi-fabric-tty-darwin-*`).
 
 ### Thin TUI (`--thin-tui` / `attach`) shortcuts & commands
 

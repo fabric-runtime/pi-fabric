@@ -388,7 +388,13 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       if (!registration) throw new Error("Invalid Pi Fabric question renderer registration");
       let unregister: () => void;
       try {
-        unregister = state.questionRenderers.register(registration.name, registration.render);
+        unregister = state.questionRenderers.register(
+          registration.name,
+          registration.render,
+          registration.externalSystems !== undefined
+            ? { externalSystems: registration.externalSystems }
+            : undefined,
+        );
       } catch (error) {
         registration.respond?.({ ok: false, error: error instanceof Error ? error.message : String(error) });
         return;
@@ -406,11 +412,17 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     if (!raw) return false;
     try {
       const parsed = JSON.parse(raw) as { version?: unknown; worker?: unknown; runId?: unknown };
-      return parsed?.version === 1 && parsed?.worker === true && typeof parsed?.runId === "string";
+      return (
+        parsed?.version === 1 &&
+        parsed?.worker === true &&
+        typeof parsed?.runId === "string" &&
+        parsed.runId.trim().length > 0
+      );
     } catch {
       return false;
     }
   };
+  const childQuestionRouteCleanups = new Set<() => void>();
   const unsubscribeChildQuestionRoute = pi.events.on(
     FABRIC_CHILD_QUESTION_ROUTE_EVENT,
     (value: unknown) => {
@@ -420,15 +432,12 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
         request.respond?.({ ok: false, error: "not a routed Fabric RPC worker session" });
         return;
       }
-      request.claim();
-      const sendFrame = (payload: Record<string, unknown>): void => {
-        try {
-          request.context.ui.setStatus(FABRIC_CHILD_QUESTION_STATUS_KEY, JSON.stringify(payload));
-        } catch {
-          // Best-effort when the child UI channel has already closed.
-        }
-      };
-      sendFrame({
+      if (request.claim() === false) return;
+      if (request.signal?.aborted) {
+        request.respond?.({ ok: false, error: "child question route request already aborted" });
+        return;
+      }
+      const openPayload = {
         v: 1,
         action: "open",
         requestId: request.requestId,
@@ -436,13 +445,35 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
         externalRecord: request.externalRecord,
         ...(request.hold !== undefined ? { hold: request.hold } : {}),
         ...(request.timeout !== undefined ? { timeout: request.timeout } : {}),
-      });
+      };
+      try {
+        request.context.ui.setStatus(FABRIC_CHILD_QUESTION_STATUS_KEY, JSON.stringify(openPayload));
+      } catch (error) {
+        request.respond?.({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return;
+      }
       if (request.signal) {
-        const sendWithdraw = (): void => {
-          sendFrame({ v: 1, action: "withdraw", requestId: request.requestId });
+        const signal = request.signal;
+        const cleanup = (): void => {
+          signal.removeEventListener("abort", sendWithdraw);
+          childQuestionRouteCleanups.delete(cleanup);
         };
-        if (request.signal.aborted) sendWithdraw();
-        else request.signal.addEventListener("abort", sendWithdraw, { once: true });
+        const sendWithdraw = (): void => {
+          cleanup();
+          try {
+            request.context.ui.setStatus(
+              FABRIC_CHILD_QUESTION_STATUS_KEY,
+              JSON.stringify({ v: 1, action: "withdraw", requestId: request.requestId }),
+            );
+          } catch {
+            // Best-effort when the child UI channel has already closed.
+          }
+        };
+        childQuestionRouteCleanups.add(cleanup);
+        signal.addEventListener("abort", sendWithdraw, { once: true });
       }
       request.respond?.({ ok: true });
     },
@@ -1503,6 +1534,8 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     state.actionPolicyHooks.clear();
     unsubscribeQuestionRendererRegistration();
     unsubscribeChildQuestionRoute();
+    for (const cleanup of [...childQuestionRouteCleanups]) cleanup();
+    childQuestionRouteCleanups.clear();
     state.questionRenderers.clear();
     programRunContext = undefined;
     pendingHandoffs.clear();

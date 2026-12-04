@@ -521,7 +521,7 @@ const main = async (): Promise<void> => {
       // Supported child contract (docs/agents.md "Child environment contract").
       ...(options.lineage ? { PI_FABRIC_LINEAGE: options.lineage } : {}),
       // Child extensions check this to route external-record asks over the structured channel.
-      PI_FABRIC_CHILD_QUESTIONS: options.childQuestionTimeoutMs !== undefined ? "route" : undefined,
+      PI_FABRIC_CHILD_QUESTIONS: options.childQuestionTimeoutMs !== undefined && isPi && options.steerFile ? "route" : undefined,
       // An extension's reply replaces both headers; without one the child keeps
       // whatever this worker inherited.
       ...(options.traceContext
@@ -1144,12 +1144,15 @@ const main = async (): Promise<void> => {
     }
     compactControl.observe(event);
     if (modelControl.observe(event)) return;
-    if (event.type === "response" && event.id === sessionProbeId && event.command === "get_state" && event.success === true) {
-      const data = event.data as { sessionId?: unknown } | undefined;
-      const sessionId = typeof data?.sessionId === "string" && data.sessionId.trim() ? data.sessionId.trim() : undefined;
-      if (sessionId && record.runnerSessionId !== sessionId) {
-        record.runnerSessionId = sessionId;
-        update();
+    if (event.type === "response" && event.id === sessionProbeId) {
+      if (event.command === "get_state" && event.success === true) {
+        const data = event.data as { sessionId?: unknown } | undefined;
+        const trimmed = typeof data?.sessionId === "string" ? data.sessionId.trim() : "";
+        const sessionId = trimmed && trimmed.length <= 256 ? trimmed : undefined;
+        if (sessionId && record.runnerSessionId !== sessionId) {
+          record.runnerSessionId = sessionId;
+          update();
+        }
       }
       return;
     }

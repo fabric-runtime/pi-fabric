@@ -1007,7 +1007,6 @@ export const FABRIC_QUESTION_RENDERER_REGISTER_EVENT = "pi-fabric:question-rende
 /** Where Fabric is about to show a decision to the person at this terminal. */
 export type FabricQuestionRenderSurfaceV1 = "child-question" | "decisions-command";
 
-/** A copy of the stored decision. Changing it changes nothing in the store. */
 /** Identifies an outside record that owns a routed child question (for example `pi-decision`). */
 export interface FabricQuestionExternalRecordV1 {
   system: string;
@@ -1057,7 +1056,10 @@ export type FabricQuestionRenderResultV1 =
  * Returns `undefined` to decline, so the next renderer or Fabric's own dialog
  * shows the decision. A throw, a rejection, a malformed result, a result for
  * another decision, or an answer the store refuses falls back to Fabric's own
- * dialog. Fabric writes an accepted result to the store itself.
+ * dialog (or leaves a held/external question open). Fabric writes accepted
+ * results for Fabric-stored decisions itself; when `input.decision.externalRecord`
+ * is present, the renderer owns settling the outside store and should return
+ * `undefined` if it does not own that external system.
  */
 export type FabricQuestionRendererV1 = (
   input: FabricQuestionRenderInputV1,
@@ -1068,6 +1070,12 @@ export interface FabricQuestionRendererRegistrationV1 {
   /** Must match `[A-Za-z0-9@][A-Za-z0-9@._/-]{0,63}`. */
   name: string;
   render: FabricQuestionRendererV1;
+  /**
+   * Optional allowlist of `externalRecord.system` names this renderer handles.
+   * Pass `[]` to opt out of external-record asks; omit to receive all asks and
+   * decline unknown systems by returning `undefined`.
+   */
+  externalSystems?: readonly string[];
   respond?: (result: { ok: true; unregister: () => void } | { ok: false; error: string }) => void;
 }
 
@@ -1084,11 +1092,23 @@ export const readFabricQuestionRendererRegistrationV1 = (
   ) {
     return undefined;
   }
+  let externalSystems: string[] | undefined;
+  if (record.externalSystems !== undefined) {
+    if (
+      !Array.isArray(record.externalSystems) ||
+      record.externalSystems.length > 32 ||
+      record.externalSystems.some((item) => typeof item !== "string" || !EXTERNAL_RECORD_SYSTEM.test(item))
+    ) {
+      return undefined;
+    }
+    externalSystems = [...record.externalSystems];
+  }
   // Copy named fields: a later change to the caller's object changes nothing here.
   return {
     version: 1,
     name: record.name,
     render: record.render as FabricQuestionRendererV1,
+    ...(externalSystems !== undefined ? { externalSystems } : {}),
     ...(record.respond ? { respond: record.respond as NonNullable<FabricQuestionRendererRegistrationV1["respond"]> } : {}),
   };
 };
@@ -1115,12 +1135,19 @@ export interface FabricChildQuestionRouteRequestV1 {
   hold?: boolean;
   timeout?: number;
   signal?: AbortSignal;
-  claim: () => void;
+  claim: () => boolean | void;
   respond?: (result: { ok: true } | { ok: false; error: string }) => void;
 }
 
 const EXTERNAL_RECORD_SYSTEM = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_CHILD_QUESTION_ROUTE_TIMEOUT_MS = 86_400_000;
+
+const isAbortSignalLike = (value: unknown): value is AbortSignal =>
+  typeof value === "object" &&
+  value !== null &&
+  typeof (value as { aborted?: unknown }).aborted === "boolean" &&
+  typeof (value as { addEventListener?: unknown }).addEventListener === "function";
 
 export const readFabricQuestionExternalRecordV1 = (
   value: unknown,
@@ -1152,7 +1179,7 @@ export const readFabricChildQuestionRouteRequestV1 = (
   if (typeof (ctx.ui as Record<string, unknown>).setStatus !== "function") return undefined;
   if (
     typeof record.requestId !== "string" ||
-    !record.requestId ||
+    !record.requestId.trim() ||
     record.requestId.length > 256 ||
     CONTROL_CHAR_RE.test(record.requestId)
   ) {
@@ -1166,11 +1193,14 @@ export const readFabricChildQuestionRouteRequestV1 = (
   if (record.hold !== undefined && typeof record.hold !== "boolean") return undefined;
   if (
     record.timeout !== undefined &&
-    (typeof record.timeout !== "number" || !Number.isFinite(record.timeout) || record.timeout < 1_000)
+    (typeof record.timeout !== "number" ||
+      !Number.isFinite(record.timeout) ||
+      record.timeout < 1_000 ||
+      record.timeout > MAX_CHILD_QUESTION_ROUTE_TIMEOUT_MS)
   ) {
     return undefined;
   }
-  if (record.signal !== undefined && !(record.signal instanceof AbortSignal)) return undefined;
+  if (record.signal !== undefined && !isAbortSignalLike(record.signal)) return undefined;
   return {
     version: 1,
     context: record.context as Pick<ExtensionContext, "mode" | "ui">,
@@ -1180,7 +1210,7 @@ export const readFabricChildQuestionRouteRequestV1 = (
     ...(record.hold !== undefined ? { hold: record.hold } : {}),
     ...(record.timeout !== undefined ? { timeout: Math.floor(record.timeout) } : {}),
     ...(record.signal !== undefined ? { signal: record.signal } : {}),
-    claim: record.claim as () => void,
+    claim: record.claim as () => boolean | void,
     ...(record.respond ? { respond: record.respond as NonNullable<FabricChildQuestionRouteRequestV1["respond"]> } : {}),
   };
 };

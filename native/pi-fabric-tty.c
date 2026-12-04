@@ -45,6 +45,11 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#elif defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 /* Enforce zero-heap invariant at compile time. */
 #define malloc  PI_FABRIC_FORBIDDEN_MALLOC
@@ -91,7 +96,7 @@ enum {
 #define PATH_CAP        4096u
 #define IO_CHUNK_CAP    16384u
 #define IN_CHUNK_CAP    4096u
-#define ATTACH_BUF_CAP  32768u
+#define ATTACH_BUF_CAP  131072u
 #define EDITOR_CMD_CAP  1024u
 #define EDITOR_ARGV_MAX 64u
 #define EXEC_ARGV_MAX   512u
@@ -606,7 +611,8 @@ static bool should_use_node_fallback(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "--") == 0) break;
-        if (has_flag_prefix(arg, "--thin-tui") ||
+        if (has_flag_prefix(arg, "--isolated") ||
+            has_flag_prefix(arg, "--thin-tui") ||
             has_flag_prefix(arg, "--compat-pi") ||
             has_flag_prefix(arg, "--list-models") ||
             has_flag_prefix(arg, "--export") ||
@@ -1230,6 +1236,10 @@ static bool ascii_alpha(unsigned char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
+static unsigned char ascii_tolower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
 /* ^[A-Za-z_][A-Za-z0-9_]{0,127}$ over name[0..len). */
 static bool window_env_name_valid(const char *name, size_t len) {
     if (len == 0u || len > WINDOW_ENV_NAME_MAX) return false;
@@ -1244,7 +1254,7 @@ static bool window_env_name_reserved(const char *name, size_t len) {
     static const char proto[] = "__proto__";
     if (len == sizeof(proto) - 1u) {
         size_t i = 0;
-        while (i < len && tolower((unsigned char)name[i]) == proto[i]) i++;
+        while (i < len && ascii_tolower((unsigned char)name[i]) == (unsigned char)proto[i]) i++;
         if (i == len) return true;
     }
     for (size_t i = 0; i < WINDOW_ENV_RESERVED_COUNT; i++) {
@@ -1274,8 +1284,18 @@ static size_t parse_window_env_spec(void) {
     const char *raw = getenv("PI_FABRIC_WINDOW_ENV");
     if (!raw) return 0u;
     size_t raw_len = strlen(raw);
-    if (raw_len >= WINDOW_ENV_SPEC_CAP) raw_len = WINDOW_ENV_SPEC_CAP - 1u;
+    bool truncated = false;
+    if (raw_len >= WINDOW_ENV_SPEC_CAP) {
+        raw_len = WINDOW_ENV_SPEC_CAP - 1u;
+        truncated = true;
+    }
     memcpy(g_window_env_spec, raw, raw_len);
+    if (truncated) {
+        /* Drop any trailing partial token so truncation never invents a shorter name. */
+        while (raw_len > 0u && !is_window_env_separator(g_window_env_spec[raw_len - 1u])) {
+            raw_len--;
+        }
+    }
     g_window_env_spec[raw_len] = '\0';
 
     size_t count = 0u;
@@ -1297,11 +1317,14 @@ static size_t parse_window_env_spec(void) {
     return count;
 }
 
-static bool window_env_name_forwarded(const char *name, size_t len, size_t listed_count) {
-    if (!window_env_name_valid(name, len) || window_env_name_reserved(name, len)) return false;
+static bool window_env_name_is_builtin(const char *name, size_t len) {
     for (size_t i = 0; i < WINDOW_ENV_BUILTIN_COUNT; i++) {
         if (strlen(WINDOW_ENV_NAMES[i]) == len && memcmp(WINDOW_ENV_NAMES[i], name, len) == 0) return true;
     }
+    return false;
+}
+
+static bool window_env_name_is_extra(const char *name, size_t len, size_t listed_count) {
     for (size_t i = 0; i < listed_count; i++) {
         const char *entry = g_window_env_listed[i];
         size_t entry_len = strlen(entry);
@@ -1322,15 +1345,42 @@ static bool window_env_name_forwarded(const char *name, size_t len, size_t liste
 static bool sanitize_window_env_value(const char *value, size_t *out_len) {
     size_t n = 0u;
     size_t units = 0u;
+    size_t expected_cont = 0u;
     for (size_t i = 0; value[i] != '\0'; i++) {
         unsigned char c = (unsigned char)value[i];
         if (c < 0x20u || c == 0x7fu) continue;
-        if (c == 0xc2u && (unsigned char)value[i + 1u] >= 0x80u && (unsigned char)value[i + 1u] <= 0x9fu) {
-            i++;
-            continue;
+        if (c == 0xc2u) {
+            size_t j = i + 1u;
+            while (value[j] != '\0' && ((unsigned char)value[j] < 0x20u || (unsigned char)value[j] == 0x7fu)) {
+                j++;
+            }
+            unsigned char next = (unsigned char)value[j];
+            if (next >= 0x80u && next <= 0x9fu) {
+                i = j;
+                expected_cont = 0u;
+                continue;
+            }
         }
-        if ((c & 0xc0u) != 0x80u) units++;
-        if (c >= 0xf0u) units++; /* outside the BMP: a surrogate pair */
+        if ((c & 0xc0u) == 0x80u) {
+            if (expected_cont > 0u) {
+                expected_cont--;
+            } else {
+                /* Orphan continuation byte decodes to U+FFFD (1 UTF-16 code unit). */
+                units++;
+            }
+        } else {
+            units++;
+            if (c >= 0xf0u) {
+                units++; /* outside the BMP: a surrogate pair */
+                expected_cont = 3u;
+            } else if (c >= 0xe0u) {
+                expected_cont = 2u;
+            } else if (c >= 0xc0u) {
+                expected_cont = 1u;
+            } else {
+                expected_cont = 0u;
+            }
+        }
         if (units > WINDOW_ENV_MAX_VALUE_UNITS || n >= WINDOW_ENV_VALUE_CAP) return false;
         g_window_env_value[n++] = c;
     }
@@ -1339,9 +1389,10 @@ static bool sanitize_window_env_value(const char *value, size_t *out_len) {
 }
 
 /*
- * Append the window-identity section after the fixed ATTACH fields. A variable
- * that does not fit is left out (the window sees it unset); if the section
- * header itself does not fit, the frame ends without it.
+ * Append the window-identity section after the fixed ATTACH fields. Built-in
+ * terminal variables are appended first so large custom wildcards cannot crowd
+ * them out. A variable that does not fit is left out (the window sees it unset);
+ * if the section header itself does not fit, the frame ends without it.
  */
 static void append_window_identity(size_t *pos) {
     size_t start = *pos;
@@ -1360,23 +1411,31 @@ static void append_window_identity(size_t *pos) {
     }
 
     uint16_t env_count = 0u;
-    for (char **entry = environ; entry && *entry && env_count < WINDOW_ENV_MAX_VALUES; entry++) {
-        const char *eq = strchr(*entry, '=');
-        if (!eq) continue;
-        size_t name_len = (size_t)(eq - *entry);
-        if (!window_env_name_forwarded(*entry, name_len, listed_count)) continue;
-        size_t value_len = 0u;
-        if (!sanitize_window_env_value(eq + 1, &value_len)) continue;
-        size_t mark = *pos;
-        bool fits = buf_append_u16be(g_attach_buf, ATTACH_BUF_CAP, pos, (uint16_t)name_len) &&
-                    buf_append_bytes(g_attach_buf, ATTACH_BUF_CAP, pos, *entry, name_len) &&
-                    buf_append_u32be(g_attach_buf, ATTACH_BUF_CAP, pos, (uint32_t)value_len) &&
-                    buf_append_bytes(g_attach_buf, ATTACH_BUF_CAP, pos, g_window_env_value, value_len);
-        if (!fits) {
-            *pos = mark;
-            continue;
+    for (int pass = 0; pass < 2; pass++) {
+        for (char **entry = environ; entry && *entry && env_count < WINDOW_ENV_MAX_VALUES; entry++) {
+            const char *eq = strchr(*entry, '=');
+            if (!eq) continue;
+            size_t name_len = (size_t)(eq - *entry);
+            if (!window_env_name_valid(*entry, name_len) || window_env_name_reserved(*entry, name_len)) continue;
+            bool is_builtin = window_env_name_is_builtin(*entry, name_len);
+            if (pass == 0) {
+                if (!is_builtin) continue;
+            } else {
+                if (is_builtin || !window_env_name_is_extra(*entry, name_len, listed_count)) continue;
+            }
+            size_t value_len = 0u;
+            if (!sanitize_window_env_value(eq + 1, &value_len)) continue;
+            size_t mark = *pos;
+            bool fits = buf_append_u16be(g_attach_buf, ATTACH_BUF_CAP, pos, (uint16_t)name_len) &&
+                        buf_append_bytes(g_attach_buf, ATTACH_BUF_CAP, pos, *entry, name_len) &&
+                        buf_append_u32be(g_attach_buf, ATTACH_BUF_CAP, pos, (uint32_t)value_len) &&
+                        buf_append_bytes(g_attach_buf, ATTACH_BUF_CAP, pos, g_window_env_value, value_len);
+            if (!fits) {
+                *pos = mark;
+                continue;
+            }
+            env_count++;
         }
-        env_count++;
     }
     put_u16be(g_attach_buf + env_count_pos, env_count);
 }
@@ -1710,6 +1769,22 @@ static bool resolve_dist_dir(const char *argv0, char *out, size_t cap) {
     return str_copy_checked(out, cap, resolved);
 }
 
+static void set_proxy_process_name(int argc, char **argv) {
+#if defined(__linux__)
+    (void)prctl(PR_SET_NAME, "pi", 0, 0, 0);
+#elif defined(__APPLE__)
+    (void)pthread_setname_np("pi");
+#endif
+    if (argc > 0 && argv && argv[0]) {
+        size_t len = strlen(argv[0]);
+        if (len >= 2u) {
+            argv[0][0] = 'p';
+            argv[0][1] = 'i';
+            memset(argv[0] + 2u, '\0', len - 2u);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     char dist_dir[PATH_CAP];
     if (!resolve_dist_dir(argc > 0 ? argv[0] : "", dist_dir, sizeof(dist_dir))) {
@@ -1841,6 +1916,8 @@ int main(int argc, char **argv) {
         close(sock_fd);
         exec_node_fallback(dist_dir, argc, argv);
     }
+
+    set_proxy_process_name(argc, argv);
 
     int code = run_session_loop(
         &sock_fd, dist_dir, agent_dir, base_runtime_dir, build_hash,

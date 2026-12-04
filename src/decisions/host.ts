@@ -10,6 +10,7 @@ import {
 } from "./render.js";
 import type { FabricQuestionRenderers } from "../fabric-state.js";
 import {
+  FABRIC_CHILD_QUESTION_STATUS_KEY,
   readFabricQuestionExternalRecordV1,
   type FabricQuestionDecisionV1,
   type FabricQuestionExternalRecordV1,
@@ -56,9 +57,11 @@ export const raiseAndWait = async (
   onRaised?: (id: string) => void,
   cancelBy?: (signal: AbortSignal | undefined) => DecisionBy,
 ): Promise<DecisionRecord> => {
+  signal?.throwIfAborted();
   const record = await store.raise(input, raisedBy);
-  onRaised?.(record.id);
   try {
+    signal?.throwIfAborted();
+    onRaised?.(record.id);
     return await store.wait(record.id, signal ? { signal } : {});
   } catch (error) {
     const by = cancelBy ? cancelBy(signal) : { answeredBy: store.identity.id, via: "abort" };
@@ -277,13 +280,13 @@ const askRecorded = async (
   question: ChildQuestion,
 ): Promise<AgentChildQuestionResponse> => {
   const { store } = deps;
+  request.signal.throwIfAborted();
   const record = await store.raise(
     childDecisionInput(label, question, Math.max(1_000, question.timeout)),
     childRaisedBy(request),
   );
-  request.onDecision(record.id);
   const by: DecisionBy = { answeredBy: terminalOperator(), via: "tui" };
-  const watch = watchDecision(store, record.id, request.signal);
+  let watch: ReturnType<typeof watchDecision> | undefined;
   const settle = async (answer: { optionId?: string; text?: string } | undefined): Promise<DecisionRecord> => {
     try {
       return answer ? await store.answer(record.id, answer, by) : await store.cancel(record.id, by);
@@ -296,6 +299,9 @@ const askRecorded = async (
     }
   };
   try {
+    request.signal.throwIfAborted();
+    request.onDecision(record.id);
+    watch = watchDecision(store, record.id, request.signal);
     const rendered = await renderDecision({
       renderers: deps.renderers,
       surface: "child-question",
@@ -321,7 +327,7 @@ const askRecorded = async (
     await store.cancel(record.id, cancelIdentity(store, request, request.signal)).catch(() => undefined);
     throw error;
   } finally {
-    watch.stop();
+    watch?.stop();
   }
 };
 
@@ -337,14 +343,17 @@ const askHeldRendered = async (
   question: ChildQuestion,
 ): Promise<AgentChildQuestionResponse> => {
   const { store } = deps;
+  request.signal.throwIfAborted();
   const record = await store.raise(
     childDecisionInput(label, question, MAX_DECISION_DEADLINE_MS),
     childRaisedBy(request),
   );
-  request.onDecision(record.id);
   const by: DecisionBy = { answeredBy: terminalOperator(), via: "tui" };
-  const watch = watchDecision(store, record.id, request.signal);
+  let watch: ReturnType<typeof watchDecision> | undefined;
   try {
+    request.signal.throwIfAborted();
+    request.onDecision(record.id);
+    watch = watchDecision(store, record.id, request.signal);
     const rendered = await renderDecision({
       renderers: deps.renderers,
       surface: "child-question",
@@ -361,6 +370,13 @@ const askHeldRendered = async (
       return responseFromDecision(question, settledElsewhere);
     }
     watch.stop();
+    // Re-check the store before notifying so an answer that landed between
+    // watch poll ticks does not flash a stale "held for you" notification.
+    const latest = await store.get(record.id).catch(() => undefined);
+    request.signal.throwIfAborted();
+    if (latest && latest.status !== "open") {
+      return responseFromDecision(question, latest);
+    }
     notifyBestEffort(
       deps.ui,
       `${label}: decision ${record.id} is held for you (up to 30 days); answer it with /fabric decisions`,
@@ -371,26 +387,35 @@ const askHeldRendered = async (
     await store.cancel(record.id, cancelIdentity(store, request, request.signal)).catch(() => undefined);
     throw error;
   } finally {
-    watch.stop();
+    watch?.stop();
   }
 };
+
+type RouteContext = Pick<ExtensionContext, "hasUI" | "ui"> & { mode?: ExtensionContext["mode"] };
 
 /**
  * Route a child ask that already has an authoritative external record (for
  * example `pi-decision`). Fabric creates NO duplicate Fabric decision; it offers
- * the external record to registered question renderers and otherwise waits until
- * the child withdraws the ask or settles.
+ * the external record to registered question renderers, forwards upstream when
+ * running inside a routed RPC child session, and otherwise waits until the
+ * child withdraws the ask or settles.
  */
 const routeExternalRecordQuestion = async (
   request: AgentChildQuestionRequest,
   externalRecord: FabricQuestionExternalRecordV1,
   label: string,
   deps: {
-    context?: Pick<ExtensionContext, "hasUI" | "ui">;
+    context?: RouteContext;
     renderers?: FabricQuestionRenderers;
   },
 ): Promise<AgentChildQuestionResponse> => {
   if (request.signal.aborted) return CANCELLED;
+  const createdAt = Date.now();
+  const rawTimeout = request.question.timeout;
+  const timeout =
+    typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 1
+      ? Math.min(Math.floor(rawTimeout), MAX_DECISION_DEADLINE_MS)
+      : undefined;
   const decision: FabricQuestionDecisionV1 = {
     id: `ext:${externalRecord.system}:${externalRecord.id}`,
     kind: "question",
@@ -402,7 +427,8 @@ const routeExternalRecordQuestion = async (
       runId: request.runId,
       ...(request.childSessionId ? { sessionId: request.childSessionId } : {}),
     },
-    createdAt: Date.now(),
+    createdAt,
+    ...(request.hold !== true && timeout !== undefined ? { deadline: createdAt + timeout } : {}),
     externalRecord,
   };
   if (deps.context?.hasUI && deps.renderers) {
@@ -416,6 +442,41 @@ const routeExternalRecordQuestion = async (
     if (outcome.kind === "settled" || outcome.kind === "aborted") {
       return CANCELLED;
     }
+  }
+  // Intermediate routed RPC child (depth >= 2): forward external-record asks
+  // upstream over the structured status channel so they reach the root renderer.
+  if (
+    !deps.renderers &&
+    deps.context?.mode === "rpc" &&
+    process.env.PI_FABRIC_CHILD_QUESTIONS === "route" &&
+    typeof deps.context.ui?.setStatus === "function"
+  ) {
+    const rawReqId =
+      typeof request.question.requestId === "string" && request.question.requestId.trim()
+        ? request.question.requestId.trim()
+        : externalRecord.id;
+    const upstreamId = `${request.runId}:${rawReqId}`.slice(0, 256);
+    const sendFrame = (payload: Record<string, unknown>): void => {
+      try {
+        deps.context!.ui.setStatus(FABRIC_CHILD_QUESTION_STATUS_KEY, JSON.stringify(payload));
+      } catch {
+        // Best-effort if the upstream RPC channel already closed.
+      }
+    };
+    sendFrame({
+      v: 1,
+      action: "open",
+      requestId: upstreamId,
+      title: clip(label, 1_000),
+      externalRecord,
+      ...(request.hold === true ? { hold: true } : timeout !== undefined ? { timeout } : {}),
+    });
+    try {
+      await waitUntilAborted(request.signal);
+    } finally {
+      sendFrame({ v: 1, action: "withdraw", requestId: upstreamId });
+    }
+    return CANCELLED;
   }
   if (deps.context?.hasUI) {
     notifyBestEffort(
@@ -449,14 +510,15 @@ const routeExternalRecordQuestion = async (
 export const routeChildQuestion = async (
   request: AgentChildQuestionRequest,
   deps: {
-    context?: Pick<ExtensionContext, "hasUI" | "ui">;
+    context?: RouteContext;
     store?: DecisionStore;
     renderers?: FabricQuestionRenderers;
   },
 ): Promise<AgentChildQuestionResponse> => {
   if (request.signal.aborted) return CANCELLED;
-  const externalRecord = readFabricQuestionExternalRecordV1(request.question.externalRecord);
-  if (externalRecord) {
+  if (request.question.method === "external") {
+    const externalRecord = readFabricQuestionExternalRecordV1(request.question.externalRecord);
+    if (!externalRecord) return CANCELLED;
     const rawTitle = typeof request.question.title === "string" ? request.question.title : "";
     const label = `${request.name}: ${rawTitle || "question"}`;
     return routeExternalRecordQuestion(request, externalRecord, label, deps);

@@ -77,13 +77,16 @@ const isReserved = (name: string): boolean => {
 };
 
 /** Parse a name list into exact names and `PREFIX*` patterns; drops malformed and reserved entries. */
-function parseNames(entries: Iterable<unknown>): { exact: Set<string>; prefixes: string[]; listed: string[] } {
+function parseNames(
+  entries: Iterable<unknown>,
+  limit = MAX_NAMES,
+): { exact: Set<string>; prefixes: string[]; listed: string[] } {
   const exact = new Set<string>();
   const prefixes: string[] = [];
   const listed: string[] = [];
   let count = 0;
   for (const entry of entries) {
-    if (count >= MAX_NAMES) break;
+    if (count >= limit) break;
     if (typeof entry !== "string") continue;
     const trimmed = entry.trim();
     const isPattern = trimmed.endsWith("*");
@@ -105,8 +108,18 @@ function parseNames(entries: Iterable<unknown>): { exact: Set<string>; prefixes:
   return { exact, prefixes, listed };
 }
 
-function splitNameList(raw: string | undefined): string[] {
+export function splitWindowEnvNames(raw: string | undefined): string[] {
   return raw ? raw.split(/[\s,]+/).filter(Boolean) : [];
+}
+
+function lookupEnvValue(env: NodeJS.ProcessEnv, targetName: string): string | undefined {
+  if (env[targetName] !== undefined) return env[targetName];
+  if (!caseInsensitiveEnv) return undefined;
+  const targetKey = canonical(targetName);
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined && canonical(name) === targetKey) return value;
+  }
+  return undefined;
 }
 
 function sanitizeValue(value: unknown): string | undefined {
@@ -130,6 +143,8 @@ function sanitizeArgv(value: unknown): string[] | undefined {
   return out;
 }
 
+const BUILTIN_CANONICAL = new Set(WINDOW_ENV_NAMES.map(canonical));
+
 /**
  * Collect this client's per-window identity: the built-in names, any names or
  * patterns listed in {@link WINDOW_ENV_EXTRA}, and the full `process.argv`.
@@ -138,21 +153,33 @@ export function collectWindowIdentity(
   env: NodeJS.ProcessEnv = process.env,
   argv: readonly string[] = process.argv,
 ): InteractiveHostWindowIdentity {
-  const extra = splitNameList(env[WINDOW_ENV_EXTRA]);
-  const { exact, prefixes } = parseNames([...WINDOW_ENV_NAMES, ...extra]);
+  const extra = splitWindowEnvNames(lookupEnvValue(env, WINDOW_ENV_EXTRA));
+  const extraLimit = Math.max(0, MAX_NAMES - WINDOW_ENV_NAMES.length);
+  const parsedExtra = parseNames(extra, extraLimit);
+  const { exact, prefixes } = parseNames([...WINDOW_ENV_NAMES, ...parsedExtra.listed]);
   const values: Record<string, string> = {};
   let count = 0;
-  for (const [name, value] of Object.entries(env)) {
-    if (count >= MAX_VALUES) break;
-    if (value === undefined || !NAME_RE.test(name) || isReserved(name)) continue;
-    const key = canonical(name);
-    if (!exact.has(key) && !prefixes.some((prefix) => key.startsWith(prefix))) continue;
-    const clean = sanitizeValue(value);
-    if (clean === undefined) continue;
-    values[name] = clean;
-    count += 1;
+  const entries = Object.entries(env);
+  // Emit built-in terminal identity variables first so broad custom wildcards
+  // cannot crowd them out at MAX_VALUES.
+  for (let pass = 0; pass < 2; pass++) {
+    for (const [name, value] of entries) {
+      if (count >= MAX_VALUES) break;
+      if (value === undefined || !NAME_RE.test(name) || isReserved(name)) continue;
+      const key = canonical(name);
+      const isBuiltin = BUILTIN_CANONICAL.has(key);
+      if (pass === 0) {
+        if (!isBuiltin) continue;
+      } else {
+        if (isBuiltin || (!exact.has(key) && !prefixes.some((prefix) => key.startsWith(prefix)))) continue;
+      }
+      const clean = sanitizeValue(value);
+      if (clean === undefined) continue;
+      values[name] = clean;
+      count += 1;
+    }
   }
-  return { env: values, envNames: parseNames(extra).listed, argv: [...argv] };
+  return { env: values, envNames: parsedExtra.listed, argv: [...argv] };
 }
 
 /**
@@ -183,17 +210,31 @@ export class WindowScope {
    * usable argv, the window sees `fallbackArgv` (the host's `argv[0..1]`
    * followed by the window's arguments).
    */
-  static fromIdentity(identity: unknown, fallbackArgv: readonly string[]): WindowScope {
+  static fromIdentity(
+    identity: unknown,
+    fallbackArgv: readonly string[],
+    extraCoveredNames: readonly string[] = [],
+  ): WindowScope {
     const scope = new WindowScope();
-    scope.assign(identity, fallbackArgv);
+    scope.assign(identity, fallbackArgv, extraCoveredNames);
     return scope;
   }
 
-  /** Replace this scope's identity in place (a detached window reattached from another terminal). */
-  assign(identity: unknown, fallbackArgv: readonly string[]): void {
+  /** Replace this scope's identity in place (initial attach or explicit reset). */
+  assign(identity: unknown, fallbackArgv: readonly string[], extraCoveredNames: readonly string[] = []): void {
+    const record = identity && typeof identity === "object" ? (identity as Record<string, unknown>) : {};
+    this.assignEnv(identity, extraCoveredNames);
+    this.#argv = sanitizeArgv(record.argv) ?? [...fallbackArgv];
+  }
+
+  /** Replace only this scope's environment identity (preserving original launch `argv` on reattach). */
+  assignEnv(identity: unknown, extraCoveredNames: readonly string[] = []): void {
     const record = identity && typeof identity === "object" ? (identity as Record<string, unknown>) : {};
     const listed = Array.isArray(record.envNames) ? record.envNames : [];
-    const { exact, prefixes } = parseNames([...WINDOW_ENV_NAMES, ...listed]);
+    const { exact, prefixes } = parseNames([...WINDOW_ENV_NAMES, ...listed, ...extraCoveredNames]);
+    // Only variables covered by built-ins or this client's own listed names are accepted as values;
+    // host-inherited `extraCoveredNames` shadow the daemon's base env without accepting unlisted client vars.
+    const accepted = parseNames([...WINDOW_ENV_NAMES, ...listed]);
     const values = new Map<string, { name: string; value: string }>();
     const rawEnv = record.env && typeof record.env === "object" ? (record.env as Record<string, unknown>) : {};
     let count = 0;
@@ -201,7 +242,7 @@ export class WindowScope {
       if (count >= MAX_VALUES) break;
       if (!NAME_RE.test(name) || isReserved(name)) continue;
       const key = canonical(name);
-      if (!exact.has(key) && !prefixes.some((prefix) => key.startsWith(prefix))) continue;
+      if (!accepted.exact.has(key) && !accepted.prefixes.some((prefix) => key.startsWith(prefix))) continue;
       const value = sanitizeValue(rawEnv[name]);
       if (value === undefined) continue;
       values.set(key, { name, value });
@@ -210,7 +251,6 @@ export class WindowScope {
     this.#exact = exact;
     this.#prefixes = prefixes;
     this.#values = values;
-    this.#argv = sanitizeArgv(record.argv) ?? [...fallbackArgv];
   }
 
   /** Whether `name` is a per-window variable in this scope. */
@@ -230,7 +270,10 @@ export class WindowScope {
   }
 
   setEnv(name: string, value: unknown): void {
-    this.#values.set(canonical(name), { name, value: String(value) });
+    if (!this.covers(name)) return;
+    const key = canonical(name);
+    const existing = this.#values.get(key);
+    this.#values.set(key, { name: existing?.name ?? name, value: String(value) });
   }
 
   deleteEnv(name: string): void {
@@ -264,6 +307,11 @@ interface WindowScopeState {
   installed: boolean;
 }
 
+function existingState(): WindowScopeState | undefined {
+  const holder = globalThis as typeof globalThis & { [STATE_SYMBOL]?: WindowScopeState };
+  return holder[STATE_SYMBOL];
+}
+
 function state(): WindowScopeState {
   const holder = globalThis as typeof globalThis & { [STATE_SYMBOL]?: WindowScopeState };
   return (holder[STATE_SYMBOL] ??= { storage: new AsyncLocalStorage<WindowScope>(), installed: false });
@@ -271,7 +319,7 @@ function state(): WindowScopeState {
 
 /** The window scope the current async context runs in, if any. */
 export function currentWindowScope(): WindowScope | undefined {
-  return state().storage.getStore();
+  return existingState()?.storage.getStore();
 }
 
 /**
@@ -294,6 +342,12 @@ export function runInWindowScope<T>(scope: WindowScope | undefined, fn: () => T)
   return scope ? state().storage.run(scope, fn) : fn();
 }
 
+/** Run `fn` outside any window scope so host-shared singletons and daemon timers never pin a window. */
+export function runOutsideWindowScope<T>(fn: () => T): T {
+  const current = existingState();
+  return current ? current.storage.exit(fn) : fn();
+}
+
 function createEnvView(base: NodeJS.ProcessEnv, storage: AsyncLocalStorage<WindowScope>): NodeJS.ProcessEnv {
   const scoped = (key: string | symbol): WindowScope | undefined => {
     if (typeof key !== "string") return undefined;
@@ -303,7 +357,10 @@ function createEnvView(base: NodeJS.ProcessEnv, storage: AsyncLocalStorage<Windo
   return new Proxy(base, {
     get(target, key) {
       const scope = scoped(key);
-      return scope ? scope.getEnv(key as string) : Reflect.get(target, key);
+      if (!scope) return Reflect.get(target, key);
+      if (scope.hasEnv(key as string)) return scope.getEnv(key as string);
+      const proto = Object.getPrototypeOf(target);
+      return proto ? Reflect.get(proto, key, target) : undefined;
     },
     set(target, key, value) {
       const scope = scoped(key);
@@ -313,7 +370,10 @@ function createEnvView(base: NodeJS.ProcessEnv, storage: AsyncLocalStorage<Windo
     },
     has(target, key) {
       const scope = scoped(key);
-      return scope ? scope.hasEnv(key as string) : Reflect.has(target, key);
+      if (!scope) return Reflect.has(target, key);
+      if (scope.hasEnv(key as string)) return true;
+      const proto = Object.getPrototypeOf(target);
+      return proto ? Reflect.has(proto, key) : false;
     },
     deleteProperty(target, key) {
       const scope = scoped(key);
@@ -344,35 +404,35 @@ function createEnvView(base: NodeJS.ProcessEnv, storage: AsyncLocalStorage<Windo
   });
 }
 
-function createArgvView(base: string[], storage: AsyncLocalStorage<WindowScope>): string[] {
-  const target = (fallback: string[]): string[] => storage.getStore()?.argv ?? fallback;
-  return new Proxy(base, {
-    get(base, key) {
-      const argv = target(base);
+function createArgvView(getBase: () => string[], storage: AsyncLocalStorage<WindowScope>): string[] {
+  const target = (): string[] => storage.getStore()?.argv ?? getBase();
+  return new Proxy(getBase(), {
+    get(_base, key) {
+      const argv = target();
       return Reflect.get(argv, key, argv);
     },
-    set(base, key, value) {
-      const argv = target(base);
+    set(_base, key, value) {
+      const argv = target();
       return Reflect.set(argv, key, value, argv);
     },
-    has(base, key) {
-      return Reflect.has(target(base), key);
+    has(_base, key) {
+      return Reflect.has(target(), key);
     },
-    deleteProperty(base, key) {
-      return Reflect.deleteProperty(target(base), key);
+    deleteProperty(_base, key) {
+      return Reflect.deleteProperty(target(), key);
     },
-    defineProperty(base, key, descriptor) {
-      return Reflect.defineProperty(target(base), key, descriptor);
+    defineProperty(_base, key, descriptor) {
+      return Reflect.defineProperty(target(), key, descriptor);
     },
     getOwnPropertyDescriptor(base, key) {
-      const argv = target(base);
+      const argv = target();
       if (argv === base || key !== "length") return Reflect.getOwnPropertyDescriptor(argv, key);
       // `length` is non-configurable on the proxy target; report the window's value with the target's attributes.
       const own = Reflect.getOwnPropertyDescriptor(base, key)!;
       return { ...own, value: argv.length };
     },
-    ownKeys(base) {
-      return Reflect.ownKeys(target(base));
+    ownKeys() {
+      return Reflect.ownKeys(target());
     },
   });
 }
@@ -391,13 +451,19 @@ function withWindowEnv(args: unknown[], withArgs: boolean): unknown[] {
   const next = [...args];
   const index = withArgs && (Array.isArray(next[1]) || (next[1] == null && next.length > 1)) ? 2 : 1;
   const candidate = next[index];
-  const env = { ...process.env };
   if (isOptionsObject(candidate)) {
-    if (candidate.env === undefined) next[index] = { ...candidate, env };
+    if (candidate.env == null) {
+      const env = { ...process.env };
+      const proto = Object.getPrototypeOf(candidate);
+      next[index] =
+        proto === Object.prototype || proto === null
+          ? { ...candidate, env }
+          : Object.assign(Object.create(proto), candidate, { env });
+    }
   } else if (candidate == null) {
-    next[index] = { env };
+    next[index] = { env: { ...process.env } };
   } else if (typeof candidate === "function") {
-    next.splice(index, 0, { env });
+    next.splice(index, 0, { env: { ...process.env } });
   }
   return next;
 }
@@ -451,10 +517,20 @@ export function installWindowScopes(): void {
   const current = state();
   if (current.installed) return;
   current.installed = true;
+  let baseArgv = process.argv;
   const env = createEnvView(process.env, current.storage);
-  const argv = createArgvView(process.argv, current.storage);
+  const argv = createArgvView(() => baseArgv, current.storage);
   Object.defineProperty(process, "env", { value: env, writable: true, enumerable: true, configurable: true });
-  Object.defineProperty(process, "argv", { value: argv, writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(process, "argv", {
+    get: () => argv,
+    set: (value: string[]) => {
+      const scope = current.storage.getStore();
+      if (scope) scope.argv = value;
+      else baseArgv = value;
+    },
+    enumerable: true,
+    configurable: true,
+  });
   patchChildProcess(current.storage);
 }
 

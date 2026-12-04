@@ -608,7 +608,7 @@ export class FabricState {
  * accepted; Fabric consults renderers only when `ui.questionRenderers` is true.
  */
 export class FabricQuestionRenderers {
-  readonly #renderers = new Map<string, { render: FabricQuestionRendererV1 }>();
+  readonly #renderers = new Map<string, { render: FabricQuestionRendererV1; externalSystems?: readonly string[] }>();
 
   get size(): number {
     return this.#renderers.size;
@@ -619,12 +619,19 @@ export class FabricQuestionRenderers {
    * renderer in its original position, so a reloaded extension does not stack
    * copies. The returned function removes only this registration.
    */
-  register(name: string, render: FabricQuestionRendererV1): () => void {
+  register(
+    name: string,
+    render: FabricQuestionRendererV1,
+    options?: { externalSystems?: readonly string[] },
+  ): () => void {
     if (!ACTION_POLICY_HOOK_NAME_PATTERN.test(name)) {
       throw new Error("Question renderer name must match [A-Za-z0-9@][A-Za-z0-9@._/-]{0,63}");
     }
     if (typeof render !== "function") throw new Error("Question renderer must be a function");
-    const registration = { render };
+    const registration = {
+      render,
+      ...(options?.externalSystems !== undefined ? { externalSystems: [...options.externalSystems] } : {}),
+    };
     this.#renderers.set(name, registration);
     return () => {
       if (this.#renderers.get(name) === registration) this.#renderers.delete(name);
@@ -636,8 +643,12 @@ export class FabricQuestionRenderers {
   }
 
   /** A snapshot in registration order. */
-  list(): Array<{ name: string; render: FabricQuestionRendererV1 }> {
-    return [...this.#renderers].map(([name, { render }]) => ({ name, render }));
+  list(): Array<{ name: string; render: FabricQuestionRendererV1; externalSystems?: readonly string[] }> {
+    return [...this.#renderers].map(([name, { render, externalSystems }]) => ({
+      name,
+      render,
+      ...(externalSystems !== undefined ? { externalSystems: [...externalSystems] } : {}),
+    }));
   }
 
   /** This registry when `ui.questionRenderers` is true and a renderer is registered; otherwise undefined. */

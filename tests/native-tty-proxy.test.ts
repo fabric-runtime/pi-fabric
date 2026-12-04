@@ -182,16 +182,26 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
     const [msg] = createBinaryClientFrameDecoder().push(frame);
     expect(msg?.type).toBe("attach");
     const attach = msg as Extract<ClientToHostMessage, { type: "attach" }>;
+    const bootstrapPath = path.join("/pkg", "dist", "cli", "host", "bootstrap.js");
+    const indexPath = path.join("/pkg", "dist", "cli", "index.js");
     const scope = WindowScope.fromIdentity(
       attach.windowIdentity,
-      hostedWindowArgv(attach.argv, ["/usr/bin/node", "/pkg/dist/cli/host/bootstrap.js", "--agent-dir", "/a"]),
+      hostedWindowArgv(attach.argv, ["/usr/bin/node", bootstrapPath, "--agent-dir", "/a"]),
     );
     expect(scope.envSnapshot()).toEqual({ TMUX_PANE: "%9]0;x", MY_MUX_PANE_ID: "p1" });
     expect(scope.covers("PI_FABRIC_SCOPE")).toBe(false);
     expect(scope.covers("PI_CODING_AGENT_DIR")).toBe(false);
     expect(scope.covers("PATH")).toBe(false);
     // An empty argv list means the host builds the CLI's own argv for the window.
-    expect(scope.argv).toEqual(["/usr/bin/node", "/pkg/dist/cli/index.js", "--offline"]);
+    expect(scope.argv).toEqual(["/usr/bin/node", indexPath, "--offline"]);
+  });
+
+  it("keeps WINDOW_ENV_NAMES in native/pi-fabric-tty.c identical to window-scope.ts", () => {
+    const cSource = fs.readFileSync(path.join(repoRoot, "native", "pi-fabric-tty.c"), "utf8");
+    const match = /static const char \*const WINDOW_ENV_NAMES\[\]\s*=\s*\{([\s\S]*?)\};/.exec(cSource);
+    expect(match).not.toBeNull();
+    const cNames = [...match![1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(cNames).toEqual([...WINDOW_ENV_NAMES]);
   });
 
   it("decodes an ATTACH frame that ends before the window-identity section as carrying no identity", () => {
@@ -208,7 +218,10 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
     const [decoded] = createBinaryClientFrameDecoder().push(legacy);
     expect(decoded).toMatchObject({ type: "attach", cwd: "/w" });
     expect(decoded && "windowIdentity" in decoded).toBe(false);
-    const scope = WindowScope.fromIdentity(undefined, hostedWindowArgv([], ["/n", "/pkg/dist/cli/host/bootstrap.js"]));
+    const scope = WindowScope.fromIdentity(
+      undefined,
+      hostedWindowArgv([], ["/n", path.join("/pkg", "dist", "cli", "host", "bootstrap.js")]),
+    );
     expect(scope.envSnapshot()).toEqual({});
     expect(scope.covers("TMUX_PANE")).toBe(true);
   });
@@ -352,8 +365,10 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-Wpedantic",
         "-Wconversion",
         "-Wshadow",
+        "-Wformat=2",
         "-g",
         "-O1",
         "-fsanitize=address,undefined",
@@ -592,6 +607,7 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
         MY_MUX_PANE_ID: "w1:p7",
         MY_MUX_ENV: "1",
         MY_SOCK: "a\u0001b\u001bc\u0085d",
+        MY_MUX_C1_INTERLEAVED: Buffer.from([0x78, 0xc2, 0x01, 0x85, 0x79]).toString("latin1"),
         UNLISTED_VAR: "not forwarded",
         KITTY_WINDOW_ID: "k".repeat(4097),
         WEZTERM_PANE: wide,
@@ -628,6 +644,7 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
         TMUX_PANE: "%42",
         MY_MUX_PANE_ID: "w1:p7",
         MY_MUX_ENV: "1",
+        MY_MUX_C1_INTERLEAVED: expect.stringMatching(/^x.*y$/),
         MY_SOCK: "abcd",
         WEZTERM_PANE: wide,
       },
@@ -637,10 +654,35 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
 
     const scope = WindowScope.fromIdentity(
       attach?.windowIdentity,
-      hostedWindowArgv(attach?.argv ?? [], ["/usr/bin/node", "/pkg/dist/cli/host/bootstrap.js"]),
+      hostedWindowArgv(attach?.argv ?? [], ["/usr/bin/node", path.join("/pkg", "dist", "cli", "host", "bootstrap.js")]),
     );
     expect(scope.getEnv("MY_MUX_PANE_ID")).toBe("w1:p7");
-    expect(scope.argv).toEqual(["/usr/bin/node", "/pkg/dist/cli/index.js", "--offline"]);
+    expect(scope.argv).toEqual(["/usr/bin/node", path.join("/pkg", "dist", "cli", "index.js"), "--offline"]);
+  }, 30_000);
+
+  it("falls back to Node when invoked with --isolated", async () => {
+    const tempDir = makeTempDir("pf-native-isolated-");
+    const asanBin = compileSanitizedBinary(tempDir);
+    expect(asanBin).toBeDefined();
+    const fakeDist = path.join(tempDir, "dist");
+    fs.mkdirSync(path.join(fakeDist, "cli"), { recursive: true });
+    const fakeIndex = path.join(fakeDist, "cli", "index.js");
+    fs.writeFileSync(fakeIndex, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n", "utf8");
+
+    const res = spawnSync(asanBin!, ["--isolated", "--offline"], {
+      env: {
+        ...process.env,
+        PI_FABRIC_DIST_DIR: fakeDist,
+        PI_FABRIC_NODE: process.execPath,
+        PI_FABRIC_NATIVE_ALLOW_NON_TTY: "1",
+        ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
+        UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
+      },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(res.status).toBe(0);
+    expect(JSON.parse(res.stdout)).toEqual(["--isolated", "--offline"]);
   }, 30_000);
 
   it("connects the compiled native proxy end-to-end against a real InteractiveHostServer and exec-falls-back for --version", async () => {
