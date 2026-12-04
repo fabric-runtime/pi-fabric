@@ -178,6 +178,62 @@ describe("Fabric guidance as a Pi prompt section", () => {
     expect(options.sections.skills).toContain("Use `pi.read` inside `fabric_exec`");
   });
 
+  it("keeps an earlier skills section when no skill metadata arrives", async () => {
+    const earlier = extension("earlier", new Map([["before_agent_start", [(event: unknown) => {
+      const options = (event as { systemPromptOptions: { skills: unknown[]; sections: Record<string, string> } }).systemPromptOptions;
+      options.skills = [];
+      options.sections.skills = [
+        "The following skills provide specialized instructions for specific tasks.",
+        "Use the read tool to load a skill's file when the task matches its description.",
+        "<available_skills>\n  <skill><name>layer-skill</name></skill>\n</available_skills>",
+      ].join("\n");
+    }]]]));
+    const fabric = extension("pi-fabric", await loadFabric());
+    const { options, rendered, errors } = await startRun([earlier, fabric]);
+    expect(errors).toEqual([]);
+    expect(options.sections.skills).toContain("<name>layer-skill</name>");
+    expect(rendered).toContain("<name>layer-skill</name>");
+    expect(rendered).toContain("Use `pi.read` inside `fabric_exec`");
+    expect(rendered).not.toContain("Use the read tool");
+  });
+
+  it("clears the skills section when the supplied list has only manual skills", async () => {
+    const earlier = extension("earlier", new Map([["before_agent_start", [(event: unknown) => {
+      const options = (event as { systemPromptOptions: { skills: unknown[]; sections: Record<string, string> } }).systemPromptOptions;
+      options.skills = skills.map((skill) => ({ ...skill, disableModelInvocation: true }));
+      options.sections.skills = [
+        "The following skills provide specialized instructions for specific tasks.",
+        "Use the read tool to load a skill's file when the task matches its description.",
+        "<available_skills>\n  <skill><name>stale</name></skill>\n</available_skills>",
+      ].join("\n");
+    }]]]));
+    const fabric = extension("pi-fabric", await loadFabric());
+    const { options, errors } = await startRun([earlier, fabric]);
+    expect(errors).toEqual([]);
+    expect(options.sections.skills).toBeUndefined();
+  });
+
+  it("keeps the catalog of a forced prompt after a later handler empties the skill list", async () => {
+    // Pi rendered the catalog because read stayed selected; the forcer froze it.
+    const forcer = extension("forcer", new Map([["before_agent_start", [() => ({
+      systemPrompt: [
+        "Protocol preamble.",
+        "The following skills provide specialized instructions for specific tasks.",
+        "Use the read tool to load a skill's file when the task matches its description.",
+        "<available_skills>\n  <skill><name>release-risk</name></skill>\n</available_skills>",
+        "Current working directory: /work",
+      ].join("\n"),
+    })]]]));
+    const emptier = extension("emptier", new Map([["before_agent_start", [(event: unknown) => {
+      (event as { systemPromptOptions: { skills: unknown[] } }).systemPromptOptions.skills = [];
+    }]]]));
+    const fabric = extension("pi-fabric", await loadFabric());
+    const { rendered, errors } = await startRun([forcer, emptier, fabric]);
+    expect(errors).toEqual([]);
+    expect(rendered).toContain("<name>release-risk</name>");
+    expect(rendered).toContain("Use `pi.read` inside `fabric_exec`");
+  });
+
   it("retains the original native rules when model guidance rendering fails", async () => {
     const fabric = extension("pi-fabric", await loadFabric());
     const module = await import("../src/components/model-guidance.js");

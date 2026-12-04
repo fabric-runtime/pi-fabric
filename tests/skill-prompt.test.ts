@@ -90,6 +90,187 @@ describe("full code skill prompt", () => {
     ).toBe(prompt);
   });
 
+  it("keeps a catalog another handler left in a forced prompt when no skills arrive", () => {
+    // An earlier handler may force a whole prompt and a later one may clear
+    // the structured list it has already rendered. An empty list then means
+    // "no metadata", not "remove the catalog".
+    const original = [
+      "Core prompt",
+      "<skills>",
+      "The following skills provide specialized instructions for specific tasks.",
+      "Use the read tool to load a skill's file when the task matches its description.",
+      "<available_skills>",
+      "  <skill><name>release-risk</name></skill>",
+      "</available_skills>",
+      "</skills>",
+      "Current working directory: /workspace",
+    ].join("\n");
+
+    const prompt = restoreSkillsForFullCodePrompt(original, []);
+
+    expect(prompt).toContain("<name>release-risk</name>");
+    expect(occurrences(prompt, "<available_skills>")).toBe(1);
+    expect(prompt).not.toContain("Use the read tool to load a skill");
+    expect(prompt).toContain("Use `pi.read` inside `fabric_exec`");
+  });
+
+  it("removes a rendered catalog when the authoritative list has only manual skills", () => {
+    const original = [
+      "Core prompt",
+      "The following skills provide specialized instructions for specific tasks.",
+      "Use the read tool to load a skill's file when the task matches its description.",
+      "<available_skills>",
+      "  <skill><name>manual-only</name></skill>",
+      "</available_skills>",
+      "Current working directory: /workspace",
+    ].join("\n");
+
+    const prompt = restoreSkillsForFullCodePrompt(original, [skills[1]!]);
+
+    expect(prompt).not.toContain("<available_skills>");
+    expect(prompt).not.toContain("manual-only");
+  });
+
+  it("normalizes any generated loader line in a preserved catalog", () => {
+    const catalog = (loader: string) => [
+      "Core prompt",
+      "The following skills provide specialized instructions for specific tasks.",
+      loader,
+      "<available_skills>",
+      "  <skill><name>release-risk</name></skill>",
+      "</available_skills>",
+    ].join("\n");
+    const fabricLoader = "Use `pi.read` inside `fabric_exec` to load a skill's file when the task matches its description.";
+
+    const managed = restoreSkillsForFullCodePrompt(catalog(fabricLoader), [], true, null);
+    expect(managed).toContain("<name>release-risk</name>");
+    expect(managed).not.toMatch(/load a skill's file/);
+
+    const hosted = restoreSkillsForFullCodePrompt(
+      catalog("Use bash to load a skill's file when the task matches its description."), [], true, "mcp.files.read",
+    );
+    expect(hosted).toContain("Use `mcp.files.read` inside `fabric_exec`");
+    expect(hosted).not.toContain("Use bash");
+
+    const native = restoreSkillsForFullCodePrompt(
+      catalog("Load a skill's file when the task matches its description."), [], false,
+    );
+    expect(native).toContain("Use the read tool to load a skill's file");
+    expect(occurrences(native, "load a skill's file")).toBe(1);
+  });
+
+  it("rewrites only whole generated loader lines and leaves one", () => {
+    // The earlier prefix pattern rewrote this sentence; a whole-line match must not.
+    const custom = "Use care and then try to load a skill's file when the task matches its description.";
+    const original = [
+      "Core prompt",
+      "The following skills provide specialized instructions for specific tasks.",
+      custom,
+      "Use the read tool to load a skill's file when the task matches its description.",
+      "Use `mcp.files.read` inside `fabric_exec` to load a skill's file when the task matches its description.",
+      "<available_skills>",
+      "  <skill><name>release-risk</name></skill>",
+      "</available_skills>",
+    ].join("\n");
+
+    const managed = restoreSkillsForFullCodePrompt(original, [], true, null);
+    expect(managed).toContain(custom);
+    expect(occurrences(managed, "load a skill's file")).toBe(1);
+
+    const fabric = restoreSkillsForFullCodePrompt(original, [], true);
+    expect(fabric).toContain(custom);
+    expect(occurrences(fabric, "Use `pi.read` inside `fabric_exec`")).toBe(1);
+    expect(occurrences(fabric, "load a skill's file")).toBe(2);
+    expect(fabric).toContain("<name>release-risk</name>");
+  });
+
+  it("replaces a loader line padded with spaces and tabs without duplicating it", () => {
+    const prologue = [
+      "Core prompt",
+      "The following skills provide specialized instructions for specific tasks.",
+    ];
+    const list = [
+      "<available_skills>",
+      "  <skill><name>release-risk</name></skill>",
+      "</available_skills>",
+    ];
+    const original = [
+      ...prologue,
+      " \tUse the read tool to load a skill's file when the task matches its description.\t ",
+      ...list,
+    ].join("\n");
+
+    expect(restoreSkillsForFullCodePrompt(original, [])).toBe([
+      ...prologue,
+      "Use `pi.read` inside `fabric_exec` to load a skill's file when the task matches its description.",
+      ...list,
+    ].join("\n"));
+  });
+
+  it("normalizes CRLF loader lines and ignores a prose mention of the list tag", () => {
+    const original = [
+      "Core prompt",
+      "The following skills provide specialized instructions for specific tasks.",
+      "Skills are listed in <available_skills> below.",
+      "Use the read tool to load a skill's file when the task matches its description.",
+      "Use bash to load a skill's file when the task matches its description.",
+      "<available_skills>",
+      "  <skill><name>release-risk</name></skill>",
+      "</available_skills>",
+    ].join("\r\n");
+
+    const managed = restoreSkillsForFullCodePrompt(original, [], true, null);
+    expect(occurrences(managed, "load a skill's file")).toBe(0);
+    expect(managed).toContain("Skills are listed in <available_skills> below.\r\n");
+
+    const fabric = restoreSkillsForFullCodePrompt(original, [], true);
+    expect(occurrences(fabric, "load a skill's file")).toBe(1);
+    expect(fabric).toContain("tasks.\r\nUse `pi.read` inside `fabric_exec` to load a skill's file when the task matches its description.\r\n");
+    expect(fabric).toContain("<name>release-risk</name>");
+  });
+
+  it("leaves the skill list alone when the opening tag is inline or follows the heading", () => {
+    const description = "Use bash to load a skill's file when the task matches its description.";
+    for (const eol of ["\n", "\r\n"]) {
+      const inline = [
+        "Core prompt",
+        "The following skills provide specialized instructions for specific tasks.",
+        "Use the read tool to load a skill's file when the task matches its description.",
+        `<available_skills><skill><name>matrix</name><description>`,
+        description,
+        "</description></skill></available_skills>",
+      ].join(eol);
+      const managed = restoreSkillsForFullCodePrompt(inline, [], true, null);
+      expect(managed).toContain(`${eol}${description}${eol}`);
+      expect(occurrences(managed, "load a skill's file")).toBe(1);
+
+      const abutting = `Core prompt${eol}The following skills provide specialized instructions for specific tasks.<available_skills>${eol}  <skill><name>matrix</name></skill>${eol}</available_skills>`;
+      const fabric = restoreSkillsForFullCodePrompt(abutting, [], true);
+      expect(fabric).toContain(`tasks.${eol}Use \`pi.read\` inside \`fabric_exec\` to load a skill's file when the task matches its description.${eol}<available_skills>`);
+    }
+  });
+
+  it("does not take a prose mention of the tag for the list opener", () => {
+    const loader = "Use the read tool to load a skill's file when the task matches its description.";
+    for (const eol of ["\n", "\r\n"]) {
+      for (const mention of [" <available_skills> is the catalog tag.", `${eol}<available_skills> is the catalog tag.`, `${eol}<available_skills> <example> is the catalog tag.`]) {
+        const prompt = [
+          `Core prompt${eol}The following skills provide specialized instructions for specific tasks.${mention}`,
+          loader,
+          "<available_skills>",
+          "  <skill><name>matrix</name></skill>",
+          "</available_skills>",
+        ].join(eol);
+        const removed = restoreSkillsForFullCodePrompt(prompt, [], true, null);
+        expect(removed).not.toContain(loader);
+        expect(removed).toContain("is the catalog tag.");
+        const replaced = restoreSkillsForFullCodePrompt(prompt, [], true);
+        expect(occurrences(replaced, "load a skill's file")).toBe(1);
+        expect(replaced).toContain("Use `pi.read` inside `fabric_exec`");
+      }
+    }
+  });
+
   it("appends the catalog when a custom prompt has no working-directory marker", () => {
     const prompt = restoreSkillsForFullCodePrompt("Custom prompt", skills);
 
