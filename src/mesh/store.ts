@@ -134,6 +134,7 @@ const DEFAULT_MAX_STATE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_STATE_TOMBSTONES = 10_000;
 const EVENT_READ_PAGE_BYTES = 4 * 1024 * 1024;
 const EVENT_READ_CHUNK_BYTES = 64 * 1024;
+const EVENT_SEEK_PROBE_BYTES = 16 * 1024;
 const CURSOR_OFFSET_BASE = 2 ** 32;
 export const MESH_MAX_PENDING_SCHEDULES = 1_000;
 export const MESH_MAX_SCHEDULE_AHEAD_MS = 366 * 24 * 60 * 60 * 1_000;
@@ -705,7 +706,10 @@ export class MeshStore {
     return this.#encodeCursor(generation, completeOffset);
   }
 
-  tail(cursor: number, limit = 100): MeshTailResult {
+  /** Resume by sequence when compaction invalidates the byte cursor; omit options for legacy replay. */
+  tail(cursor: number, limit = 100, options?: { afterSequence?: number }): MeshTailResult {
+    const candidate = options?.afterSequence;
+    const after = typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate >= 0 ? candidate : undefined;
     const boundedLimit = Math.max(1, Math.min(Math.floor(limit), this.maxReadEvents));
     const generation = this.#readGeneration();
     const decoded = this.#decodeCursor(cursor);
@@ -714,11 +718,14 @@ export class MeshStore {
       descriptor = fs.openSync(this.#eventsPath, "r");
       const size = fs.fstatSync(descriptor).size;
       let position = decoded.generation === generation ? Math.min(decoded.offset, size) : 0;
+      // The file can shrink before the writer publishes its new generation.
+      if (after !== undefined && decoded.offset > size) position = 0;
       if (position > 0) {
         const previousByte = Buffer.allocUnsafe(1);
         fs.readSync(descriptor, previousByte, 0, 1, position - 1);
         if (previousByte[0] !== 0x0a) position = 0;
       }
+      if (after !== undefined && position === 0) position = this.#seekEventsAfter(descriptor, size, after);
       if (position >= size) {
         return { events: [], nextOffset: this.#encodeCursor(generation, position) };
       }
@@ -739,7 +746,7 @@ export class MeshStore {
         if (line) {
           try {
             const event = JSON.parse(line) as MeshEvent;
-            if (typeof event.sequence === "number") events.push(event);
+            if (typeof event.sequence === "number" && (after === undefined || event.sequence > after)) events.push(event);
           } catch { /* skip malformed mesh log line */ }
         }
         if (events.length >= boundedLimit) break;
@@ -857,6 +864,102 @@ export class MeshStore {
       throw error;
     } finally {
       if (descriptor !== undefined) fs.closeSync(descriptor);
+    }
+  }
+
+  /**
+   * Finds a line boundary from which a forward scan still yields every event
+   * with `sequence > after`. Sequences are strictly increasing in file order:
+   * `#appendLocked` seeds each one from the persisted counter and the last
+   * logged line under the mesh lock, and compaction keeps a suffix of whole
+   * lines. Search back from the tail in growing steps, then narrow the range
+   * with a binary search. A positive probe at or below `after` proves the
+   * prefix through that line can be skipped. An undecodable probe cannot
+   * prove this, so it never advances the scan start.
+   */
+  #seekEventsAfter(descriptor: number, size: number, after: number): number {
+    if (after <= 0 || size <= EVENT_READ_CHUNK_BYTES) return 0;
+    let low = 0;
+    let high = size;
+    for (let step = EVENT_SEEK_PROBE_BYTES; high - low > EVENT_READ_CHUNK_BYTES; step *= 2) {
+      const position = high - step;
+      if (position <= low) break;
+      const probe = this.#probeEventSequence(descriptor, position, high);
+      if (probe !== undefined && probe.sequence <= after) {
+        low = probe.lineEnd;
+        break;
+      }
+      high = position;
+    }
+    while (high - low > EVENT_READ_CHUNK_BYTES) {
+      const middle = low + Math.floor((high - low) / 2);
+      const probe = this.#probeEventSequence(descriptor, middle, high);
+      if (probe !== undefined && probe.sequence <= after) low = probe.lineEnd;
+      else high = middle;
+    }
+    return low;
+  }
+
+  /**
+   * Returns the first decodable event line that starts at or after `position`
+   * and ends before `end`, with the offset just past its newline. Reads begin
+   * with a small window and grow only while a line stays unterminated, capped
+   * so one probe never reads more than a boundary search plus one event.
+   */
+  #probeEventSequence(
+    descriptor: number,
+    position: number,
+    end: number,
+  ): { lineEnd: number; sequence: number } | undefined {
+    const cap = Math.min(end - position, 2 * (this.maxEventBytes + 1) + EVENT_SEEK_PROBE_BYTES);
+    if (cap <= 0) return undefined;
+    let buffer = Buffer.allocUnsafe(Math.min(cap, EVENT_SEEK_PROBE_BYTES));
+    let loaded = 0;
+    const load = (): boolean => {
+      if (loaded >= cap) return false;
+      if (loaded >= buffer.length) {
+        const grown = Buffer.allocUnsafe(Math.min(cap, buffer.length * 2));
+        buffer.copy(grown, 0, 0, loaded);
+        buffer = grown;
+      }
+      const bytesRead = fs.readSync(descriptor, buffer, loaded, buffer.length - loaded, position + loaded);
+      if (bytesRead <= 0) return false;
+      loaded += bytesRead;
+      return true;
+    };
+    let lineStart = position === 0 ? 0 : -1;
+    let cursor = 0;
+    for (;;) {
+      const view = buffer.subarray(0, loaded);
+      if (lineStart < 0) {
+        const boundary = view.indexOf(0x0a, cursor);
+        if (boundary < 0) {
+          cursor = loaded;
+          if (!load()) return undefined;
+          continue;
+        }
+        lineStart = boundary + 1;
+        cursor = lineStart;
+      }
+      const newline = view.indexOf(0x0a, cursor);
+      if (newline < 0) {
+        cursor = loaded;
+        if (!load()) return undefined;
+        continue;
+      }
+      const length = newline - lineStart;
+      if (length > 0 && length <= this.maxEventBytes) {
+        const decoded = view.subarray(lineStart, newline).toString("utf8");
+        const line = decoded.endsWith(String.fromCharCode(13)) ? decoded.slice(0, -1) : decoded;
+        try {
+          const event = JSON.parse(line) as { sequence?: unknown };
+          if (typeof event.sequence === "number" && Number.isSafeInteger(event.sequence)) {
+            return { lineEnd: position + newline + 1, sequence: event.sequence };
+          }
+        } catch { /* skip malformed mesh log line */ }
+      }
+      lineStart = newline + 1;
+      cursor = lineStart;
     }
   }
 

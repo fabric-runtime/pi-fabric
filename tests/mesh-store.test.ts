@@ -59,6 +59,43 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
+describe("sequence-aware tail recovery", () => {
+  it.each([false, true])("resumes after compaction (mid-log: %s)", async (midLog) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "tail-generation-"));
+    roots.push(root);
+    const store = new MeshStore(root, 1024, 100, { maxEventLogBytes: 6000, retainedEventLogBytes: 5500 });
+    const publish = () => store.publish({ topic: "test", from: identity, text: "x".repeat(300) });
+    for (let i = 0; i < 6; i++) await publish();
+    const page = store.tail(0, midLog ? 4 : 100);
+    const afterSequence = page.events.at(-1)!.sequence;
+    const expected = midLog ? [5, 6] : [];
+    for (let i = 0; i < 40 && !fs.existsSync(path.join(root, "generation")); i++) {
+      expected.push((await publish()).sequence);
+    }
+    expect(fs.existsSync(path.join(root, "generation"))).toBe(true);
+    expected.push((await publish()).sequence);
+    expect(store.tail(page.nextOffset, 100, { afterSequence }).events.map((event) => event.sequence)).toEqual(expected);
+    expect(store.tail(page.nextOffset, 100).events.some((event) => event.sequence <= afterSequence)).toBe(true);
+  });
+
+  it("finds the next event beyond a full read page of retained events", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "tail-large-generation-"));
+    roots.push(root);
+    const mib = 1024 * 1024;
+    const store = new MeshStore(root, mib + 1024, 100, {
+      maxEventLogBytes: 8 * mib,
+      retainedEventLogBytes: 7 * mib,
+    });
+    for (let i = 0; i < 7; i++) {
+      await store.publish({ topic: "test", from: identity, text: "x".repeat(mib) });
+    }
+    const cursor = store.latestOffset();
+    const fresh = await store.publish({ topic: "test", from: identity, text: "x".repeat(mib) });
+    expect(fs.existsSync(path.join(root, "generation"))).toBe(true);
+    expect(store.tail(cursor, 1, { afterSequence: 7 }).events.map(event => event.sequence)).toEqual([fresh.sequence]);
+  });
+});
+
 describe("MeshStore", () => {
   it("publishes durable ordered events and reads from a cursor", async () => {
     const store = createStore();
