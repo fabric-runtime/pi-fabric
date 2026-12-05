@@ -478,6 +478,37 @@ describe("MeshStore", () => {
     expect(store.read().map((event) => event.text)).toEqual(["one", "two"]);
   });
 
+  it("writes compact state that a fresh store can read", async () => {
+    const store = createStore();
+    const { key } = await store.put({ key: "state/a", value: { ready: true }, identity });
+    const state = fs.readFileSync(path.join(store.root, "state.json"), "utf8");
+    expect(state.split("\n"), "state.json should fit on one line").toHaveLength(1);
+    expect(new MeshStore(store.root, 64 * 1024, 100).get(key)?.value).toEqual({ ready: true });
+  });
+
+  it("retains only the newest 1,000 deleted-key revisions by default", async () => {
+    const store = createStore();
+    // Seed a snapshot just over the new limit. Its next write should prune it.
+    const tombstoneOrder = Array.from({ length: 1_001 }, (_, index) => `state/deleted-${index}`);
+    const statePath = path.join(store.root, "state.json");
+    fs.writeFileSync(statePath, JSON.stringify({
+      format: 1,
+      revisionFormat: 2,
+      highWater: 1_001,
+      entries: {},
+      versions: Object.fromEntries(tombstoneOrder.map((key, index) => [key, index + 1])),
+      tombstoneOrder,
+    }));
+    await store.put({ key: "state/new", value: true, identity });
+
+    const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    expect(state.tombstoneOrder).toHaveLength(1_000);
+    expect(state.tombstoneOrder).toEqual(tombstoneOrder.slice(1));
+    expect(state.versions["state/deleted-0"]).toBeUndefined();
+    const recreated = await store.put({ key: "state/deleted-0", value: true, identity });
+    expect(recreated.version).toBe(1_003);
+  });
+
   it("caps deleted-key version tombstones", async () => {
     const meshRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-mesh-state-"));
     roots.push(meshRoot);

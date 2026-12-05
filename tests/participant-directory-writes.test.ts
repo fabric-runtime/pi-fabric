@@ -95,7 +95,7 @@ describe("ParticipantDirectory writes", () => {
     now += 1;
     directory.scheduleRefresh();
     await settle();
-    expect([...keys()]).toEqual(expect.arrayContaining(["sessions/*", "topology/hosts/*", "topology/participants/*"]));
+    expect(keys()).toEqual(new Set(["sessions/*", "topology/hosts/*"]));
     expect((only("topology/hosts/").value as { expiresAt: number }).expiresAt).toBe(before + 1_000);
   });
 
