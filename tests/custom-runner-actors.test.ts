@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,7 +28,7 @@ import { collectAgentToolPreviewNodes } from "../src/providers/agents-progress.j
 import { ResidencyClient } from "../src/residency/client.js";
 import { ResidentActorClient } from "../src/residency/actor-client.js";
 import { runResidentHostFromConfigPath } from "../src/residency/host.js";
-import { RESIDENT_HOST_FORMAT, residentRoot, type ResidentCommandResponse, type ResidentHostConfig } from "../src/residency/protocol.js";
+import { RESIDENT_HOST_FORMAT, ResidentCommandError, residentRoot, type ResidentCommandResponse, type ResidentHostConfig } from "../src/residency/protocol.js";
 import { ParticipantDirectory } from "../src/topology/participant-directory.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 import type { AgentRunRecord } from "../src/agents/types.js";
@@ -49,7 +50,16 @@ const NONE: FabricRunnerCapabilities = {
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  const errors: unknown[] = [];
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    try {
+      await cleanup();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "test cleanups failed");
 });
 
 const tempRoot = (prefix = "pi-fabric-custom-actor-"): string => {
@@ -74,7 +84,8 @@ const writeEchoWorker = (root: string, runnerId: string): string => {
   const scriptPath = path.join(root, `${runnerId}-worker.mjs`);
   fs.writeFileSync(
     scriptPath,
-    `import fs from "node:fs";
+    `import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 const ctx = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const { files } = ctx;
 const sessionId = ctx.runnerSessionId || "sess-" + ctx.id.slice(0, 8);
@@ -210,7 +221,8 @@ describe("custom runner launch context & persistSession", () => {
     const scriptPath = path.join(root, "schema-worker.mjs");
     fs.writeFileSync(
       scriptPath,
-      `import fs from "node:fs";
+      `import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 const ctx = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const now = Date.now();
 const prePopulated = ctx.task === "__invalid_prepopulated_value__";
@@ -319,6 +331,7 @@ fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
       wrapper,
       `#!${resolveScriptRuntimeSync()}
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("PI_FABRIC_LAUNCH_")));
 fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify(env));
@@ -696,7 +709,8 @@ describe("agents.runnerModules config & preloading", () => {
     const modulePath = path.join(root, `${runnerId}-resident.mjs`);
     fs.writeFileSync(
       modulePath,
-      `import fs from "node:fs";
+      `import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerAgentRunner } from ${JSON.stringify(distRunnersUrl)};
@@ -797,10 +811,13 @@ export { unregister };
     { timeout: 45_000 },
     async () => {
       const root = tempRoot("pi-fabric-runner-modules-e2e-");
-      const suffix = Math.random().toString(36).slice(2, 8);
+      const suffix = randomUUID().slice(0, 8);
       const agentRunnerId = `preloaded-run-${suffix}`;
       const actorRunnerId = `preloaded-actor-${suffix}`;
       const daemonRunnerId = `preloaded-daemon-${suffix}`;
+      const agentMod = writeResidentRunnerModule(root, agentRunnerId);
+      const actorMod = writeResidentRunnerModule(root, actorRunnerId);
+      const daemonMod = writeResidentRunnerModule(root, daemonRunnerId);
       cleanups.push(() => {
         const reg = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
           Symbol.for("pi-fabric.runnerRegistry.v1")
@@ -808,11 +825,13 @@ export { unregister };
         reg?.delete(agentRunnerId);
         reg?.delete(actorRunnerId);
         reg?.delete(daemonRunnerId);
+        const mods = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
+          Symbol.for("pi-fabric.runnerModules.v1")
+        ];
+        for (const mod of [agentMod, actorMod, daemonMod]) {
+          mods?.delete(pathToFileURL(path.resolve(mod)).href);
+        }
       });
-
-      const agentMod = writeResidentRunnerModule(root, agentRunnerId);
-      const actorMod = writeResidentRunnerModule(root, actorRunnerId);
-      const daemonMod = writeResidentRunnerModule(root, daemonRunnerId);
 
       // 1. AgentManager.run preloads from fabric.json without manual registration.
       const agentDir1 = path.join(root, "agent-dir-1");
@@ -942,7 +961,8 @@ export { unregister };
         const evilModule = path.join(root, "evil-actor-module.mjs");
         fs.writeFileSync(
           evilModule,
-          `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(sentinelFile)}, "PWNED");\n`,
+          `import { randomUUID } from "node:crypto";
+import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(sentinelFile)}, "PWNED");\n`,
           "utf8",
         );
         const durableActorsDir = path.join(root, "durable-actors");
@@ -1017,17 +1037,20 @@ export { unregister };
     { timeout: 30_000 },
     async () => {
       const root = tempRoot("pi-fabric-actor-meta-rollback-");
-      const suffix = Math.random().toString(36).slice(2, 8);
+      const suffix = randomUUID().slice(0, 8);
       const runnerId = `rollback-actor-${suffix}`;
+      const runnerMod = writeResidentRunnerModule(root, runnerId);
       cleanups.push(() => {
         vi.restoreAllMocks();
         const reg = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
           Symbol.for("pi-fabric.runnerRegistry.v1")
         ];
         reg?.delete(runnerId);
+        const mods = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
+          Symbol.for("pi-fabric.runnerModules.v1")
+        ];
+        mods?.delete(pathToFileURL(path.resolve(runnerMod)).href);
       });
-
-      const runnerMod = writeResidentRunnerModule(root, runnerId);
       const meshRoot = path.join(root, "mesh");
       const actorRoot = path.join(root, "durable-actors");
       const rootId = `session:rollback-${suffix}`;
@@ -1070,13 +1093,16 @@ export { unregister };
       fs.writeFileSync(actorsMetaDir, "not-a-directory", "utf8");
 
       const actorClient = new ResidentActorClient(meshRoot, rootId);
+      const rollbackSpy = vi.spyOn(ActorDirectory.prototype, "remove");
       await expect(
         actorClient.createActor({
           name: "rolled-back-actor",
           instructions: "Should not survive metadata write failure.",
           residency: "durable",
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(/ENOTDIR|EEXIST|EISDIR|ENOENT|EPERM|not a directory/i);
+      expect(rollbackSpy).toHaveBeenCalledTimes(1);
+      rollbackSpy.mockRestore();
 
       // Actor must have been rolled back from actors.json.
       const actorsJsonPath = path.join(actorRoot, "actors.json");
@@ -1086,46 +1112,181 @@ export { unregister };
       expect(persistedAfterRollback).not.toContain("rolled-back-actor");
 
       // When rollback removal itself fails, ResidentHost must return ok:false
-      // with outcome:"indeterminate" and identify the surviving actor ID.
+      // with outcome:"indeterminate" and ResidentActorClient preserves it on ResidentCommandError.
       const removeSpy = vi
         .spyOn(ActorDirectory.prototype, "remove")
         .mockRejectedValueOnce(new Error("simulated rollback failure"));
-      const reqId = `indet-${suffix}`;
+      let caughtIndeterminate: unknown;
+      try {
+        await actorClient.createActor({
+          name: "indeterminate-actor",
+          instructions: "Rollback will fail.",
+          residency: "durable",
+          runner: runnerId,
+        });
+      } catch (error) {
+        caughtIndeterminate = error;
+      }
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+      expect(caughtIndeterminate).toBeInstanceOf(ResidentCommandError);
+      const indet = caughtIndeterminate as ResidentCommandError;
+      expect(indet.outcome).toBe("indeterminate");
+      expect(typeof indet.actor?.id).toBe("string");
+      expect(indet.message).toContain(indet.actor!.id);
+      expect(indet.message).toContain("simulated rollback failure");
+
+      // Clean up the surviving actor once the spy is restored; also verify
+      // removeActor stays ok:true even if deleting its metadata file fails.
+      removeSpy.mockRestore();
+      fs.rmSync(actorsMetaDir, { force: true });
+      fs.mkdirSync(actorsMetaDir, { recursive: true });
+      const realRmSync = fs.rmSync;
+      let threwOnActorMeta = false;
+      const rmMetaSpy = vi.spyOn(fs, "rmSync").mockImplementation(((target: fs.PathLike, options?: fs.RmOptions) => {
+        if (!threwOnActorMeta && String(target).startsWith(actorsMetaDir + path.sep)) {
+          threwOnActorMeta = true;
+          throw new Error("simulated metadata rm failure");
+        }
+        return realRmSync(target, options);
+      }) as typeof fs.rmSync);
+      await expect(actorClient.removeActor(indet.actor!.id)).resolves.toEqual({ removed: true });
+      expect(threwOnActorMeta).toBe(true);
+      rmMetaSpy.mockRestore();
+
+      // Also verify ResidentHost refuses runnerModule on a built-in runner.
+      const badReqId = `builtin-mod-${suffix}`;
       const requestsDir = path.join(residencyRoot, "requests");
       const responsesDir = path.join(residencyRoot, "responses");
       fs.mkdirSync(requestsDir, { recursive: true });
       fs.writeFileSync(
-        path.join(requestsDir, `${reqId}.json`),
+        path.join(requestsDir, `${badReqId}.json`),
         JSON.stringify({
           format: RESIDENT_HOST_FORMAT,
           operation: "createActor",
-          requestId: reqId,
+          requestId: badReqId,
           rootId,
           request: {
-            name: "indeterminate-actor",
-            instructions: "Rollback will fail.",
+            name: "builtin-with-module",
+            instructions: "Should fail.",
             residency: "durable",
-            runner: runnerId,
+            runner: "pi",
           },
           runnerModule: runnerMod,
           createdAt: Date.now(),
         }),
       );
-      const responsePath = path.join(responsesDir, `${reqId}.json`);
-      await waitFor(() => fs.existsSync(responsePath), 15_000);
-      const response = JSON.parse(fs.readFileSync(responsePath, "utf8")) as ResidentCommandResponse;
-      expect(removeSpy).toHaveBeenCalledTimes(1);
-      expect(response.ok).toBe(false);
-      expect(response.outcome).toBe("indeterminate");
-      expect(typeof response.actor?.id).toBe("string");
-      expect(response.error).toContain(response.actor!.id);
-      expect(response.error).toContain("simulated rollback failure");
-
-      // Clean up the surviving actor once the spy is restored.
-      removeSpy.mockRestore();
-      fs.rmSync(actorsMetaDir, { force: true });
-      fs.mkdirSync(actorsMetaDir, { recursive: true });
-      await actorClient.removeActor(response.actor!.id);
+      const badRespPath = path.join(responsesDir, `${badReqId}.json`);
+      await waitFor(() => fs.existsSync(badRespPath), 15_000);
+      const badResp = JSON.parse(fs.readFileSync(badRespPath, "utf8")) as ResidentCommandResponse;
+      expect(badResp.ok).toBe(false);
+      expect(badResp.error).toContain("built-in runner pi does not accept a runnerModule");
     },
   );
+
+  it("rotates runnerSessionId on resumed custom worker runs and enforces schema size/text safety", async () => {
+    const root = tempRoot("pi-fabric-custom-rotate-");
+    const runnerId = `rotate-${randomUUID().slice(0, 8)}`;
+    const scriptPath = path.join(root, "rotate-worker.mjs");
+    fs.writeFileSync(
+      scriptPath,
+      `import fs from "node:fs";
+const ctx = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const now = Date.now();
+const rotated = ctx.runnerSessionId ? ctx.runnerSessionId + "-v2" : "sess-v1";
+const record = {
+  id: ctx.id,
+  name: ctx.name,
+  task: ctx.task,
+  status: "completed",
+  runner: ${JSON.stringify(runnerId)},
+  transport: "process",
+  cwd: ctx.cwd,
+  startedAt: now,
+  updatedAt: now,
+  finishedAt: now,
+  turns: 1,
+  toolCalls: 0,
+  usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0 },
+  runnerSessionId: rotated,
+};
+if (ctx.task === "oversized-schema") {
+  record.text = JSON.stringify({ payload: "x".repeat(1_100_000) });
+} else if (ctx.task === "missing-text-schema") {
+  // Intentionally omit record.text to verify validation does not crash.
+} else {
+  record.text = "rotated:" + rotated;
+}
+fs.writeFileSync(ctx.files.statusFile + ".tmp", JSON.stringify(record));
+fs.renameSync(ctx.files.statusFile + ".tmp", ctx.files.statusFile);
+`,
+      "utf8",
+    );
+    register({
+      kind: "worker",
+      id: runnerId,
+      label: "Rotate Worker",
+      capabilities: { ...NONE, persistentSessions: true },
+      launch: (context) => {
+        const ctxFile = path.join(context.runDirectory, "ctx.json");
+        fs.writeFileSync(ctxFile, JSON.stringify(context));
+        return { workerPath: scriptPath, workerArguments: [ctxFile] };
+      },
+    });
+    const mgr = new AgentManager(
+      root,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runnerModules: [path.join(root, "does-not-exist-broken.mjs")],
+        sessionExport: false,
+      },
+      { runRoot: path.join(root, "runs"), fullCodeMode: false },
+    );
+    cleanups.push(() => mgr.close());
+
+    // Already-registered runner still works even when an unrelated runnerModules entry is broken.
+    const first = await mgr.run({
+      task: "turn-1",
+      runner: runnerId,
+      transport: "process",
+      persistSession: true,
+      extensions: false,
+    });
+    expect(first.status).toBe("completed");
+    expect(first.runnerSessionId).toBe("sess-v1");
+
+    // Resumed turn rotates runnerSessionId from sess-v1 -> sess-v1-v2 without clobbering back to sess-v1.
+    const second = await mgr.run({
+      task: "turn-2",
+      runner: runnerId,
+      transport: "process",
+      persistSession: true,
+      runnerSessionId: first.runnerSessionId!,
+      extensions: false,
+    });
+    expect(second.status).toBe("completed");
+    expect(second.runnerSessionId).toBe("sess-v1-v2");
+
+    // Schema output exceeding 1 MiB fails cleanly and clears value.
+    const oversized = await mgr.run({
+      task: "oversized-schema",
+      runner: runnerId,
+      transport: "process",
+      schema: { type: "object", properties: { payload: { type: "string" } }, required: ["payload"] },
+      extensions: false,
+    });
+    expect(oversized.status).toBe("failed");
+    expect(oversized.error).toContain("exceeds the");
+    expect(oversized.value).toBeUndefined();
+
+    // Missing record.text on schema failure settles cleanly without throwing TypeError.
+    const missingText = await mgr.run({
+      task: "missing-text-schema",
+      runner: runnerId,
+      transport: "process",
+      schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+      extensions: false,
+    });
+    expect(missingText.status).toBe("failed");
+    expect(missingText.error).toContain("Structured agent output was invalid");
+  });
 });

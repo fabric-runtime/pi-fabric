@@ -51,8 +51,8 @@ export interface MeshEvent {
  * size limit) throw the original error instead.
  */
 export class MeshAppendUnconfirmedError extends Error {
-  constructor(readonly cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause));
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
     this.name = "MeshAppendUnconfirmedError";
   }
 }
@@ -744,49 +744,94 @@ export class MeshStore {
     const candidate = options?.afterSequence;
     const after = typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate >= 0 ? candidate : undefined;
     const boundedLimit = Math.max(1, Math.min(Math.floor(limit), this.maxReadEvents));
-    const generation = this.#readGeneration();
     const decoded = this.#decodeCursor(cursor);
+    let generation = this.#readGeneration();
     let descriptor: number | undefined;
     try {
-      descriptor = fs.openSync(this.#eventsPath, "r");
+      // Seqlock retry: re-read generation after openSync so a concurrent
+      // compaction rename cannot pair a pre-compaction generation with a new file.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        descriptor = fs.openSync(this.#eventsPath, "r");
+        const afterOpen = this.#readGeneration();
+        if (afterOpen === generation) break;
+        generation = afterOpen;
+        fs.closeSync(descriptor);
+        descriptor = undefined;
+      }
+      if (descriptor === undefined) descriptor = fs.openSync(this.#eventsPath, "r");
       const size = fs.fstatSync(descriptor).size;
       let position = decoded.generation === generation ? Math.min(decoded.offset, size) : 0;
       // The file can shrink before the writer publishes its new generation.
-      if (after !== undefined && decoded.offset > size) position = 0;
+      if (decoded.offset > size) position = 0;
       if (position > 0) {
         const previousByte = Buffer.allocUnsafe(1);
         fs.readSync(descriptor, previousByte, 0, 1, position - 1);
         if (previousByte[0] !== 0x0a) position = 0;
       }
+      let usedDecodedOffset = after !== undefined && position > 0;
       if (after !== undefined && position === 0) position = this.#seekEventsAfter(descriptor, size, after);
       if (position >= size) {
         return { events: [], nextOffset: this.#encodeCursor(generation, position) };
       }
-      const chunkBytes = Math.min(
-        size - position,
-        Math.max(this.maxEventBytes + 1, EVENT_READ_PAGE_BYTES),
-      );
-      const buffer = Buffer.allocUnsafe(chunkBytes);
-      const bytesRead = fs.readSync(descriptor, buffer, 0, chunkBytes, position);
+      const maxPageBytes = Math.max(this.maxEventBytes + 1, EVENT_READ_PAGE_BYTES);
       const events: MeshEvent[] = [];
-      let lineStart = 0;
-      let consumed = 0;
-      for (let index = 0; index < bytesRead; index++) {
-        if (buffer[index] !== 0x0a) continue;
-        const line = buffer.subarray(lineStart, index).toString("utf8").trim();
-        lineStart = index + 1;
-        consumed = lineStart;
-        if (line) {
-          try {
-            const event = JSON.parse(line) as MeshEvent;
-            if (typeof event.sequence === "number" && (after === undefined || event.sequence > after)) events.push(event);
-          } catch { /* skip malformed mesh log line */ }
+      let checkedGap = false;
+      while (position < size && events.length < boundedLimit) {
+        const chunkBytes = Math.min(size - position, maxPageBytes);
+        const buffer = Buffer.allocUnsafe(chunkBytes);
+        const bytesRead = fs.readSync(descriptor, buffer, 0, chunkBytes, position);
+        if (bytesRead <= 0) break;
+        let lineStart = 0;
+        let consumed = 0;
+        let restartFrom: number | undefined;
+        for (let index = 0; index < bytesRead; index++) {
+          if (buffer[index] !== 0x0a) continue;
+          const line = buffer.subarray(lineStart, index).toString("utf8").trim();
+          lineStart = index + 1;
+          consumed = lineStart;
+          if (line) {
+            try {
+              const event = JSON.parse(line) as MeshEvent;
+              if (typeof event.sequence === "number") {
+                // If compaction replaced events.jsonl and crashed before bumping
+                // generation while the old byte offset stayed within the new file,
+                // the first event at position jumps past after + 1; re-seek once.
+                if (usedDecodedOffset && !checkedGap && after !== undefined) {
+                  checkedGap = true;
+                  if (event.sequence > after + 1) {
+                    const sought = this.#seekEventsAfter(descriptor, size, after);
+                    if (sought < position) {
+                      restartFrom = sought;
+                      break;
+                    }
+                  }
+                }
+                if (after === undefined || event.sequence > after) events.push(event);
+              }
+            } catch { /* skip malformed mesh log line */ }
+          }
+          if (events.length >= boundedLimit) break;
         }
-        if (events.length >= boundedLimit) break;
+        if (restartFrom !== undefined) {
+          position = restartFrom;
+          usedDecodedOffset = false;
+          events.length = 0;
+          continue;
+        }
+        if (consumed > 0) {
+          position += consumed;
+        } else if (after !== undefined && bytesRead >= maxPageBytes) {
+          // A single corrupted/oversized line spanning an entire page has no
+          // newline; advance past this chunk so sequence-mode tail cannot stall.
+          position += bytesRead;
+        } else {
+          break;
+        }
+        if (after === undefined || events.length > 0) break;
       }
       return {
         events: events.map((event) => jsonClone(event)),
-        nextOffset: this.#encodeCursor(generation, position + consumed),
+        nextOffset: this.#encodeCursor(generation, position),
       };
     } catch (error) {
       if (errorCode(error) === "ENOENT") {
@@ -911,24 +956,30 @@ export class MeshStore {
    * prove this, so it never advances the scan start.
    */
   #seekEventsAfter(descriptor: number, size: number, after: number): number {
-    if (after <= 0 || size <= EVENT_READ_CHUNK_BYTES) return 0;
+    if (!(after > 0) || !Number.isFinite(after) || size <= EVENT_READ_CHUNK_BYTES) return 0;
     let low = 0;
     let high = size;
     for (let step = EVENT_SEEK_PROBE_BYTES; high - low > EVENT_READ_CHUNK_BYTES; step *= 2) {
       const position = high - step;
       if (position <= low) break;
-      const probe = this.#probeEventSequence(descriptor, position, high);
-      if (probe !== undefined && probe.sequence <= after) {
-        low = probe.lineEnd;
-        break;
+      const probe = this.#probeEventSequence(descriptor, position, size);
+      if (probe !== undefined) {
+        if (probe.sequence <= after) {
+          low = probe.lineEnd;
+          break;
+        }
+        high = position;
       }
-      high = position;
     }
     while (high - low > EVENT_READ_CHUNK_BYTES) {
       const middle = low + Math.floor((high - low) / 2);
-      const probe = this.#probeEventSequence(descriptor, middle, high);
-      if (probe !== undefined && probe.sequence <= after) low = probe.lineEnd;
-      else high = middle;
+      const probe = this.#probeEventSequence(descriptor, middle, size);
+      if (probe !== undefined && probe.sequence <= after) {
+        low = probe.lineEnd;
+        if (low >= high) break;
+      } else {
+        high = middle;
+      }
     }
     return low;
   }

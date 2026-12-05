@@ -223,6 +223,54 @@ describe("inactive session payload paging", () => {
     expect(getter).not.toHaveBeenCalled();
   });
 
+  it("does not rmSync an already-unlinked POSIX directory on close and falls back cleanly on ENOTEMPTY", async () => {
+    if (process.platform === "win32") return;
+    const rmSpy = vi.spyOn(fs, "rmSync");
+    try {
+      const manager = SessionManager.inMemory();
+      const id = manager.appendMessage(message(large));
+      manager.appendCompaction("summary", null, 10000);
+      await pageSessionHistory(manager);
+      const archive = __historyPagingTest.archives().at(-1)!;
+      const dir = archive.directory;
+      expect(fs.existsSync(dir)).toBe(false);
+      rmSpy.mockClear();
+      __historyPagingTest.closeAllArchives();
+      expect(rmSpy.mock.calls.some((call) => String(call[0]) === dir)).toBe(false);
+
+      // Overwriting a paged property releases its archive lease immediately.
+      const manager2 = SessionManager.inMemory();
+      const id2 = manager2.appendMessage(message(large));
+      manager2.appendCompaction("summary", null, 10000);
+      await pageSessionHistory(manager2);
+      const archive2 = __historyPagingTest.archives().at(-1)!;
+      const cached = Object.getOwnPropertyDescriptor(manager2.getEntry(id2)!, "message")!.value as { content: string };
+      cached.content = "replaced";
+      expect(archive2.closed).toBe(true);
+
+      // Simulate NFS silly-rename leaving the directory non-empty during constructor rmdirSync.
+      const rmdirSpy = vi.spyOn(fs, "rmdirSync").mockImplementationOnce(() => {
+        const err = new Error("ENOTEMPTY") as NodeJS.ErrnoException;
+        err.code = "ENOTEMPTY";
+        throw err;
+      });
+      try {
+        const manager3 = SessionManager.inMemory();
+        const id3 = manager3.appendMessage(message(large));
+        manager3.appendCompaction("summary", null, 10000);
+        await pageSessionHistory(manager3);
+        const archive3 = __historyPagingTest.archives().at(-1)!;
+        const dir3 = archive3.directory;
+        expect(fs.existsSync(dir3)).toBe(true);
+        const cached3 = Object.getOwnPropertyDescriptor(manager3.getEntry(id3)!, "message")!.value as { content: string };
+        expect(cached3.content).toBe(large);
+        __historyPagingTest.closeAllArchives();
+        expect(fs.existsSync(dir3)).toBe(false);
+        expect(id).toBeTruthy();
+      } finally { rmdirSpy.mockRestore(); }
+    } finally { rmSpy.mockRestore(); }
+  });
+
   it("aborts cooperatively without losing any history", async () => {
     const manager = SessionManager.inMemory();
     for (let i = 0; i < 96; i++) manager.appendMessage(message(`${i}: ${large}`));

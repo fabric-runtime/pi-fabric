@@ -43,7 +43,7 @@ const setup = (
     manager, actors, main, participants, withControl ? { request } : undefined,
     (binding) => binding,
   );
-  return { router, request, actors };
+  return { router, request, actors, participants };
 };
 
 describe("remote one-shot agent routing", () => {
@@ -165,6 +165,31 @@ describe("routing to a live root whose lease lapsed", () => {
     vi.mocked(actors.steerRemote).mockResolvedValue({ queued: true, messageId: "relayed", routed: "mesh" });
     await router.routeMessage("main", "done", undefined, "followUp", undefined, { triggerTurn });
     expect(actors.steerRemote).toHaveBeenCalledWith("session:main", "done", "followUp", undefined, { triggerTurn });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("checks capabilities on the resolved canonical endpoint rather than a legacy shadow", async () => {
+    const { ownerIncarnation: _incarnation, ...legacy } = root({ ...peer, controlProtocol: "legacy", capabilities: ["steer", "followUp"] });
+    const quiescingCanonical = root({ ...peer, stale: true, capabilities: [] });
+    const { router, request } = setup(legacy, true, [quiescingCanonical]);
+    await expect(router.routeMessage("session:peer", "hello", undefined, "steer"))
+      .rejects.toThrow("does not support steer");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("fails fast instead of synthesizing an unfenced endpoint when Main cleanly stopped", async () => {
+    const { router, request, participants } = setup(undefined);
+    (participants as { departed?: () => unknown[] }).departed = () => [{
+      id: "session:main",
+      name: "main",
+      kind: "root",
+      status: "stopped",
+      startedAt: 1,
+      departedAt: 2,
+      lastSeenAt: 2,
+    }];
+    await expect(router.routeMessage("main", "late", undefined, "followUp"))
+      .rejects.toThrow("Fabric Main participant session:main has stopped");
     expect(request).not.toHaveBeenCalled();
   });
 });

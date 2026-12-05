@@ -180,6 +180,28 @@ export interface ResidentCommandResponse {
   completedAt: number;
 }
 
+/** Error thrown by residency clients while preserving indeterminate outcomes and surviving actor/handle metadata. */
+export class ResidentCommandError extends Error {
+  readonly outcome?: FabricRunOutcome;
+  readonly actor?: FabricActorInfo;
+  readonly handle?: AgentHandleInfo;
+
+  constructor(
+    message: string,
+    details: {
+      outcome?: FabricRunOutcome | undefined;
+      actor?: FabricActorInfo | undefined;
+      handle?: AgentHandleInfo | undefined;
+    } = {},
+  ) {
+    super(message);
+    this.name = "ResidentCommandError";
+    if (details.outcome !== undefined) this.outcome = details.outcome;
+    if (details.actor !== undefined) this.actor = details.actor;
+    if (details.handle !== undefined) this.handle = details.handle;
+  }
+}
+
 export interface ResidentAgentMetadata {
   format: typeof RESIDENT_HOST_FORMAT;
   rootId: string;

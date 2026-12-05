@@ -3,11 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "../core/atomic-write.js";
 import type { FabricActorInfo, FabricActorRequest } from "../actors/types.js";
-import { BUILT_IN_RUNNER_IDS, requireAgentRunner } from "../agents/runner-registry.js";
-import { loadRunnerModules } from "../agents/runner-modules.js";
+import { BUILT_IN_RUNNER_IDS, getAgentRunner, requireAgentRunner } from "../agents/runner-registry.js";
+import {
+  isValidRunnerModuleSpecifier,
+  loadRunnerModules,
+  MAX_RUNNER_MODULE_ENTRIES,
+} from "../agents/runner-modules.js";
 import {
   abandonResidentRequest,
   RESIDENT_HOST_FORMAT,
+  ResidentCommandError,
   residentRoot,
   sleepUnlessAborted,
   type ResidentCommand,
@@ -56,14 +61,33 @@ export class ResidentActorClient {
   }
 
   async createActor(request: FabricActorRequest, signal?: AbortSignal): Promise<FabricActorInfo> {
-    const hostConfig = readJson<{ agents?: { runner?: unknown; runnerModules?: unknown } }>(this.#configPath);
-    const configuredModules = Array.isArray(hostConfig?.agents?.runnerModules)
-      ? hostConfig.agents.runnerModules.filter((entry): entry is string => typeof entry === "string")
-      : undefined;
-    if (configuredModules?.length) await loadRunnerModules(configuredModules);
+    const rawConfig = readJson<{
+      format?: unknown;
+      rootId?: unknown;
+      agents?: { runner?: unknown; runnerModules?: unknown };
+    }>(this.#configPath);
+    const hostConfig =
+      rawConfig?.format === RESIDENT_HOST_FORMAT && rawConfig.rootId === this.#rootId
+        ? rawConfig
+        : undefined;
     const configuredRunner =
       typeof hostConfig?.agents?.runner === "string" ? hostConfig.agents.runner : undefined;
     const runner = request.runner ?? this.#defaultRunner ?? configuredRunner;
+    if (runner && !BUILT_IN_RUNNER_IDS.has(runner) && !getAgentRunner(runner)) {
+      const rawModules = hostConfig?.agents?.runnerModules;
+      if (
+        Array.isArray(rawModules) &&
+        rawModules.length > 0 &&
+        rawModules.length <= MAX_RUNNER_MODULE_ENTRIES &&
+        rawModules.every((entry) => isValidRunnerModuleSpecifier(entry))
+      ) {
+        try {
+          await loadRunnerModules(rawModules);
+        } catch (error) {
+          if (!getAgentRunner(runner)) throw error;
+        }
+      }
+    }
     const runnerModule =
       runner && !BUILT_IN_RUNNER_IDS.has(runner) ? requireAgentRunner(runner).residentModule : undefined;
     if (runner && !BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
@@ -109,7 +133,13 @@ export class ResidentActorClient {
         const response = readJson<ResidentCommandResponse>(responsePath);
         if (response?.format === RESIDENT_HOST_FORMAT && response.requestId === command.requestId) {
           fs.rmSync(responsePath, { force: true });
-          if (!response.ok) throw new Error(response.error ?? "Resident host rejected actor request");
+          if (!response.ok) {
+            throw new ResidentCommandError(response.error ?? "Resident host rejected actor request", {
+              outcome: response.outcome,
+              actor: response.actor,
+              handle: response.handle,
+            });
+          }
           return response;
         }
         const owner = readJson<{ pid?: number }>(this.#ownerPath);

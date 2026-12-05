@@ -1372,6 +1372,12 @@ export class FabricRuntimeState {
     // launchWrapper guard must see the wrapper a reload adds or removes.
     const residencyAgents = this.#residency?.options.config.agents;
     if (residencyAgents) {
+      residencyAgents.runner = this.#config.agents.runner;
+      if (this.#config.agents.runnerModules) {
+        residencyAgents.runnerModules = [...this.#config.agents.runnerModules];
+      } else {
+        delete residencyAgents.runnerModules;
+      }
       if (this.#config.agents.launchWrapper) residencyAgents.launchWrapper = [...this.#config.agents.launchWrapper];
       else delete residencyAgents.launchWrapper;
     }

@@ -150,6 +150,28 @@ describe("ParticipantDirectory writes", () => {
     await vi.waitFor(() => expect(mesh.get(key)).toBeUndefined());
   });
 
+  it("renews the lease when a legacy session write fails and refreshes root updatedAt from host lease", async () => {
+    const { mesh, directory, puts, only } = setup(1_000);
+    let now = 1_800_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await directory.refresh();
+    const initialUpdatedAt = directory.list({ scope: "project", kinds: ["root"] })[0]!.updatedAt;
+    const before = only("topology/hosts/").version;
+    const put = MeshStore.prototype.put.bind(mesh);
+    puts.mockImplementation(async (input) => {
+      if (input.key.startsWith("sessions/")) {
+        throw new Error("Timed out waiting for the Fabric mesh lock");
+      }
+      return put(input);
+    });
+    now += 2_000;
+    await expect(directory.refresh()).rejects.toThrow("Timed out waiting for the Fabric mesh lock");
+    expect(only("topology/hosts/").version).toBeGreaterThan(before);
+    // Live root updatedAt stays fresh via host lease even when unchanged participant record was skipped.
+    expect(directory.list({ scope: "project", kinds: ["root"] })[0]!.updatedAt).toBe(now);
+    expect(directory.list({ scope: "project", kinds: ["root"] })[0]!.updatedAt).toBeGreaterThan(initialUpdatedAt);
+  });
+
   it("lists legacy actor states only under live legacy roots", async () => {
     const { mesh, directory } = setup(60_000);
     await mesh.put({ key: "actors/other-session/actor-1", value: { id: "actor-1", name: "a", runner: "pi", status: "idle" }, identity });

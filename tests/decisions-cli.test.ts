@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runDecisionsCli } from "../src/cli/decisions.js";
 import { MeshStore } from "../src/mesh/store.js";
 import { DecisionStore } from "../src/decisions/store.js";
@@ -141,6 +141,9 @@ describe("pi-fabric decisions CLI attribution labels", () => {
     const { root, store } = await fixture();
     const question = await store.raise({ kind: "question", title: "Ship it?", input: "confirm" });
     for (const [argv, diagnostic] of [
+      [["answer", "--root", root, question.id, "--option", "yes", "--answered-by", ""], "--answered-by must match"],
+      [["answer", "--root", root, question.id, "--option", "yes", "--answered-by", "-leading-dash"], "--answered-by must match"],
+      [["answer", "--root", root, question.id, "--option", "yes", "--answered-by", "a".repeat(129)], "--answered-by must match"],
       [["answer", "--root", root, question.id, "--option", "yes", "--answered-by", "operator name"], "--answered-by must match"],
       [["answer", "--root", root, question.id, "--option", "yes", "--answered-by", "x\nforged"], "--answered-by must match"],
       [["answer", "--root", root, question.id, "--option", "yes", "--answerer", "operator"], "--answerer must be person or agent"],
@@ -158,5 +161,29 @@ describe("pi-fabric decisions CLI attribution labels", () => {
       expect(result.stderr).toContain(diagnostic);
     }
     expect((await store.get(question.id))?.status).toBe("open");
+  });
+
+  it("refuses --answerer agent after a root-held decision escalates to user", async () => {
+    const { root, store } = await fixture();
+    const now = Date.now();
+    const dateSpy = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const escalating = await store.raise({
+        kind: "question",
+        title: "Escalate me?",
+        input: "confirm",
+        holder: "root",
+        onExpire: "escalate",
+        escalation: { hopTimeoutMs: 1_000, chain: ["root", "user"] },
+        deadline: now + 50,
+      });
+      dateSpy.mockReturnValue(now + 100);
+      const denied = await run(["answer", "--root", root, escalating.id, "--option", "yes", "--answerer", "agent"]);
+      expect(denied.code).toBe(1);
+      expect(denied.stderr).toContain("held by the user; an agent cannot answer it");
+      expect((await store.get(escalating.id))?.holder).toBe("user");
+    } finally {
+      dateSpy.mockRestore();
+    }
   });
 });

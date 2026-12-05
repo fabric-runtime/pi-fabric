@@ -14,7 +14,7 @@ export class AgentMessageRouter {
     readonly actorManager: Pick<ActorManager, "identity" | "status" | "validateDirectMessage" | "tell" | "ask" | "stop" | "steerRemote" | "resolveBinding">,
     readonly mainAgent: Pick<FabricMainAgentTarget, "matches" | "local" | "id" | "deliverAgent">,
     readonly participants: Pick<FabricParticipantSource, "get" | "scheduleRefresh"> &
-      Partial<Pick<FabricParticipantSource, "list">>,
+      Partial<Pick<FabricParticipantSource, "list" | "departed">>,
     readonly control: Pick<FabricControlPlane, "request"> | undefined,
     readonly resolvePiRunBinding: (binding: FabricActorRunBinding, runner: FabricAgentRunner, context: FabricInvocationContext) => FabricActorRunBinding,
   ) {}
@@ -59,6 +59,11 @@ export class AgentMessageRouter {
     const stale = this.#staleControlRecord(id);
     if (stale) return { ...stale, local: false };
     if (live) return live;
+    const stopped = this.participants.departed?.()
+      .some((participant) => participant.id === id && participant.status === "stopped");
+    if (stopped) {
+      throw new Error(`Fabric Main participant ${id} has stopped`);
+    }
     return {
       format: 1, id, kind: "root", rootId: id, ownerHostId: id, ownerIdentityId: id,
       name: "Main", status: "running", runner: "pi", transport: "host",
@@ -139,14 +144,14 @@ export class AgentMessageRouter {
     // managed by the caller's Main and runs belonging to another peer's lineage.
     const remote = this.participants.get(id);
     if ((remote?.kind === "root" || remote?.kind === "agent") && !remote.local) {
-      if (!remote.capabilities.includes(kind)) {
-        throw new Error(`Fabric participant ${remote.id} does not support ${kind}`);
-      }
       // A root read through its session record alone still drains control when
       // its canonical record only lapsed; a true legacy root takes the relay.
       const endpoint = remote.kind === "root" && remote.controlProtocol !== "v1"
         ? this.#staleControlRecord(remote.id) ?? remote
         : remote;
+      if (!endpoint.capabilities.includes(kind)) {
+        throw new Error(`Fabric participant ${endpoint.id} does not support ${kind}`);
+      }
       if (endpoint.kind === "root" && (!this.control || endpoint.controlProtocol !== "v1")) {
         return this.#relay(endpoint.id, message, kind, data, options.triggerTurn);
       }

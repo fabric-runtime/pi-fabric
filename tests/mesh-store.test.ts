@@ -1027,4 +1027,33 @@ describe("MeshStore read seek", () => {
     expect(nothingNew, `nothing-new read ${nothingNew} of ${size} bytes`).toBeLessThan(budget);
     expect(middle, `middle read ${middle} of ${size} bytes`).toBeLessThan(budget);
   });
+
+  it("seeks accurately over multi-megabyte events and advances tail across >4 MiB of seen lines", () => {
+    const maxEventBytes = 2 * 1024 * 1024;
+    const store = createSeekStore(maxEventBytes);
+    const file = path.join(store.root, "events.jsonl");
+    const lines: string[] = [];
+    for (let seq = 1; seq <= 6; seq++) {
+      lines.push(eventLine(seq, {}, 1_500_000));
+    }
+    fs.writeFileSync(file, lines.join("\n") + "\n");
+
+    const fromRead = store.read({ after: 5, limit: 10 });
+    expect(fromRead.map((event) => event.sequence)).toEqual([6]);
+
+    // tail with afterSequence resumes directly at event 6 in one call even when
+    // preceded by >4 MiB of older large events.
+    const fromTail = store.tail(0, 10, { afterSequence: 5 });
+    expect(fromTail.events.map((event) => event.sequence)).toEqual([6]);
+
+    // Simulate compaction replacing events.jsonl without bumping generation while
+    // the old byte offset remains within the new file at a newline boundary.
+    const compacted = lines.slice(2).join("\n") + "\n"; // seqs 3..6
+    const offsetAtSeq5 = lines[2]!.length + 1 + lines[3]!.length + 1;
+    fs.writeFileSync(file, compacted);
+    const page1 = store.tail(offsetAtSeq5, 10, { afterSequence: 2 });
+    expect(page1.events.map((event) => event.sequence)).toEqual([3, 4]);
+    const page2 = store.tail(page1.nextOffset, 10, { afterSequence: 4 });
+    expect(page2.events.map((event) => event.sequence)).toEqual([5, 6]);
+  });
 });

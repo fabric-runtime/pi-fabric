@@ -271,6 +271,43 @@ describe("full code skill prompt", () => {
     }
   });
 
+  it("ignores prose </available_skills>, quoted headings in project_context, and deduplicates same-line loaders", () => {
+    const withProseClose = [
+      "Core prompt",
+      "The following skills provide specialized instructions for specific tasks.",
+      "Skills appear inside <available_skills>...</available_skills> below.",
+      "Use the read tool to load a skill's file when the task matches its description.",
+      "<available_skills>",
+      "  <skill><name>release-risk</name></skill>",
+      "</available_skills>",
+    ].join("\n");
+    const preserved = restoreSkillsForFullCodePrompt(withProseClose, [], true);
+    expect(preserved).toContain("Use `pi.read` inside `fabric_exec`");
+    expect(preserved).not.toContain("Use the read tool to load a skill");
+    expect(preserved).toContain("<name>release-risk</name>");
+
+    const replaced = restoreSkillsForFullCodePrompt(withProseClose, skills, true);
+    expect(occurrences(replaced, "</available_skills>")).toBe(1);
+    expect(replaced).toContain("<name>release-risk</name>");
+
+    const withQuotedHeading = [
+      "<project_context>",
+      'Docs quote: "The following skills provide specialized instructions for specific tasks."',
+      "</project_context>",
+      "<skills>",
+      "The following skills provide specialized instructions for specific tasks. Use the read tool to load a skill's file when the task matches its description.",
+      "<available_skills>",
+      "  <skill><name>release-risk</name></skill>",
+      "</available_skills>",
+      "</skills>",
+    ].join("\n");
+    const scoped = restoreSkillsForFullCodePrompt(withQuotedHeading, [], true);
+    expect(scoped.indexOf("Use `pi.read`")).toBeGreaterThan(scoped.indexOf("</project_context>"));
+    expect(scoped).not.toContain("Use the read tool to load a skill");
+    expect(occurrences(scoped, "load a skill's file")).toBe(1);
+    expect(scoped).toContain('Docs quote: "The following skills provide specialized instructions for specific tasks."');
+  });
+
   it("appends the catalog when a custom prompt has no working-directory marker", () => {
     const prompt = restoreSkillsForFullCodePrompt("Custom prompt", skills);
 

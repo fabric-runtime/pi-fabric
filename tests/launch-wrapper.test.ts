@@ -262,9 +262,11 @@ fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
       unregister();
     }
 
-    // Stale inherited PI_FABRIC_LAUNCH_RUNNER must not leak when wrapper.runner is unset.
+    // Stale inherited PI_FABRIC_LAUNCH_RUNNER (in any casing) must not leak when wrapper.runner is unset.
     const prevRunner = process.env.PI_FABRIC_LAUNCH_RUNNER;
+    const prevLower = process.env.pi_fabric_launch_runner;
     process.env.PI_FABRIC_LAUNCH_RUNNER = "stale-ancestor-runner";
+    process.env.pi_fabric_launch_runner = "stale-lower-runner";
     const noopScript = path.join(root, "noop.mjs");
     fs.writeFileSync(noopScript, "process.exit(0);\n", "utf8");
     try {
@@ -283,9 +285,12 @@ fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
       }
       const seen = JSON.parse(fs.readFileSync(record, "utf8")) as { env: Record<string, string> };
       expect(seen.env.PI_FABRIC_LAUNCH_RUNNER).toBeUndefined();
+      expect(seen.env.pi_fabric_launch_runner).toBeUndefined();
     } finally {
       if (prevRunner === undefined) delete process.env.PI_FABRIC_LAUNCH_RUNNER;
       else process.env.PI_FABRIC_LAUNCH_RUNNER = prevRunner;
+      if (prevLower === undefined) delete process.env.pi_fabric_launch_runner;
+      else process.env.pi_fabric_launch_runner = prevLower;
     }
   });
 

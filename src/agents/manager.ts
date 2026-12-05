@@ -922,8 +922,18 @@ export class AgentManager {
   }
 
   /** Preload any custom runner modules configured in `agents.runnerModules`. */
-  async ensureRunnerModules(): Promise<void> {
-    await loadRunnerModules(this.config.runnerModules);
+  async ensureRunnerModules(runner?: string): Promise<void> {
+    if (runner !== undefined && (BUILT_IN_RUNNER_IDS.has(runner) || getAgentRunner(runner))) {
+      return;
+    }
+    try {
+      await loadRunnerModules(this.config.runnerModules);
+    } catch (error) {
+      // If another module in runnerModules registered the requested runner,
+      // let this run proceed despite an unrelated broken module.
+      if (runner !== undefined && getAgentRunner(runner)) return;
+      throw error;
+    }
   }
 
   /** Resolve once at the caller boundary, before launch or resident/trajectory handoff. */
@@ -1113,7 +1123,7 @@ export class AgentManager {
       throw new Error(`Fabric agent depth limit reached (${this.config.maxDepth})`);
     }
     if (this.config.runnerModules?.length) {
-      await this.ensureRunnerModules();
+      await this.ensureRunnerModules(request.runner ?? this.config.runner);
       if (this.#closing) throw new Error("Fabric agent manager is closing");
     }
     request = this.applyRecursiveDefault(request);
@@ -2480,9 +2490,13 @@ export class AgentManager {
     if (managed.settled && !managed.hosted && managed.unpersistedResult) {
       return managed.unpersistedResult;
     }
-    return managed.settled
+    const record = managed.settled
       ? readRecord(managed.statusFile) ?? managed.latestRecord
       : managed.latestRecord ?? readRecord(managed.statusFile);
+    if (record && !managed.settled && terminalStatuses.has(record.status)) {
+      this.#validateCustomWorkerResult(managed, record);
+    }
+    return record;
   }
 
   status(id: string): AgentRunRecord | AgentHandleInfo {
@@ -3152,7 +3166,7 @@ export class AgentManager {
         }
       }
       if (managed.recursive) this.#nestedAgents(managed);
-      if (record?.runnerSessionId && !managed.runnerSessionId) {
+      if (typeof record?.runnerSessionId === "string" && record.runnerSessionId.length > 0) {
         managed.runnerSessionId = record.runnerSessionId;
       }
       if (record && terminalStatuses.has(record.status)) {
@@ -3321,9 +3335,23 @@ export class AgentManager {
     ) {
       return;
     }
+    const MAX_STRUCTURED_BYTES = 1024 * 1024;
+    if (typeof result.text !== "string") result.text = "";
     const beforeStatus = result.status;
     const hadValue = result.value !== undefined;
-    validateAgentResult(result, managed.schema);
+    try {
+      validateAgentResult(result, managed.schema);
+      if (result.status === "completed" && result.value !== undefined) {
+        const serialized = JSON.stringify(result.value);
+        if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") > MAX_STRUCTURED_BYTES) {
+          result.status = "failed";
+          result.error = `Structured agent output was invalid: structured value exceeds the ${MAX_STRUCTURED_BYTES}-byte limit`;
+        }
+      }
+    } catch (error) {
+      result.status = "failed";
+      result.error = `Structured agent output was invalid: ${error instanceof Error ? error.message : String(error)}`;
+    }
     if (result.status !== beforeStatus) delete result.value;
     if (result.status !== beforeStatus || (!hadValue && result.value !== undefined)) {
       try {
@@ -3826,7 +3854,9 @@ export class AgentManager {
         : {}),
       ...(managed.capabilityDigest ? { capabilityDigest: managed.capabilityDigest } : {}),
       ...(managed.recursive ? { recursive: true } : {}),
-      ...(managed.runnerSessionId ? { runnerSessionId: managed.runnerSessionId } : {}),
+      ...(managed.latestRecord?.runnerSessionId ?? managed.runnerSessionId
+        ? { runnerSessionId: managed.latestRecord?.runnerSessionId ?? managed.runnerSessionId }
+        : {}),
       ...(managed.transport.sessionId ? { sessionId: managed.transport.sessionId } : {}),
       ...(managed.transport.attachCommand
         ? { attachCommand: managed.transport.attachCommand }
@@ -3890,7 +3920,9 @@ export class AgentManager {
         : {}),
       ...(managed.capabilityDigest ? { capabilityDigest: managed.capabilityDigest } : {}),
       ...(managed.recursive ? { recursive: true } : {}),
-      ...(managed.runnerSessionId ? { runnerSessionId: managed.runnerSessionId } : {}),
+      ...(record.runnerSessionId ?? managed.runnerSessionId
+        ? { runnerSessionId: record.runnerSessionId ?? managed.runnerSessionId }
+        : {}),
       ...(managed.transport.sessionId ? { sessionId: managed.transport.sessionId } : {}),
       ...(managed.transport.attachCommand
         ? { attachCommand: managed.transport.attachCommand }

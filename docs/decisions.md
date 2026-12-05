@@ -74,7 +74,7 @@ Python uses the same calls, for example `await decisions.raise(title="Deploy?", 
 
 | Holder | `decisions.answer` from a program | `/fabric decisions`, `pi-fabric decisions` |
 | --- | --- | --- |
-| `user` | refused | allowed |
+| `user` | refused | allowed (CLI refuses `--answerer agent`) |
 | `root` | a root session participant (`mesh.self().kind === "main"`) | allowed |
 | `supervisor:<participantId>` | that participant only | allowed |
 

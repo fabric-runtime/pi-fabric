@@ -24,7 +24,14 @@ import {
 import { ActorDirectory } from "../actors/directory.js";
 import type { FabricActorInfo } from "../actors/types.js";
 import { AgentManager } from "../agents/manager.js";
-import { loadRunnerModule, loadRunnerModules } from "../agents/runner-modules.js";
+import { BUILT_IN_RUNNER_IDS, getAgentRunner } from "../agents/runner-registry.js";
+import {
+  canonicalRunnerModuleUrl,
+  isValidRunnerModuleSpecifier,
+  loadRunnerModule,
+  loadRunnerModules,
+  MAX_RUNNER_MODULE_ENTRIES,
+} from "../agents/runner-modules.js";
 import { cancelOrphanedChildQuestions, routeChildQuestion } from "../decisions/host.js";
 import { DecisionStore } from "../decisions/store.js";
 import { launchScope } from "../scope.js";
@@ -131,6 +138,18 @@ const validateResidentHostConfig = (value: unknown, configPath: string): Residen
     throw new Error("Fabric resident host config is outside its residency root");
   }
   if (!config.mesh.enabled) throw new Error("Durable residency requires the Fabric mesh");
+  const runnerModules = (config.agents as { runnerModules?: unknown }).runnerModules;
+  if (runnerModules !== undefined) {
+    if (
+      !Array.isArray(runnerModules) ||
+      runnerModules.length > MAX_RUNNER_MODULE_ENTRIES ||
+      runnerModules.some((entry) => !isValidRunnerModuleSpecifier(entry))
+    ) {
+      throw new Error(
+        `Invalid Fabric resident host agents.runnerModules: expected up to ${MAX_RUNNER_MODULE_ENTRIES} valid module specifiers`,
+      );
+    }
+  }
   return config as ResidentHostConfig;
 };
 
@@ -748,7 +767,29 @@ class ResidentHost {
         ) {
           throw new Error("Durable agents.spawn accepts only its public task and run settings");
         }
-        if (command.runnerModule) await loadRunnerModule(command.runnerModule);
+        const effectiveSpawnRunner = command.request.runner ?? this.config.agents.runner;
+        let verifiedSpawnModule: string | undefined;
+        if (command.runnerModule !== undefined) {
+          if (BUILT_IN_RUNNER_IDS.has(effectiveSpawnRunner)) {
+            throw new Error(`Fabric built-in runner ${effectiveSpawnRunner} does not accept a runnerModule`);
+          }
+          await loadRunnerModule(command.runnerModule);
+          const registered = getAgentRunner(effectiveSpawnRunner);
+          if (!registered) {
+            throw new Error(
+              `Runner module ${command.runnerModule} did not register Fabric runner ${effectiveSpawnRunner}`,
+            );
+          }
+          if (
+            registered.residentModule !== undefined &&
+            canonicalRunnerModuleUrl(registered.residentModule) !== canonicalRunnerModuleUrl(command.runnerModule)
+          ) {
+            throw new Error(
+              `Runner module ${command.runnerModule} does not match registered residentModule for ${effectiveSpawnRunner}`,
+            );
+          }
+          verifiedSpawnModule = registered.residentModule ?? command.runnerModule;
+        }
         const handle = await this.agents.spawn({ ...command.request, residency: "durable" });
         // spawn already validated the forwarded scope; record what the child received.
         const scope = launchScope(command.request.scope, command.request.inheritedScope);
@@ -770,7 +811,7 @@ class ResidentHost {
                 ? { worktreeRoot: path.relative(worktreeGitRoot, path.dirname(handle.worktree)).split(path.sep).join("/") }
                 : {}),
           } : {}),
-          ...(command.runnerModule ? { runnerModule: command.runnerModule } : {}),
+          ...(verifiedSpawnModule ? { runnerModule: verifiedSpawnModule } : {}),
           ...(scope ? { scope } : {}),
           createdAt: Date.now(),
           updatedAt: Date.now(),
@@ -807,19 +848,36 @@ class ResidentHost {
         if (command.request.residency !== "durable") {
           throw new Error("Resident host createActor only supports durable residency");
         }
-        if (command.runnerModule) await loadRunnerModule(command.runnerModule);
+        const effectiveActorRunner = command.request.runner ?? this.config.agents.runner;
+        let verifiedActorModule: string | undefined;
+        if (command.runnerModule !== undefined) {
+          if (BUILT_IN_RUNNER_IDS.has(effectiveActorRunner)) {
+            throw new Error(`Fabric built-in runner ${effectiveActorRunner} does not accept a runnerModule`);
+          }
+          await loadRunnerModule(command.runnerModule);
+          const registered = getAgentRunner(effectiveActorRunner);
+          if (
+            !registered?.residentModule ||
+            canonicalRunnerModuleUrl(registered.residentModule) !== canonicalRunnerModuleUrl(command.runnerModule)
+          ) {
+            throw new Error(
+              `Runner module ${command.runnerModule} does not match registered residentModule for ${effectiveActorRunner}`,
+            );
+          }
+          verifiedActorModule = registered.residentModule;
+        }
         // This handler already runs inside the authoritative durable host.
         // Keep the new actor locally owned; ceding it here created a needless
         // self-transfer window that blocked the next recruitment request.
         const actor = await this.actors.create(command.request, { asRegistryOwner: true });
         let indeterminateError: string | undefined;
-        if (command.runnerModule) {
+        if (verifiedActorModule) {
           try {
             atomicWrite(path.join(this.#actorsPath, actorModuleFilename(actor.id)), {
               format: RESIDENT_HOST_FORMAT,
               rootId: this.config.rootId,
               actorId: actor.id,
-              runnerModule: command.runnerModule,
+              runnerModule: verifiedActorModule,
             });
           } catch (writeError) {
             try {
@@ -854,7 +912,14 @@ class ResidentHost {
           throw new Error(`Resident host does not own ${command.id}`);
         }
         await this.actors.remove(command.id);
-        fs.rmSync(path.join(this.#actorsPath, actorModuleFilename(command.id)), { force: true });
+        try {
+          fs.rmSync(path.join(this.#actorsPath, actorModuleFilename(command.id)), { force: true });
+        } catch (cleanupError) {
+          // Actor removal already succeeded; keep the response ok: true and log cleanup failure.
+          process.stderr.write(
+            `[pi-fabric] resident host ${this.hostId} could not remove runner module metadata for ${command.id}: ${errorMessage(cleanupError)}\n`,
+          );
+        }
         response = {
           format: RESIDENT_HOST_FORMAT,
           requestId,
@@ -883,6 +948,7 @@ class ResidentHost {
    */
   async #preloadRecordedRunnerModules(): Promise<void> {
     const modules = new Set<string>();
+    const knownActorIds = this.#persistedActorIds();
     for (const dir of [this.#agentsPath, this.#actorsPath]) {
       let entries: string[];
       try {
@@ -891,13 +957,59 @@ class ResidentHost {
         entries = [];
       }
       for (const entry of entries) {
-        const metadata = readJson<{ rootId?: unknown; runnerModule?: unknown }>(path.join(dir, entry));
-        if (metadata?.rootId === this.config.rootId && typeof metadata.runnerModule === "string") {
+        const fullPath = path.join(dir, entry);
+        const metadata = readJson<{ rootId?: unknown; actorId?: unknown; runnerModule?: unknown }>(fullPath);
+        if (metadata?.rootId !== this.config.rootId) continue;
+        if (
+          dir === this.#actorsPath &&
+          knownActorIds !== undefined &&
+          typeof metadata.actorId === "string" &&
+          !knownActorIds.has(metadata.actorId)
+        ) {
+          // Prune stale actor metadata left behind after out-of-band removal.
+          try { fs.rmSync(fullPath, { force: true }); } catch {}
+          continue;
+        }
+        if (isValidRunnerModuleSpecifier(metadata.runnerModule)) {
           modules.add(metadata.runnerModule);
         }
       }
     }
-    for (const module of modules) await loadRunnerModule(module).catch(() => undefined);
+    const results = await Promise.allSettled([...modules].map((module) => loadRunnerModule(module)));
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") {
+        const failedModule = [...modules][index];
+        process.stderr.write(
+          `[pi-fabric] resident host ${this.hostId} failed to preload recorded runner module ${failedModule}: ${errorMessage(result.reason)}\n`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Returns actor IDs present across this host's persisted actor registries, or
+   * `undefined` if any registry file could not be read cleanly (so reconciliation
+   * never prunes metadata on a transient read error).
+   */
+  #persistedActorIds(): Set<string> | undefined {
+    const roots = new Set<string>([this.config.actorRoot]);
+    if (this.config.sessionActorRoot) roots.add(this.config.sessionActorRoot);
+    else if (this.config.mesh.actorScope !== "session") {
+      roots.add(path.join(this.config.actorRoot, this.config.sessionId));
+    }
+    const ids = new Set<string>();
+    for (const root of roots) {
+      const registryPath = path.join(root, "actors.json");
+      if (!fs.existsSync(registryPath)) continue;
+      const parsed = readJson<{ actors?: unknown }>(registryPath);
+      if (!parsed || !Array.isArray(parsed.actors)) return undefined;
+      for (const actor of parsed.actors) {
+        if (actor && typeof actor === "object" && typeof (actor as { id?: unknown }).id === "string") {
+          ids.add((actor as { id: string }).id);
+        }
+      }
+    }
+    return ids;
   }
 
   /**

@@ -190,9 +190,35 @@ export const launchWrapperValue = (value: unknown): string[] | undefined => {
 
 const MAX_RUNNER_MODULE_ENTRIES = 64;
 const MAX_RUNNER_MODULE_SPECIFIER_CHARS = 4_096;
-// Inlined copy of RUNNER_MODULE_SPECIFIER_PATTERN (src/agents/runner-modules.ts)
+// Inlined copy of isValidRunnerModuleSpecifier (src/agents/runner-modules.ts)
 // so config stays out of the runner module chunk graph.
-const RUNNER_MODULE_SPECIFIER_PATTERN = /^(?:\/|[A-Za-z]:[\\/]|file:)/;
+const ABS_RUNNER_PATH_PATTERN = /^(?:\/|[A-Za-z]:[\\/])/;
+const ABS_RUNNER_FILE_URL_PREFIX_PATTERN = /^file:\/\/(?:\/|localhost\/)/i;
+const ABS_RUNNER_FILE_URL_PATHNAME_PATTERN = /^\/(?:[A-Za-z]:\/|[^/])/;
+const isValidConfigRunnerModuleSpecifier = (value: unknown): value is string => {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > MAX_RUNNER_MODULE_SPECIFIER_CHARS ||
+    value.includes("\0")
+  ) {
+    return false;
+  }
+  if (value.startsWith("file:")) {
+    if (!ABS_RUNNER_FILE_URL_PREFIX_PATTERN.test(value)) return false;
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== "file:") return false;
+      if (parsed.hostname !== "" && parsed.hostname !== "localhost") return false;
+      if (parsed.search !== "" || parsed.hash !== "") return false;
+      return ABS_RUNNER_FILE_URL_PATHNAME_PATTERN.test(parsed.pathname);
+    } catch {
+      return false;
+    }
+  }
+  if (value.startsWith("//") || value.startsWith("\\\\")) return false;
+  return ABS_RUNNER_PATH_PATTERN.test(value);
+};
 
 /**
  * Parse `agents.runnerModules`. Absent or empty stays absent; any invalid entry
@@ -204,14 +230,7 @@ export const runnerModulesValue = (value: unknown): string[] | undefined => {
   if (
     !Array.isArray(value) ||
     value.length > MAX_RUNNER_MODULE_ENTRIES ||
-    value.some(
-      (entry) =>
-        typeof entry !== "string" ||
-        entry.length === 0 ||
-        entry.length > MAX_RUNNER_MODULE_SPECIFIER_CHARS ||
-        entry.includes("\0") ||
-        !RUNNER_MODULE_SPECIFIER_PATTERN.test(entry),
-    )
+    value.some((entry) => !isValidConfigRunnerModuleSpecifier(entry))
   ) {
     throw new Error(
       `Invalid agents.runnerModules: expected an array of up to ${MAX_RUNNER_MODULE_ENTRIES} absolute paths or file: URLs`,

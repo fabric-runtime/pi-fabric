@@ -916,6 +916,10 @@ export class FabricUiController {
 
   #pollMesh(): void {
     if (!this.state.config.mesh.enabled) return;
+    if (this.#meshSequence > 0 && this.state.mesh.latestSequence() < this.#meshSequence) {
+      this.#meshOffset = 0;
+      this.#meshSequence = 0;
+    }
     const result = this.state.mesh.tail(this.#meshOffset, this.state.config.ui.eventHistory, { afterSequence: this.#meshSequence });
     this.#meshOffset = result.nextOffset;
     if (result.events.length === 0) return;

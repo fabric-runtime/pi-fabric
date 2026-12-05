@@ -480,8 +480,11 @@ export class ParticipantDirectory implements FabricParticipantSource {
       if (options.scope === "local" && participant.ownerHostId !== this.options.hostId) continue;
       if (options.scope === "lineage" && participant.rootId !== this.options.rootId) continue;
       if (options.kinds && !options.kinds.includes(participant.kind)) continue;
+      const owner = participant.kind === "root" ? hosts.get(participant.ownerHostId) : undefined;
+      const heartbeat = owner && owner.identity.id === participant.ownerIdentityId ? owner.updatedAt : 0;
       byId.set(participant.id, {
         ...participant,
+        ...(heartbeat > participant.updatedAt ? { updatedAt: heartbeat } : {}),
         local: participant.ownerHostId === this.options.hostId,
         stale,
       });
@@ -529,7 +532,16 @@ export class ParticipantDirectory implements FabricParticipantSource {
         const entry = this.mesh.get(keyFor(HOST_PREFIX, participant.ownerHostId));
         const owner = entry && hostFromEntry(entry);
         if (owner && liveOwner(participant, new Map([[owner.id, owner]]), now)) {
-          return { ...participant, local: participant.ownerHostId === this.options.hostId, stale: false };
+          const heartbeat =
+            participant.kind === "root" && owner.identity.id === participant.ownerIdentityId
+              ? owner.updatedAt
+              : 0;
+          return {
+            ...participant,
+            ...(heartbeat > participant.updatedAt ? { updatedAt: heartbeat } : {}),
+            local: participant.ownerHostId === this.options.hostId,
+            stale: false,
+          };
         }
       }
     }
@@ -755,6 +767,12 @@ export class ParticipantDirectory implements FabricParticipantSource {
     for (const [id, record] of desired) this.#localRecords.set(id, record);
     if (!this.options.enabled) return;
 
+    // A record write that fails, for example on mesh lock contention, must not
+    // also skip the lease below: peers would read this live host as stale.
+    let recordError: unknown;
+    const isMeshLockTimeout = (error: unknown): boolean =>
+      error instanceof Error && /Timed out waiting for the Fabric mesh lock/.test(error.message);
+
     const root = [...desired.values()].find(
       (participant) => participant.kind === "root" && participant.id === this.options.rootId,
     );
@@ -786,7 +804,11 @@ export class ParticipantDirectory implements FabricParticipantSource {
       };
       const legacy = renew ? undefined : this.mesh.get(legacySessionKey);
       if (!legacy || legacy.updatedBy.id !== this.options.identity.id || !sameExceptUpdatedAt(legacy.value, value)) {
-        await this.mesh.put({ key: legacySessionKey, value, identity: this.options.identity });
+        await this.mesh
+          .put({ key: legacySessionKey, value, identity: this.options.identity })
+          .catch((error: unknown) => {
+            recordError ??= error;
+          });
       }
     }
 
@@ -812,9 +834,6 @@ export class ParticipantDirectory implements FabricParticipantSource {
           return actor ? [[actor.id, actor.ownerIdentityId] as const] : [];
         }),
     );
-    // A record write that fails, for example on mesh lock contention, must not
-    // also skip the lease below: peers would read this live host as stale.
-    let recordError: unknown;
     for (const record of desired.values()) {
       const current = existingById.get(record.id);
       // Liveness comes from the host lease written below, so a renew does not
@@ -838,6 +857,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
           continue;
         }
       }
+      let lockTimedOut = false;
       await this.mesh.put({
         key,
         value: record,
@@ -850,7 +870,9 @@ export class ParticipantDirectory implements FabricParticipantSource {
         throw error;
       }).catch((error: unknown) => {
         recordError ??= error;
+        if (isMeshLockTimeout(error)) lockTimedOut = true;
       });
+      if (lockTimedOut) break;
     }
     for (const { entry, participant } of existing) {
       if (desired.has(participant.id)) continue;

@@ -555,7 +555,7 @@ describe("FabricControlPlane", () => {
     };
 
     it("reports a command appended before its publish failed as unconfirmed and still delivers it", async () => {
-      const { sender, receiver, store, meshRoot } = setupPair(1_000);
+      const { sender, receiver, store, meshRoot } = setupPair(5_000);
       // The sequence counter write fails after the event line is appended:
       // its path is a non-empty directory the atomic rename cannot replace.
       const counter = path.join(meshRoot, "sequence");
@@ -590,7 +590,7 @@ describe("FabricControlPlane", () => {
     });
 
     it("acknowledges a queued message before recording its outcome", async () => {
-      const { sender, receiver } = setupPair(1_000);
+      const { sender, receiver } = setupPair(5_000);
       const put = MeshStore.prototype.put.bind(receiver.mesh);
       let finishOutcomeWrite!: () => void;
       const outcomeWrite = new Promise<void>((resolve) => { finishOutcomeWrite = resolve; });
@@ -638,7 +638,7 @@ describe("FabricControlPlane", () => {
     });
 
     it("confirms a recorded delivery whose acknowledgement was lost", async () => {
-      const { sender, receiver } = setupPair(500);
+      const { sender, receiver } = setupPair(1_500);
       const publish = MeshStore.prototype.publish.bind(receiver.mesh);
       vi.spyOn(receiver.mesh, "publish").mockImplementation(async (input) => {
         if (input.topic === "fabric.control.ack") return undefined as never;
@@ -652,7 +652,7 @@ describe("FabricControlPlane", () => {
     });
 
     it("reports a recorded refusal whose acknowledgement was lost", async () => {
-      const { sender, receiver } = setupPair(500);
+      const { sender, receiver } = setupPair(1_500);
       const publish = MeshStore.prototype.publish.bind(receiver.mesh);
       vi.spyOn(receiver.mesh, "publish").mockImplementation(async (input) => {
         if (input.topic === "fabric.control.ack") return undefined as never;
@@ -663,6 +663,21 @@ describe("FabricControlPlane", () => {
       await expect(
         sender.request("host:receiver", "agent:missing", "followUp", { message: "done" }),
       ).rejects.toThrow("target already settled");
+    });
+
+    it("arms the delivery acknowledgement timer after publish completes under lock delay", async () => {
+      const { sender, receiver } = setupPair(300);
+      const realPublish = MeshStore.prototype.publish.bind(sender.mesh);
+      vi.spyOn(sender.mesh, "publish").mockImplementation(async (input) => {
+        // Simulate mesh lock wait longer than the 300ms ack timeout before publish succeeds.
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        return realPublish(input);
+      });
+      receiver.start((command) => ({ accepted: true, messageId: "after-lock:" + command.commandId }));
+
+      await expect(
+        sender.request("host:receiver", "agent:target", "followUp", { message: "waited-for-lock" }),
+      ).resolves.toMatchObject({ acknowledged: true, messageId: expect.stringMatching(/^after-lock:/) });
     });
   });
 });

@@ -128,16 +128,19 @@ export class ActorMeshMonitor {
     let observed = watch ? fingerprint() : "";
     this.#timer = setInterval(() => {
       const now = Date.now();
+      let nextObserved = observed;
       if (watch) {
         const current = fingerprint();
         const changed = current !== observed;
-        observed = current;
         if (!changed && now - reconciledAt < delay) return;
+        nextObserved = current;
       }
       if (!watch || now - reconciledAt >= delay) {
         reconciledAt = now;
         this.callbacks.onReconcile?.();
       }
+      if (!this.callbacks.beforePoll()) return;
+      observed = nextObserved;
       // Native watchers can miss notifications, especially immediately after
       // registration. Check metadata at actorPollMs and reconcile at the slower cadence.
       this.schedule();
@@ -161,6 +164,11 @@ export class ActorMeshMonitor {
         try { dueAt = this.mesh.nextScheduleDueAt?.(); } catch { dueAt = undefined; }
       }
       this.#armDue(dueAt);
+      if (this.#sequence !== undefined && this.mesh.latestSequence() < this.#sequence) {
+        // Mesh root was wiped/recreated while running; replay the new log from zero.
+        this.#sequence = undefined;
+        this.#offset = 0;
+      }
       const tail = this.#sequence === undefined
         ? this.mesh.tail(this.#offset, this.config.maxReadEvents)
         : this.mesh.tail(this.#offset, this.config.maxReadEvents, { afterSequence: this.#sequence });

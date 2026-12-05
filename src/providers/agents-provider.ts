@@ -724,8 +724,10 @@ export class AgentsProvider implements FabricProvider {
       case "observe":
         return observeExisting(this.observations?.(), "participant", args, context);
       case "run": {
-        await this.manager.ensureRunnerModules?.();
         const runArgs = await this.#applyAgentFile(args, context);
+        await this.manager.ensureRunnerModules?.(
+          typeof runArgs.runner === "string" ? runArgs.runner : this.manager.config.runner,
+        );
         const handle = await this.manager.spawn(
           await this.#applyChildSkills(
             runArgs,
@@ -757,8 +759,10 @@ export class AgentsProvider implements FabricProvider {
       case "handoff":
         return this.handoff(args, context);
       case "spawn": {
-        await this.manager.ensureRunnerModules?.();
         const spawnArgs = await this.#applyAgentFile(args, context, args.residency);
+        await this.manager.ensureRunnerModules?.(
+          typeof spawnArgs.runner === "string" ? spawnArgs.runner : this.manager.config.runner,
+        );
         const request = await this.#applyChildSkills(
           spawnArgs,
           this.#applySeed(
@@ -956,8 +960,8 @@ export class AgentsProvider implements FabricProvider {
       case "unsubscribe":
         return this.lifecycle.unsubscribe(String(args.id));
       case "models": {
-        await this.manager.ensureRunnerModules?.();
         const runner = checkedRunner(args.runner, this.manager.config.runner);
+        await this.manager.ensureRunnerModules?.(runner);
         const exactKey = checkedModelKey(args.model);
         const runnerAdapter = requireAgentRunner(runner);
         const matching = <T extends { key: string }>(models: readonly T[]): T[] =>
@@ -1106,7 +1110,9 @@ export class AgentsProvider implements FabricProvider {
           : this.manager.cleanup(id, args.deleteBranch === true);
       }
       case "create": {
-        await this.manager.ensureRunnerModules?.();
+        await this.manager.ensureRunnerModules?.(
+          typeof args.runner === "string" ? args.runner : this.manager.config.runner,
+        );
         const createArgs = this.#resolvePiModelArgs(args, context);
         if (createArgs.scope === "global") {
           return this.globalActors.create(actorRequest(createArgs, context, this.manager, false));
@@ -1299,7 +1305,6 @@ export class AgentsProvider implements FabricProvider {
         return this.actorManager.setInstructions(id, instructions);
       }
       case "import": {
-        await this.manager.ensureRunnerModules?.();
         const key =
           typeof args.id === "string" && args.id.trim()
             ? args.id.trim()
@@ -1309,6 +1314,7 @@ export class AgentsProvider implements FabricProvider {
         if (!key) throw new Error("Import requires a template id or name");
         const def = this.globalActors.resolve(key);
         if (!def) throw new Error(`Unknown global actor: ${key}`);
+        await this.manager.ensureRunnerModules?.(def.runner ?? this.manager.config.runner);
         const as =
           typeof args.as === "string" && args.as.trim() ? args.as.trim() : undefined;
         const request = this.globalActors.toRequest(def, as);
@@ -1331,6 +1337,7 @@ export class AgentsProvider implements FabricProvider {
         const actor = this.actorManager.status(String(args.id));
         const overwrite = args.overwrite === true;
         const def = this.actorManager.definition(actor.id);
+        await this.manager.ensureRunnerModules?.(def.runner);
         return this.globalActors.create(def, overwrite);
       }
       case "log": {
@@ -1443,6 +1450,11 @@ export class AgentsProvider implements FabricProvider {
     if (!this.residency) return this.#residentActorClient().createActor(request);
 
     await this.residency.ensureHost();
+    // Custom durable runners must go through ResidentHost.createActor so the
+    // host imports and records their residentModule under residencyRoot/actors.
+    if (request.runner && !BUILT_IN_RUNNER_IDS.has(request.runner) && !request.requires?.length) {
+      return this.residency.createActor(request);
+    }
     let actor: FabricActorInfo;
     try {
       actor = await this.actorManager.create(request);

@@ -13,7 +13,7 @@ import {
   type FabricMeshConfig,
   type FabricRetentionConfig,
 } from "../config.js";
-import { MeshStore, type MeshEvent, type MeshIdentity } from "../mesh/store.js";
+import { MeshAppendUnconfirmedError, MeshStore, type MeshEvent, type MeshIdentity } from "../mesh/store.js";
 import type { FabricMainAgentTarget } from "../main-agent.js";
 import type { FabricParticipantResidency } from "../topology/types.js";
 import { AgentManager } from "../agents/manager.js";
@@ -404,8 +404,8 @@ export class ActorManager {
       throw new Error(`Invalid Fabric actor residency: ${String(request.residency)}`);
     }
     await validateActorValidWhile(request.validWhile);
-    await this.agents.ensureRunnerModules?.();
     const runner = request.runner ?? this.agents.config.runner;
+    await this.agents.ensureRunnerModules?.(runner);
     const runnerAdapter = requireAgentRunner(runner);
     if (runnerAdapter.kind === "hosted") {
       throw new Error(`${runnerAdapter.label} is a hosted runner; persistent actors need a worker runner`);
@@ -736,16 +736,25 @@ export class ActorManager {
       throw new Error("Fabric mesh is disabled; cannot steer a remote agent");
     }
     if (!message.trim()) throw new Error("Steering message must not be empty");
-    const event = await this.mesh.publish({
-      topic: "fabric.steer",
-      kind,
-      from: this.identity,
-      to: targetId,
-      text: message,
-      ...(data === undefined ? {} : { data }),
-      // Older receivers ignore this field and apply their default wake policy.
-      ...(typeof options.triggerTurn === "boolean" ? { triggerTurn: options.triggerTurn } : {}),
-    });
+    let event: MeshEvent;
+    try {
+      event = await this.mesh.publish({
+        topic: "fabric.steer",
+        kind,
+        from: this.identity,
+        to: targetId,
+        text: message,
+        ...(data === undefined ? {} : { data }),
+        // Older receivers ignore this field and apply their default wake policy.
+        ...(typeof options.triggerTurn === "boolean" ? { triggerTurn: options.triggerTurn } : {}),
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (error instanceof MeshAppendUnconfirmedError) {
+        throw new Error(`Delivery unconfirmed: the message to ${targetId} may have been sent: ${reason}`, { cause: error });
+      }
+      throw new Error(`Delivery failed: the message to ${targetId} was not sent: ${reason}`, { cause: error });
+    }
     return { queued: true, messageId: event.id, routed: "mesh" };
   }
 
