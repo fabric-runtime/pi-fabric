@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { getAgentRunner, isFabricRunnerId } from "../agents/runner-registry.js";
 import type { FabricCapabilityRequirement } from "../components/types.js";
 import { writeJsonAtomic } from "../core/atomic-write.js";
 import type { FabricAgentTransport } from "../config.js";
@@ -306,7 +307,12 @@ export class GlobalActorRegistry {
       throw new Error(`Invalid global actor residency: ${String(def.residency)}`);
     }
     const runner = def.runner ?? "pi-durable";
-    if (runner !== "pi" && runner !== "pi-durable" && runner !== "claude") {
+    const runnerAdapter = typeof runner === "string" ? getAgentRunner(runner) : undefined;
+    if (
+      !runnerAdapter ||
+      runnerAdapter.kind === "hosted" ||
+      !runnerAdapter.capabilities.persistentSessions
+    ) {
       throw new Error(`Invalid global actor runner: ${String(def.runner)}`);
     }
     if (def.kernel !== undefined && def.kernel !== "inherit" && def.kernel !== "typescript" && def.kernel !== "python") {
@@ -424,7 +430,7 @@ export class GlobalActorRegistry {
       (delivery === "steer" || delivery === "followUp") && record.triggerTurn === true;
     const coalesce = record.coalesce !== false;
     const residency = record.residency === "durable" ? "durable" : "session";
-    const runner = record.runner === "claude" || record.runner === "pi-durable" ? record.runner : "pi";
+    const runner = isFabricRunnerId(record.runner) && record.runner !== "veda" ? record.runner : "pi";
     if (record.kernel !== undefined && record.kernel !== "inherit" && record.kernel !== "typescript" && record.kernel !== "python") return false;
     if (record.kernel && record.kernel !== "inherit" && ((runner !== "pi" && runner !== "pi-durable") || record.extensions === false)) return false;
     const thinking: FabricThinking | undefined = isFabricThinking(record.thinking)

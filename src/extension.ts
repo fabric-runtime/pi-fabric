@@ -901,6 +901,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     state.thinking.invalidate();
     programRunContext = context;
     await state.bootstrap(context);
+    await preloadConfiguredRunnerModules(context);
     // A Fabric child narrows its level into the parent's inherited bounds.
     if (process.env[FABRIC_THINKING_BOUNDS_ENV] !== undefined && state.bootstrapped) {
       try {
@@ -1592,13 +1593,25 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     else console.warn(`[pi-fabric] ${notice}`);
   });
 
+  const preloadConfiguredRunnerModules = async (context: ExtensionContext): Promise<void> => {
+    const runnerModules = state.bootstrapped ? state.config.agents.runnerModules : undefined;
+    if (!runnerModules?.length) return;
+    const { loadRunnerModules } = await import("./agents/runner-modules.js");
+    await loadRunnerModules(runnerModules).catch((error: unknown) => {
+      const message = `Failed to load configured agents.runnerModules: ${error instanceof Error ? error.message : String(error)}`;
+      console.warn(`[pi-fabric] ${message}`);
+      if (context.hasUI) context.ui.notify(message, "warning");
+    });
+  };
+
   // A configured custom runner is kept even before its extension registers it
   // (load order), so launches fail closed. Say so before the first turn instead
   // of at the first agents.run. Registrations live on a globalThis map, so this
   // check never loads the runner module.
   let runnerNoticeKey: string | undefined;
-  pi.on("before_agent_start", (_event, context) => {
+  pi.on("before_agent_start", async (_event, context) => {
     if (!state.bootstrapped) return;
+    await preloadConfiguredRunnerModules(context);
     const runner = state.config.agents.runner;
     const notice = unregisteredRunnerNotice(
       runner,

@@ -5,6 +5,7 @@ import type { FabricThinking } from "../thinking.js";
 import type { FabricAgentLineage, FabricWritePolicy } from "./child-env.js";
 import type { FabricTraceContextV1 } from "./trace-context.js";
 import type { AgentChildQuestionResponse, AgentUsage } from "./types.js";
+import { isValidRunnerModuleSpecifier } from "./runner-modules.js";
 
 export type BuiltInFabricAgentRunner = "pi" | "pi-durable" | "claude" | "veda";
 
@@ -89,6 +90,12 @@ export interface FabricRunnerLaunchContext {
   systemPrompt?: string;
   /** Pi session file seeding the run; present only for runners declaring `handoff`. */
   sessionFile?: string;
+  /** Whether the run allows extensions/customizations (defaults to true unless disabled). */
+  extensions?: boolean;
+  /** True when the caller asked a persistent-session runner to retain this one-shot session. */
+  persistSession?: boolean;
+  /** Runner-owned session id to resume (for persistent actors or explicit resume). */
+  runnerSessionId?: string;
   /** Effective confinement; present only for runners declaring `writePolicy`. */
   writePolicy?: FabricWritePolicy;
   actorId?: string;
@@ -355,11 +362,7 @@ const validateAdapter = (value: unknown): FabricRunnerAdapter => {
   }
   const caps = capabilities as unknown as FabricRunnerCapabilities;
   if (adapter.residentModule !== undefined) {
-    if (
-      typeof adapter.residentModule !== "string" ||
-      !/^(?:\/|[A-Za-z]:[\\/]|file:)/.test(adapter.residentModule) ||
-      adapter.residentModule.length > 4_096
-    ) {
+    if (!isValidRunnerModuleSpecifier(adapter.residentModule)) {
       throw new Error(`Fabric runner ${id}: residentModule must be an absolute path or file: URL`);
     }
   }

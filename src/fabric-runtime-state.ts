@@ -943,6 +943,7 @@ export class FabricRuntimeState {
       resolveChildTraceContext: (launch) =>
         requestChildTraceContext((event, value) => this.pi.events?.emit(event, value), launch),
     });
+    await this.#agents.ensureRunnerModules?.().catch(() => undefined);
     const canManageActor = (actorId: string): boolean | undefined => {
       const participant = this.#participants?.get(actorId);
       return participant ? participant.ownerHostId === hostId : undefined;

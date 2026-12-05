@@ -174,6 +174,7 @@ describe.skipIf(process.platform === "win32")("agents.launchWrapper process tran
       PI_FABRIC_LAUNCH_RUN_DIRECTORY: path.join(root, "runs", result.id),
       PI_FABRIC_LAUNCH_WRITE_POLICY: JSON.stringify({ readOnly: true, writableRoots: [], shell: "deny" }),
       PI_FABRIC_LAUNCH_DEPTH: "1",
+      PI_FABRIC_LAUNCH_RUNNER: "pi-durable",
     });
 
     // Unconfined launches clear any inherited PI_FABRIC_LAUNCH_WRITE_POLICY.
@@ -206,8 +207,86 @@ describe.skipIf(process.platform === "win32")("agents.launchWrapper process tran
     expect(result.status).toBe("completed");
     const seen = JSON.parse(fs.readFileSync(record, "utf8")) as { env: Record<string, string> };
     expect(Object.keys(seen.env).sort()).toEqual([
-      "PI_FABRIC_LAUNCH_CWD", "PI_FABRIC_LAUNCH_DEPTH", "PI_FABRIC_LAUNCH_RUN_DIRECTORY", "PI_FABRIC_LAUNCH_RUN_ID",
+      "PI_FABRIC_LAUNCH_CWD",
+      "PI_FABRIC_LAUNCH_DEPTH",
+      "PI_FABRIC_LAUNCH_RUNNER",
+      "PI_FABRIC_LAUNCH_RUN_DIRECTORY",
+      "PI_FABRIC_LAUNCH_RUN_ID",
     ]);
+  });
+
+  it("propagates PI_FABRIC_LAUNCH_RUNNER for custom worker runners and strips stale env when unset", async () => {
+    const root = directory("pi-fabric-wrapper-custom-runner-");
+    const { wrapper, record } = recordingWrapper(root);
+    const workerScript = path.join(root, "custom-worker.mjs");
+    fs.writeFileSync(
+      workerScript,
+      `import fs from "node:fs";
+const ctx = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const now = Date.now();
+fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
+  id: ctx.id, name: ctx.name, task: ctx.task, status: "completed", runner: "custom-wrapped",
+  transport: "process", cwd: ctx.cwd, startedAt: now, updatedAt: now, finishedAt: now,
+  turns: 1, toolCalls: 0, text: "ok",
+  usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0 },
+}));
+`,
+      "utf8",
+    );
+    const capabilities: FabricRunnerCapabilities = {
+      recursiveFabric: false, steer: false, followUp: false, persistentSessions: false, kernels: false, handoff: false,
+      modelDiscovery: false, imageInput: false, compaction: false, questions: false, sleep: false, writePolicy: false,
+    };
+    const unregister = registerAgentRunner({
+      kind: "worker",
+      id: "custom-wrapped",
+      label: "Custom Wrapped",
+      capabilities,
+      launch: (context) => {
+        const ctxFile = path.join(context.runDirectory, "ctx.json");
+        fs.writeFileSync(ctxFile, JSON.stringify(context));
+        return { workerPath: workerScript, workerArguments: [ctxFile] };
+      },
+    });
+    try {
+      const result = await manager(root, [wrapper, "--"]).run({
+        task: "probe custom runner",
+        runner: "custom-wrapped",
+        transport: "process",
+        extensions: false,
+      });
+      expect(result.status).toBe("completed");
+      const seen = JSON.parse(fs.readFileSync(record, "utf8")) as { env: Record<string, string> };
+      expect(seen.env.PI_FABRIC_LAUNCH_RUNNER).toBe("custom-wrapped");
+    } finally {
+      unregister();
+    }
+
+    // Stale inherited PI_FABRIC_LAUNCH_RUNNER must not leak when wrapper.runner is unset.
+    const prevRunner = process.env.PI_FABRIC_LAUNCH_RUNNER;
+    process.env.PI_FABRIC_LAUNCH_RUNNER = "stale-ancestor-runner";
+    const noopScript = path.join(root, "noop.mjs");
+    fs.writeFileSync(noopScript, "process.exit(0);\n", "utf8");
+    try {
+      fs.rmSync(record, { force: true });
+      const child = await spawnLaunch({
+        id: "0123456789abcdef0123456789abcdef",
+        name: "no-runner",
+        cwd: root,
+        workerPath: noopScript,
+        workerArguments: [],
+        launchWrapper: { argv: [wrapper, "--"], runDirectory: root, depth: 1 },
+      });
+      const deadline = Date.now() + 5_000;
+      while ((await child.isAlive()) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const seen = JSON.parse(fs.readFileSync(record, "utf8")) as { env: Record<string, string> };
+      expect(seen.env.PI_FABRIC_LAUNCH_RUNNER).toBeUndefined();
+    } finally {
+      if (prevRunner === undefined) delete process.env.PI_FABRIC_LAUNCH_RUNNER;
+      else process.env.PI_FABRIC_LAUNCH_RUNNER = prevRunner;
+    }
   });
 
   it("fails the run, naming the wrapper, when the wrapper binary is missing", async () => {

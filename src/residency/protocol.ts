@@ -156,6 +156,8 @@ interface ResidentCreateActorCommand {
   requestId: string;
   rootId: string;
   request: FabricActorRequest;
+  /** A registered runner's residentModule, imported by the host before actor creation. */
+  runnerModule?: string;
   createdAt: number;
 }
 
