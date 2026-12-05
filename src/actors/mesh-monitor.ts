@@ -13,13 +13,14 @@ export class ActorMeshMonitor {
   #dueAt: number | undefined;
   #watcher: FSWatcher | undefined;
   #offset: number;
+  #sequence: number | undefined;
   #scheduled = false;
   #polling = false;
   #closed = false;
   #started = false;
 
   constructor(
-    readonly mesh: Pick<MeshStore, "root" | "latestOffset" | "tail"> &
+    readonly mesh: Pick<MeshStore, "root" | "latestOffset" | "latestSequence" | "tail"> &
       Partial<Pick<MeshStore, "nextScheduleDueAt" | "releaseDueSchedules">>,
     readonly config: Pick<FabricMeshConfig, "enabled" | "actorPollMs" | "maxReadEvents">,
     readonly callbacks: {
@@ -29,7 +30,22 @@ export class ActorMeshMonitor {
       onEvent(event: MeshEvent): void;
     },
   ) {
-    this.#offset = this.#readCursor() ?? mesh.latestOffset();
+    const saved = this.#readCursor();
+    // Read the sequence before the offset: an append between the two reads
+    // then lands past both, or past the offset only (skipped, as before), and
+    // is never filtered out as already delivered.
+    const sequence = mesh.latestSequence();
+    const offset = mesh.latestOffset();
+    // A saved cursor can outlive a deleted mesh root. Replay the new log from zero.
+    if (saved?.sequence !== undefined && saved.sequence > sequence) {
+      this.#sequence = undefined;
+      this.#offset = 0;
+      return;
+    }
+    // Only a legacy cursor at the tip can inherit the current sequence. Older
+    // cursors must replay their byte backlog before recording a sequence.
+    this.#sequence = saved?.sequence ?? (!saved || saved.cursor === offset ? sequence : undefined);
+    this.#offset = saved?.cursor ?? offset;
   }
 
   start(): void {
@@ -49,7 +65,7 @@ export class ActorMeshMonitor {
       });
       this.#watcher = watcher;
       watcher.on("error", () => this.#fallback(watcher));
-      this.#startTimer(Math.max(MESH_WATCH_RECONCILE_MS, this.config.actorPollMs));
+      this.#startTimer(Math.max(MESH_WATCH_RECONCILE_MS, this.config.actorPollMs), true);
     } catch {
       this.#startTimer(this.config.actorPollMs);
     }
@@ -100,12 +116,32 @@ export class ActorMeshMonitor {
     this.#dueTimer.unref();
   }
 
-  #startTimer(delay: number): void {
+  #startTimer(delay: number, watch = false): void {
     if (this.#timer) clearInterval(this.#timer);
+    let reconciledAt = Date.now();
+    const fingerprint = (): string => ["events.jsonl", "schedules.json"].map(name => {
+      try {
+        const stat = fs.statSync(path.join(this.mesh.root, name), { bigint: true });
+        return `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      } catch { return "missing"; }
+    }).join("|");
+    let observed = watch ? fingerprint() : "";
     this.#timer = setInterval(() => {
-      this.callbacks.onReconcile?.();
+      const now = Date.now();
+      if (watch) {
+        const current = fingerprint();
+        const changed = current !== observed;
+        observed = current;
+        if (!changed && now - reconciledAt < delay) return;
+      }
+      if (!watch || now - reconciledAt >= delay) {
+        reconciledAt = now;
+        this.callbacks.onReconcile?.();
+      }
+      // Native watchers can miss notifications, especially immediately after
+      // registration. Check metadata at actorPollMs and reconcile at the slower cadence.
       this.schedule();
-    }, delay);
+    }, watch ? Math.min(delay, this.config.actorPollMs) : delay);
     this.#timer.unref();
   }
 
@@ -125,24 +161,35 @@ export class ActorMeshMonitor {
         try { dueAt = this.mesh.nextScheduleDueAt?.(); } catch { dueAt = undefined; }
       }
       this.#armDue(dueAt);
-      const tail = this.mesh.tail(this.#offset, this.config.maxReadEvents);
+      const tail = this.#sequence === undefined
+        ? this.mesh.tail(this.#offset, this.config.maxReadEvents)
+        : this.mesh.tail(this.#offset, this.config.maxReadEvents, { afterSequence: this.#sequence });
       this.#offset = tail.nextOffset;
-      for (const event of tail.events) this.callbacks.onEvent(event);
+      for (const event of tail.events) {
+        this.callbacks.onEvent(event);
+        this.#sequence = event.sequence;
+      }
       this.#writeCursor();
     } finally {
       this.#polling = false;
     }
   }
 
-  #readCursor(): number | undefined {
+  #readCursor(): { cursor: number; sequence: number | undefined } | undefined {
     if (!this.callbacks.cursorPath) return undefined;
     try {
       const value = JSON.parse(fs.readFileSync(this.callbacks.cursorPath, "utf8")) as {
         format?: unknown;
         cursor?: unknown;
+        sequence?: unknown;
       };
       return value.format === 1 && typeof value.cursor === "number" && value.cursor >= 0
-        ? value.cursor
+        ? {
+            cursor: value.cursor,
+            sequence: typeof value.sequence === "number" && Number.isSafeInteger(value.sequence) && value.sequence >= 0
+              ? value.sequence
+              : undefined,
+          }
         : undefined;
     } catch {
       return undefined;
@@ -152,7 +199,7 @@ export class ActorMeshMonitor {
   #writeCursor(): void {
     if (!this.callbacks.cursorPath) return;
     try {
-      writeJsonAtomic(this.callbacks.cursorPath, { format: 1, cursor: this.#offset }, { space: 2 });
+      writeJsonAtomic(this.callbacks.cursorPath, { format: 1, cursor: this.#offset, sequence: this.#sequence }, { space: 2 });
     } catch {
       // Cursor persistence is best-effort; replay resumes from the latest safe cursor.
     }
