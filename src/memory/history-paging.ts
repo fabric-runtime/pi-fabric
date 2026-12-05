@@ -8,18 +8,36 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 const MIN_PAGE_BYTES = 16 * 1024;
 const openArchives = new Set<PayloadArchive>();
 let exitCleanupInstalled = false;
+const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+let maxArchiveBytes = MAX_ARCHIVE_BYTES;
+/** Test-only controls for bounded rotation and deterministic lease inspection. */
+export const __historyPagingTest = {
+  setMaxArchiveBytes(bytes = MAX_ARCHIVE_BYTES): void { maxArchiveBytes = bytes; },
+  archives: () => [...openArchives],
+  closeAllArchives(): void { for (const archive of openArchives) archive.close(); },
+};
 
 class PayloadArchive {
   readonly directory = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-history-"));
   readonly file = path.join(this.directory, "payloads.jsonl");
   fd: number | undefined;
   offset = 0;
-  owners = 1;
+  owners = 0;
+  writers = 0;
   closed = false;
 
   constructor() {
-    try { this.fd = fs.openSync(this.file, "wx+", 0o600); }
-    catch (error) { fs.rmSync(this.directory, { recursive: true, force: true }); throw error; }
+    try {
+      this.fd = fs.openSync(this.file, "wx+", 0o600);
+      if (process.platform !== "win32") {
+        fs.unlinkSync(this.file);
+        fs.rmdirSync(this.directory);
+      }
+    } catch (error) {
+      if (this.fd !== undefined) fs.closeSync(this.fd);
+      fs.rmSync(this.directory, { recursive: true, force: true });
+      throw error;
+    }
     openArchives.add(this);
     if (!exitCleanupInstalled) {
       exitCleanupInstalled = true;
@@ -28,24 +46,27 @@ class PayloadArchive {
   }
 
   write(json: string): { offset: number; bytes: number } {
-    if (this.closed || this.fd === undefined) throw new Error("Historical payload archive is closed for writing");
-    const data = Buffer.from(json, "utf8");
-    const offset = this.offset;
-    let written = 0;
-    while (written < data.length) {
-      const count = fs.writeSync(this.fd, data, written, data.length - written, offset + written);
-      if (count === 0) throw new Error("Could not write historical payload archive");
-      written += count;
+    try {
+      if (this.closed || this.fd === undefined || this.writers === 0) throw new Error("Historical payload archive is closed for writing");
+      const data = Buffer.from(json, "utf8");
+      const offset = this.offset;
+      let written = 0;
+      while (written < data.length) {
+        const count = fs.writeSync(this.fd, data, written, data.length - written, offset + written);
+        if (count === 0) throw new Error("Could not write historical payload archive");
+        written += count;
+      }
+      this.offset += written;
+      return { offset, bytes: written };
+    } catch (error) {
+      throw new Error(`Historical payload could not be written: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
-    this.offset += written;
-    return { offset, bytes: written };
   }
 
   read(slot: { offset: number; bytes: number }): unknown {
-    if (this.closed) throw new Error("Historical payload archive is closed");
-    const held = this.fd;
-    const fd = held ?? fs.openSync(this.file, "r");
     try {
+      if (this.closed || this.fd === undefined) throw new Error("archive is closed");
+      const fd = this.fd;
       const data = Buffer.allocUnsafe(slot.bytes);
       let read = 0;
       while (read < data.length) {
@@ -54,13 +75,20 @@ class PayloadArchive {
         read += count;
       }
       return JSON.parse(data.toString("utf8")) as unknown;
-    } finally { if (held === undefined) fs.closeSync(fd); }
+    } catch (error) {
+      throw new Error(`Historical payload could not be read: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+  }
+
+  beginWrites(): void {
+    if (this.closed) throw new Error("Historical payload archive is closed for writing");
+    this.writers++;
+    this.owners++;
   }
 
   finishWrites(): void {
-    const fd = this.fd;
-    this.fd = undefined;
-    try { if (fd !== undefined) fs.closeSync(fd); } finally { this.release(); }
+    this.writers--;
+    this.release();
   }
 
   release(): void { if (--this.owners === 0) this.close(); }
@@ -140,7 +168,13 @@ export async function pageSessionHistory(
             try { json = JSON.stringify(value); } catch { /* keep non-JSON state in memory */ }
             if (json === undefined || Buffer.byteLength(json, "utf8") < MIN_PAGE_BYTES) continue;
             if (typeof value === "object" && json[0] !== "{" && json[0] !== "[") continue;
-            archive ??= new PayloadArchive();
+            if (!archive || archive.offset >= maxArchiveBytes) {
+              archive?.finishWrites();
+              archive = undefined;
+              const newest = [...openArchives].at(-1);
+              archive = newest && newest.offset < maxArchiveBytes ? newest : new PayloadArchive();
+              archive.beginWrites();
+            }
             const slot = archive.write(json);
             installPayload(message, key, value, field.enumerable === true, field.writable === true, archive, slot);
             paged = true;

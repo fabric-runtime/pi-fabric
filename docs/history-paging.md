@@ -40,11 +40,17 @@ other extensions are not replaced. Unsupported host adapters are skipped.
 - Paged objects are JSON snapshots, not cross-GC identity guarantees. Non-JSON payloads
   which fail serialization stay in memory. Small payloads and custom entries also
   remain resident. Metadata and active context are not bounded by this feature.
-- Archives use a private temporary directory and a mode-0600 file. They are kept
-  until their entries are collected so a retained entry is still readable after
-  a session switch or extension reload. Normal process exit removes archives;
-  a crash may leave temporary files for the OS/user to clean up. They contain
-  conversation data, like the original session logs.
+- Archives use a private temporary directory and a mode-0600 file. Cold reads
+  use the descriptor that wrote the payload. On POSIX, Fabric removes the file
+  name and directory as soon as the file opens. Temporary-file cleanup cannot
+  remove the open file. Windows keeps the path until cleanup.
+- Paging passes share the newest archive. Once it reaches 64 MiB, the next
+  payload starts a new archive. The last payload can push an archive past that
+  threshold. Each archive uses one descriptor and holds its disk space until all
+  its payload owners are collected and its writers finish, or the process exits.
+  On POSIX, `ls` and `du` do not show these files. Use `lsof +L1` to inspect them.
+  A Windows crash may leave temporary files containing conversation data.
+  Failed reads throw an error with the underlying cause.
 - History browsing, export or other consumers can hydrate many messages again.
   Those payloads become collectible after readers let go. This does not promise
   low peak memory while opening an existing large session, nor immediate RSS
