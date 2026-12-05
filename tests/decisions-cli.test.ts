@@ -81,3 +81,82 @@ describe("pi-fabric decisions CLI", () => {
     expect(missing.stderr).toMatch(/No Fabric mesh root/);
   });
 });
+
+describe("pi-fabric decisions CLI attribution labels", () => {
+  it("records --answered-by and --answerer on an answer and a cancel", async () => {
+    const { root, store } = await fixture();
+    const question = await store.raise({ kind: "question", title: "Ship it?", input: "confirm" });
+    const answered = await run([
+      "answer", "--root", root, question.id, "--option", "yes", "--answered-by", "gui:operator", "--answerer", "person", "--json",
+    ]);
+    expect(answered.code).toBe(0);
+    expect(JSON.parse(answered.stdout).answer).toMatchObject({
+      optionId: "yes", via: "cli", answeredBy: "gui:operator", answererKind: "person",
+    });
+
+    const other = await store.raise({ kind: "question", title: "Drop it?", input: "confirm" });
+    const cancelled = await run(["cancel", "--root", root, other.id, "--answered-by", "gui:operator", "--json"]);
+    expect(cancelled.code).toBe(0);
+    const record = JSON.parse(cancelled.stdout);
+    expect(record.status).toBe("cancelled");
+    expect(record.answer).toMatchObject({ via: "cli", answeredBy: "gui:operator" });
+    expect(record.answer.answererKind).toBeUndefined();
+
+    const third = await store.raise({ kind: "question", title: "Park it?", input: "confirm", holder: "root" });
+    const byAgent = await run(["cancel", "--root", root, third.id, "--answerer", "agent", "--json"]);
+    expect(byAgent.code).toBe(0);
+    expect(JSON.parse(byAgent.stdout).answer).toMatchObject({ answererKind: "agent", answeredBy: os.userInfo().username });
+  });
+
+  it("lets an agent answer a decision the user does not hold", async () => {
+    const { root, store } = await fixture();
+    const rootHeld = await store.raise({ kind: "question", title: "Ship it?", input: "confirm", holder: "root" });
+    const answered = await run(["answer", "--root", root, rootHeld.id, "--option", "yes", "--answerer", "agent", "--json"]);
+    expect(answered.code).toBe(0);
+    expect(JSON.parse(answered.stdout)).toMatchObject({ status: "answered", answer: { answererKind: "agent" } });
+  });
+
+  it("keeps the OS user and no answerer kind when the labels are omitted", async () => {
+    const { root, store } = await fixture();
+    const question = await store.raise({ kind: "question", title: "Ship it?", input: "confirm" });
+    const answered = await run(["answer", "--root", root, question.id, "--option", "yes", "--json"]);
+    const answer = JSON.parse(answered.stdout).answer;
+    expect(answer).toMatchObject({ answeredBy: os.userInfo().username, via: "cli" });
+    expect(answer.answererKind).toBeUndefined();
+  });
+
+  it("refuses an agent answer or cancel on a user-held decision and leaves it open", async () => {
+    const { root, store } = await fixture();
+    const held = await store.raise({ kind: "question", title: "Ship it?", input: "confirm", holder: "user" });
+    const answer = await run(["answer", "--root", root, held.id, "--option", "yes", "--answerer", "agent"]);
+    expect(answer.code).toBe(1);
+    expect(answer.stderr).toContain("held by the user; an agent cannot answer it");
+    const cancel = await run(["cancel", "--root", root, held.id, "--answerer", "agent"]);
+    expect(cancel.code).toBe(1);
+    expect(cancel.stderr).toContain("an agent cannot cancel it");
+    expect((await store.get(held.id))?.status).toBe("open");
+  });
+
+  it("rejects malformed labels and labels on list as usage errors", async () => {
+    const { root, store } = await fixture();
+    const question = await store.raise({ kind: "question", title: "Ship it?", input: "confirm" });
+    for (const [argv, diagnostic] of [
+      [["answer", "--root", root, question.id, "--option", "yes", "--answered-by", "operator name"], "--answered-by must match"],
+      [["answer", "--root", root, question.id, "--option", "yes", "--answered-by", "x\nforged"], "--answered-by must match"],
+      [["answer", "--root", root, question.id, "--option", "yes", "--answerer", "operator"], "--answerer must be person or agent"],
+      [["cancel", "--root", root, question.id, "--answerer", "root"], "--answerer must be person or agent"],
+      [["list", "--root", root, "--answered-by", "operator"], "list takes no --answered-by or --answerer"],
+      [["list", "--root", root, "--answerer", "person"], "list takes no --answered-by or --answerer"],
+      [["answer", "--root", root, question.id, "--option", "yes", "--answerer", "operator", "--answerer", "person"], "--answerer may be given once"],
+      [["answer", "--root", root, question.id, "--option", "yes", "--answered-by", "bad name", "--answered-by", "operator"], "--answered-by may be given once"],
+      [["cancel", "--root", root, question.id, "--answerer", "person", "--answerer", "person"], "--answerer may be given once"],
+      [["answer", "--root", root, question.id, "--option", "yes", "--answered-by"], "Missing value for --answered-by"],
+      [["answer", "--root", root, question.id, "--option", "yes", "--answerer=agent"], "Unknown option: --answerer=agent"],
+    ] as const) {
+      const result = await run([...argv]);
+      expect(result.code, diagnostic).toBe(2);
+      expect(result.stderr).toContain(diagnostic);
+    }
+    expect((await store.get(question.id))?.status).toBe("open");
+  });
+});

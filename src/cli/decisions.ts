@@ -2,24 +2,40 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MeshStore } from "../mesh/store.js";
-import { decisionEscalation, DecisionStore, type DecisionRecord, type DecisionStatus } from "../decisions/store.js";
+import {
+  decisionEscalation,
+  DecisionStore,
+  PARTICIPANT_ID,
+  type DecisionAnsweredBy,
+  type DecisionAnswererKind,
+  type DecisionRecord,
+  type DecisionStatus,
+} from "../decisions/store.js";
 
 // `pi-fabric decisions list|answer|cancel`: answer or cancel durable Fabric decisions from
 // outside any Pi session. Authority is local file access to the mesh root
 // (one OS user); answers record `via: "cli"` and the OS user name.
+// `--answered-by` and `--answerer` only label the answer: any process that runs
+// as the same OS user can pass them, so they prove nothing about who answered.
 
 const USAGE = `Usage:
   pi-fabric decisions list --root <meshRoot> [--status open|answered|expired|cancelled|all] [--holder <h>] [--limit <n>] [--json]
-  pi-fabric decisions answer --root <meshRoot> <id> (--option <optionId> | --text <text>) [--json]
-  pi-fabric decisions cancel --root <meshRoot> <id> [--json]
+  pi-fabric decisions answer --root <meshRoot> <id> (--option <optionId> | --text <text>) [--answered-by <name>] [--answerer person|agent] [--json]
+  pi-fabric decisions cancel --root <meshRoot> <id> [--answered-by <name>] [--answerer person|agent] [--json]
 
---root defaults to $PI_FABRIC_MESH_ROOT.`;
+--root defaults to $PI_FABRIC_MESH_ROOT.
+--answered-by defaults to the OS user name. --answered-by and --answerer are
+unverified labels: any process running as this OS user can set them.
+--answerer agent cannot answer or cancel a decision held by the user.`;
 
 // Mirrors the default mesh.maxEventBytes / mesh.maxReadEvents.
 const MAX_EVENT_BYTES = 256 * 1024;
 const MAX_READ_EVENTS = 500;
 const STATUSES = new Set(["open", "answered", "expired", "cancelled", "all"]);
-const VALUE_FLAGS = new Set(["root", "status", "holder", "limit", "option", "text"]);
+const VALUE_FLAGS = new Set(["root", "status", "holder", "limit", "option", "text", "answered-by", "answerer"]);
+const ANSWERER_KINDS = new Set<DecisionAnswererKind>(["person", "agent"]);
+// A repeated label would let a later value hide an invalid earlier one.
+const SINGLE_FLAGS = new Set(["answered-by", "answerer"]);
 
 interface CliIo {
   stdout: Pick<NodeJS.WritableStream, "write">;
@@ -46,6 +62,7 @@ const parseArgs = (argv: readonly string[]): { positionals: string[]; flags: Map
     if (!VALUE_FLAGS.has(name)) throw new UsageError(`Unknown option: ${arg}`);
     const value = argv[index + 1];
     if (value === undefined) throw new UsageError(`Missing value for ${arg}`);
+    if (SINGLE_FLAGS.has(name) && flags.has(name)) throw new UsageError(`${arg} may be given once`);
     flags.set(name, value);
     index += 1;
   }
@@ -57,6 +74,30 @@ const operator = (): string => {
     return os.userInfo().username || "user";
   } catch {
     return "user";
+  }
+};
+
+/** Who the answer or cancel is recorded as; the labels are unverified. */
+const answeredBy = (flags: Map<string, string | true>, user: string): DecisionAnsweredBy => {
+  const name = flags.get("answered-by");
+  const answerer = flags.get("answerer");
+  if (name !== undefined && (typeof name !== "string" || !PARTICIPANT_ID.test(name))) {
+    throw new UsageError("--answered-by must match [A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}");
+  }
+  if (answerer !== undefined && (typeof answerer !== "string" || !ANSWERER_KINDS.has(answerer as DecisionAnswererKind))) {
+    throw new UsageError("--answerer must be person or agent");
+  }
+  return {
+    answeredBy: typeof name === "string" ? name : user,
+    via: "cli",
+    ...(typeof answerer === "string" ? { answererKind: answerer as DecisionAnswererKind } : {}),
+  };
+};
+
+/** Mirror the answer event: an agent never settles a decision the user holds. */
+const authorizeAnswerer = (by: DecisionAnsweredBy, action: "answer" | "cancel") => (record: DecisionRecord): void => {
+  if (by.answererKind === "agent" && record.holder === "user") {
+    throw new Error(`Decision ${record.id} is held by the user; an agent cannot ${action} it`);
   }
 };
 
@@ -94,6 +135,7 @@ export const runDecisionsCli = async (
     const json = flags.get("json") === true;
     if (command === "list") {
       if (positionals.length > 0) throw new UsageError(`Unexpected argument: ${positionals[0]}`);
+      if (flags.has("answered-by") || flags.has("answerer")) throw new UsageError("list takes no --answered-by or --answerer");
       const status = flags.get("status") ?? "open";
       if (typeof status !== "string" || !STATUSES.has(status)) throw new UsageError(`Invalid --status: ${String(status)}`);
       const limitFlag = flags.get("limit");
@@ -116,10 +158,11 @@ export const runDecisionsCli = async (
       const option = flags.get("option");
       const text = flags.get("text");
       if (option === undefined && text === undefined) throw new UsageError("answer needs --option or --text");
+      const by = answeredBy(flags, user);
       const record = await store.answer(id, {
         ...(typeof option === "string" ? { optionId: option } : {}),
         ...(typeof text === "string" ? { text } : {}),
-      }, { answeredBy: user, via: "cli" });
+      }, by, authorizeAnswerer(by, "answer"));
       io.stdout.write(json ? `${JSON.stringify(record, null, 2)}\n` : `${line(record)}\n`);
       return 0;
     }
@@ -127,7 +170,8 @@ export const runDecisionsCli = async (
       const [id, extra] = positionals;
       if (!id || extra !== undefined) throw new UsageError("cancel takes exactly one decision id");
       if (flags.has("option") || flags.has("text")) throw new UsageError("cancel takes no --option or --text");
-      const record = await store.cancel(id, { answeredBy: user, via: "cli" });
+      const by = answeredBy(flags, user);
+      const record = await store.cancel(id, by, authorizeAnswerer(by, "cancel"));
       io.stdout.write(json ? `${JSON.stringify(record, null, 2)}\n` : `${line(record)}\n`);
       return 0;
     }
