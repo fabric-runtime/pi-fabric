@@ -1441,7 +1441,10 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // Commit only after all fallible rendering/resolution has succeeded. Pi
     // catches hook errors without rolling back in-place option mutations.
     if (sections) {
+      // Missing metadata preserves whatever catalog another handler left;
+      // a supplied list is authoritative, so an empty render clears it.
       if (catalog) sections.skills = catalog;
+      else if (skills.length > 0) delete sections.skills;
       sections.fabric = guidance;
     }
     if (executionRules.remaining !== undefined && event.systemPromptOptions.toolGuidelines) {
