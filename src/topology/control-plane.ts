@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { FabricActorRunBinding } from "../actors/types.js";
-import { MeshStore, type MeshEvent, type MeshIdentity } from "../mesh/store.js";
+import {
+  MeshAppendUnconfirmedError,
+  MeshStore,
+  type MeshEvent,
+  type MeshIdentity,
+} from "../mesh/store.js";
 import type { FabricMessageSender } from "../protocol.js";
 
 const CONTROL_TOPIC = "fabric.control.command";
@@ -9,6 +14,9 @@ const CONTROL_SEEN_PREFIX = "topology/control-seen/";
 const DEFAULT_POLL_MS = 100;
 const DEFAULT_ACK_TIMEOUT_MS = 5_000;
 const DEFAULT_RESULT_TIMEOUT_MS = 60 * 60 * 1_000;
+// A queued message stays deliverable this long after the requester stops
+// waiting for its acknowledgement, so a busy owner can still accept it.
+const DELIVERY_WINDOW_MS = 60_000;
 const MAX_CONTROL_TIMEOUT_MS = 24 * 60 * 60 * 1_000 + 60_000;
 const MAX_INCARNATION_LENGTH = 128;
 export const STALE_INCARNATION_ERROR =
@@ -148,6 +156,11 @@ export interface FabricControlRequestOptions {
   signal?: AbortSignal;
 }
 
+interface AcceptanceRequestOptions extends FabricControlRequestOptions {
+  /** Queue operations: a timeout reports delivery as unconfirmed, never cancels. */
+  delivery?: boolean;
+}
+
 interface PendingControlRequest {
   resolve: (acceptance: FabricControlAcceptance) => void;
   reject: (error: Error) => void;
@@ -219,7 +232,7 @@ export class FabricControlPlane {
       operation,
       input,
       ownerIdentityId,
-      { timeoutMs: this.#ackTimeoutMs },
+      { timeoutMs: this.#ackTimeoutMs, delivery: operation === "steer" || operation === "followUp" },
     );
     return {
       queued: true,
@@ -257,7 +270,7 @@ export class FabricControlPlane {
     operation: FabricControlOperation,
     input: FabricControlInput,
     ownerIdentityId: string,
-    options: FabricControlRequestOptions,
+    options: AcceptanceRequestOptions,
   ): Promise<{ commandId: string; acceptance: FabricControlAcceptance }> {
     if (!this.options.enabled) {
       throw new Error("Fabric mesh is disabled; cannot control a remote participant");
@@ -277,6 +290,17 @@ export class FabricControlPlane {
     const acceptance = new Promise<FabricControlAcceptance>((resolve, reject) => {
       const timer = setTimeout(() => {
         const timedOut = this.#clearPending(commandId);
+        if (options.delivery) {
+          // The owner may have accepted the message and lost or delayed its
+          // acknowledgement. Read its durable record; never cancel delivery.
+          if (!timedOut) return;
+          const recorded = this.#recordedAcceptance(timedOut, commandId);
+          if (recorded) resolve(recorded);
+          else reject(new Error(
+            `Delivery unconfirmed: ${targetId} did not acknowledge within ${timeoutMs}ms; the message may still arrive`,
+          ));
+          return;
+        }
         if (timedOut) void this.#publishCancellation(commandId, timedOut);
         reject(new Error("Timed out waiting for the remote Fabric owner to acknowledge " + targetId));
       }, timeoutMs);
@@ -330,8 +354,18 @@ export class FabricControlPlane {
             ? { ownerIncarnation: input.ownerIncarnation }
             : {}),
           requestedAt,
-          deadlineAt: requestedAt + timeoutMs,
+          deadlineAt: requestedAt + (options.delivery ? Math.max(timeoutMs, DELIVERY_WINDOW_MS) : timeoutMs),
         } satisfies FabricControlCommand,
+      }).catch((error: unknown) => {
+        if (!options.delivery) throw error;
+        const reason = error instanceof Error ? error.message : String(error);
+        // A failure after the event line was written can leave a readable,
+        // deliverable command; the owner may still run it.
+        if (error instanceof MeshAppendUnconfirmedError) {
+          throw new Error(`Delivery unconfirmed: the message to ${targetId} may have been sent: ${reason}`);
+        }
+        // Lock, validation and size failures append nothing.
+        throw new Error(`Delivery failed: the message to ${targetId} was not sent: ${reason}`);
       });
       pendingRequest!.commandPublished = true;
       if (pendingRequest!.cancellationRequested) {
@@ -346,6 +380,33 @@ export class FabricControlPlane {
       const cancelled = this.#clearPending(commandId);
       if (cancelled) void this.#publishCancellation(commandId, cancelled);
       throw error;
+    }
+  }
+
+  /** The owner's durable outcome for a command, read without the mesh lock. */
+  #recordedAcceptance(
+    pending: PendingControlRequest,
+    commandId: string,
+  ): FabricControlAcceptance | undefined {
+    try {
+      const entry = this.mesh.get(controlSeenKey(pending.ownerHostId, commandId));
+      const record = controlSeenRecord(entry?.value);
+      if (
+        !entry ||
+        !record?.acceptance ||
+        entry.updatedBy.id !== pending.ownerIdentityId ||
+        record.hostId !== pending.ownerHostId ||
+        record.commandId !== commandId ||
+        record.targetId !== pending.targetId ||
+        (pending.ownerIncarnation !== undefined &&
+          record.ownerIncarnation !== undefined &&
+          record.ownerIncarnation !== pending.ownerIncarnation)
+      ) {
+        return undefined;
+      }
+      return record.acceptance;
+    } catch {
+      return undefined;
     }
   }
 
@@ -420,6 +481,7 @@ export class FabricControlPlane {
   }
 
   async #drain(): Promise<void> {
+    let receivedCommand = false;
     while (true) {
       const tail = this.mesh.tail(this.#offset, 100);
       this.#offset = tail.nextOffset;
@@ -428,10 +490,16 @@ export class FabricControlPlane {
         this.#lastSequence = event.sequence;
         if (event.to !== this.options.hostId) continue;
         if (event.topic === ACK_TOPIC) this.#acceptAcknowledgement(event);
-        else if (event.topic === CONTROL_TOPIC) await this.#acceptCommand(event);
+        else if (event.topic === CONTROL_TOPIC) {
+          receivedCommand = true;
+          await this.#acceptCommand(event);
+        }
       }
       if (tail.events.length < 100) break;
     }
+    // Pruning expired claims scans the log; it runs after this batch so it
+    // never delays an acknowledgement.
+    if (receivedCommand) await this.#cleanupSeen(Date.now());
   }
 
   #acceptAcknowledgement(event: MeshEvent): void {
@@ -475,7 +543,6 @@ export class FabricControlPlane {
       return;
     }
     const now = Date.now();
-    await this.#cleanupSeen(now);
     const deadlineAt = Math.min(
       command.deadlineAt ?? command.requestedAt + this.#ackTimeoutMs,
       command.requestedAt + MAX_CONTROL_TIMEOUT_MS,
@@ -612,6 +679,12 @@ export class FabricControlPlane {
         };
       }
       acceptance = this.#boundedAcceptance(acceptance);
+      // A queued message is acknowledged as soon as the handler accepts it.
+      // Recording the outcome is a contended CAS write; it keeps duplicates
+      // and lost acknowledgements answerable but must not delay receipt.
+      // If that write fails, the claim still blocks re-execution and a replay reports an indeterminate outcome.
+      const early = command.operation === "steer" || command.operation === "followUp";
+      if (early) await this.#publishAcknowledgement(command, acceptance);
       try {
         await this.mesh.put({
           key,
@@ -630,7 +703,7 @@ export class FabricControlPlane {
       } catch {
         return;
       }
-      await this.#publishAcknowledgement(command, acceptance);
+      if (!early) await this.#publishAcknowledgement(command, acceptance);
     } finally {
       clearTimeout(deadlineTimer);
       const active = this.#activeCommands.get(command.commandId);
