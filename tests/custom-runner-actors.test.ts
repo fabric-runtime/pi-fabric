@@ -11,6 +11,7 @@ import {
   saveFabricConfig,
 } from "../src/config.js";
 import { AgentManager } from "../src/agents/manager.js";
+import { canonicalRunnerModuleUrl } from "../src/agents/runner-modules.js";
 import { getAgentRunner } from "../src/agents/runner-registry.js";
 import { resolveScriptRuntimeSync } from "../src/agents/transports/process-utils.js";
 import { ActorDirectory } from "../src/actors/directory.js";
@@ -818,6 +819,7 @@ export { unregister };
       const agentMod = writeResidentRunnerModule(root, agentRunnerId);
       const actorMod = writeResidentRunnerModule(root, actorRunnerId);
       const daemonMod = writeResidentRunnerModule(root, daemonRunnerId);
+      const canonicalMods = [agentMod, actorMod, daemonMod].map(canonicalRunnerModuleUrl);
       cleanups.push(() => {
         const reg = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
           Symbol.for("pi-fabric.runnerRegistry.v1")
@@ -828,8 +830,8 @@ export { unregister };
         const mods = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
           Symbol.for("pi-fabric.runnerModules.v1")
         ];
-        for (const mod of [agentMod, actorMod, daemonMod]) {
-          mods?.delete(pathToFileURL(path.resolve(mod)).href);
+        for (const url of canonicalMods) {
+          mods?.delete(url);
         }
       });
 
@@ -1010,6 +1012,7 @@ import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(sentinelFile)}, "PWN
         // actors.json must not persist runnerModule; ResidentHost tracks it under residencyRoot/actors.
         const persistedActors = fs.readFileSync(path.join(durableActorsDir, "actors.json"), "utf8");
         expect(persistedActors).not.toContain(actorMod);
+        expect(persistedActors).not.toContain(fs.realpathSync.native(actorMod));
         await actorClient.removeActor(durableActor.id);
       }
 
@@ -1040,6 +1043,7 @@ import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(sentinelFile)}, "PWN
       const suffix = randomUUID().slice(0, 8);
       const runnerId = `rollback-actor-${suffix}`;
       const runnerMod = writeResidentRunnerModule(root, runnerId);
+      const canonicalRunnerMod = canonicalRunnerModuleUrl(runnerMod);
       cleanups.push(() => {
         vi.restoreAllMocks();
         const reg = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
@@ -1049,7 +1053,7 @@ import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(sentinelFile)}, "PWN
         const mods = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
           Symbol.for("pi-fabric.runnerModules.v1")
         ];
-        mods?.delete(pathToFileURL(path.resolve(runnerMod)).href);
+        mods?.delete(canonicalRunnerMod);
       });
       const meshRoot = path.join(root, "mesh");
       const actorRoot = path.join(root, "durable-actors");
