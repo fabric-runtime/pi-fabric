@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -40,15 +41,28 @@ const moduleHost = globalThis as unknown as Record<symbol, Map<string, Promise<v
 const loadedModules: Map<string, Promise<void>> =
   moduleHost[LOADED_MODULES_SYMBOL] ?? (moduleHost[LOADED_MODULES_SYMBOL] = new Map());
 
+// Node reports a module's real path in import.meta.url, so a runner that
+// registers residentModule from it names /private/var/... on macOS while
+// fabric.json may name /var/.... Resolve symlinks so both spellings compare
+// equal and load once; keep the plain resolved path when the file is missing.
+const realModulePath = (filePath: string): string => {
+  const resolved = path.resolve(filePath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+};
+
 export const canonicalRunnerModuleUrl = (specifier: string): string => {
   if (specifier.startsWith("file:")) {
     try {
-      return pathToFileURL(path.resolve(fileURLToPath(specifier))).href;
+      return pathToFileURL(realModulePath(fileURLToPath(specifier))).href;
     } catch {
       return new URL(specifier).href;
     }
   }
-  return pathToFileURL(path.resolve(specifier)).href;
+  return pathToFileURL(realModulePath(specifier)).href;
 };
 
 export const loadRunnerModule = (specifier: string): Promise<void> => {
