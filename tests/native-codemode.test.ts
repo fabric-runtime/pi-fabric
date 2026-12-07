@@ -233,6 +233,28 @@ describe("native Pi codemode bridge", () => {
     const results = await Promise.all([f.run(source), f.run(source)]);
     expect(results.filter(result => result.success)).toHaveLength(1); expect(results.find(result=>!result.success)?.error).toMatch(/stale/); expect(f.append).toHaveBeenCalledTimes(1);
   });
+  it("allows usage entries appended during script execution without failing store commit", async () => {
+    const f = fixture();
+    await f.run('store("seed", 1);');
+    f.registry.classify.mockImplementation(async () => {
+      const parentId = f.branch().at(-1)?.id ?? null;
+      f.branch().push({
+        type: "usage",
+        id: "usage-during-script",
+        parentId,
+        timestamp: new Date().toISOString(),
+        kind: "subagent",
+        provider: "test",
+        model: "bool",
+        usage,
+      });
+      f.setLeaf("usage-during-script");
+      return { provider: "test", model: "bool", stopReason: "stop", answers: {}, usage } as any;
+    });
+    const result = await f.run(`store("kept", 42); await models.classify({provider:"test",id:"bool"}, ${question});`);
+    expect(result.success, result.error).toBe(true);
+    expect(f.append).toHaveBeenCalledTimes(2);
+  });
   it("keeps native namespace instructions separate and only for visible tools", () => {
     const action = {ref:"extensions.demo",name:"demo",provider:"extensions",description:"tool",inputSchema:{},risk:"read"} as const;
     const catalog = { registeredTools: () => [{definition:{name:"demo",label:"Demo",exposure:"codemode",namespace:{name:"example",description:"short",instructions:"long instructions"}}}] } as any;

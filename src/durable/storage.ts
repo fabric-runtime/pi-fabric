@@ -132,6 +132,12 @@ async function acquire(canonical: string, forget: () => void): Promise<{ storage
       };
       Object.defineProperty(fs, method, { value: guarded });
     }
+    const originalFlushDir = fs.flushDir.bind(fs);
+    fs.flushDir = async (path, context) => {
+      if (resolve(path) !== store) throw new Error(`Durable directory escapes storage: ${path}`);
+      if (!(await lstat(store)).isDirectory()) throw new Error("Durable store directory was replaced");
+      return originalFlushDir(path, context);
+    };
     const truncate = fs.truncateFile.bind(fs);
     fs.truncateFile = async (path, size, context) => {
       await checked(path);

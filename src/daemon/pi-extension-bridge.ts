@@ -25,6 +25,7 @@ import type {
   RegisteredCommand,
   RegisteredTool,
   ToolDefinition,
+  UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import {
   CompactionTask,
@@ -101,6 +102,20 @@ export interface BridgedCustomEntry {
   customType: string;
   data?: JsonValue;
 }
+
+interface BridgedUsageEntry {
+  type: "usage";
+  id: string;
+  parentId: string | null;
+  timestamp: string;
+  kind: string;
+  provider: string;
+  model: string;
+  usage: JsonValue;
+  note?: string;
+}
+
+type BridgedSessionEntry = BridgedCustomEntry | BridgedUsageEntry;
 
 export interface PiExtensionFactoryEntry {
   name?: string;
@@ -399,7 +414,7 @@ interface ConversationBridgeState {
   sessionName?: string | undefined;
   eventBus: MiniEventBus;
   instances: ScopedExtensionInstance[];
-  entries: BridgedCustomEntry[];
+  entries: BridgedSessionEntry[];
   dirtyEntries: boolean;
   lastSystemPromptOverride?: string;
   pendingUserMessages: string[];
@@ -446,15 +461,19 @@ function normalizeToolContent(content: unknown): Array<TextContent | ImageConten
   return out;
 }
 
-function readEntriesFromDoc(raw: Readonly<JsonObject> | undefined): BridgedCustomEntry[] {
+function readEntriesFromDoc(raw: Readonly<JsonObject> | undefined): BridgedSessionEntry[] {
   const arr = (raw as { entries?: unknown } | undefined)?.entries;
   if (!Array.isArray(arr)) return [];
   return arr.filter(
-    (item): item is BridgedCustomEntry =>
-      typeof item === "object" &&
-      item !== null &&
-      (item as Partial<BridgedCustomEntry>).type === "custom" &&
-      typeof (item as Partial<BridgedCustomEntry>).customType === "string",
+    (item): item is BridgedSessionEntry => {
+      if (typeof item !== "object" || item === null) return false;
+      const entry = item as Record<string, unknown>;
+      if (entry.type === "custom") return typeof entry.customType === "string";
+      if (entry.type === "usage") {
+        return typeof entry.kind === "string" && typeof entry.provider === "string" && typeof entry.model === "string";
+      }
+      return false;
+    },
   );
 }
 
@@ -648,6 +667,7 @@ function createScopedExtensionApi(params: {
   onRegisterVirtualModel?: (definition: unknown) => void;
   onUnregisterVirtualModel?: (provider: string, id: string) => void;
   onAppendEntry: (customType: string, data?: unknown) => void;
+  onAppendUsage?: (record: UsageRecord) => void;
   onSendMessage: (content: string, deliverAs?: "steer" | "followUp") => void;
   onSetActiveTools?: (tools: string[]) => void;
   onSetModel?: (model: Model<Api>) => Promise<boolean>;
@@ -766,6 +786,9 @@ function createScopedExtensionApi(params: {
     },
     appendEntry(customType: string, data?: unknown): void {
       params.onAppendEntry(customType, data);
+    },
+    appendUsage(record: UsageRecord): void {
+      params.onAppendUsage?.(record);
     },
     setSessionName(name: string): void {
       localSessionName = name;
@@ -1488,6 +1511,21 @@ export async function createPiExtensionBridge(
             timestamp: new Date().toISOString(),
             customType,
             ...(data !== undefined ? { data: safeJsonValue(data) } : {}),
+          });
+          state.dirtyEntries = true;
+        },
+        onAppendUsage: (record) => {
+          const prev = state.entries.at(-1);
+          state.entries.push({
+            type: "usage",
+            id: `ext-${state.entries.length + 1}`,
+            parentId: prev?.id ?? null,
+            timestamp: new Date().toISOString(),
+            kind: record.kind,
+            provider: record.provider,
+            model: record.model,
+            usage: safeJsonValue(record.usage),
+            ...(record.note !== undefined ? { note: record.note } : {}),
           });
           state.dirtyEntries = true;
         },

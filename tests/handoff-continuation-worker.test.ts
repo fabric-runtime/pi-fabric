@@ -30,7 +30,6 @@ describe.skipIf(!fs.existsSync(workerPath))("real trajectory executor continuati
     fs.writeFileSync(path.join(directory, "partial.txt"), "already done");
     fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({
       extensions: [path.resolve("tests/fixtures/handoff-continuation-extension.ts")],
-      enableInstallTelemetry: false,
     }));
     fs.writeFileSync(path.join(agentDir, "fabric.json"), JSON.stringify({
       fullCodeMode: true,

@@ -101,18 +101,41 @@ describe("durable worker exclusive storage (real Node SQLite)", () => {
       const fs = (await import('node:fs/promises')).default;
       const { syncBuiltinESMExports } = await import('node:module');
       const original = fs.open;
+      let armed = false;
       fs.open = async (...args) => {
         const file = await original(...args);
-        if (String(args[0]).endsWith('main.jsonl')) file.sync = async () => { throw new Error('flush denied'); };
+        if (armed && String(args[0]).endsWith('main.jsonl')) file.sync = async () => { throw new Error('flush denied'); };
         return file;
       };
       syncBuiltinESMExports();
       const owner = await acquire(join(process.cwd(), 'flush-failure'));
+      armed = true;
       const writes = [{ type: 'conversation', value: { id: await owner.storage.mintId() } }];
       await assert.rejects(commitWrites(owner.storage, writes, context), /poisoned/);
       await assert.rejects(commitWrites(owner.storage, writes, context), /poisoned/);
       await owner.storage.close(context);
       await owner.release();
+    `);
+  });
+
+  it("fails open closed and releases the lease when initial main.jsonl flush fails", () => {
+    run(`
+      const fs = (await import('node:fs/promises')).default;
+      const { syncBuiltinESMExports } = await import('node:module');
+      const original = fs.open;
+      let failOpenFlush = true;
+      fs.open = async (...args) => {
+        const file = await original(...args);
+        if (failOpenFlush && String(args[0]).endsWith('main.jsonl')) file.sync = async () => { throw new Error('open flush denied'); };
+        return file;
+      };
+      syncBuiltinESMExports();
+      const dir = join(process.cwd(), 'open-flush-failure');
+      await assert.rejects(acquire(dir), /open flush denied/);
+      failOpenFlush = false;
+      const recovered = await acquire(dir);
+      await recovered.storage.close(context);
+      await recovered.release();
     `);
   });
 

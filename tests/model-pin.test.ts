@@ -202,7 +202,7 @@ describe.skipIf(!fs.existsSync(workerPath) || !fs.existsSync(path.resolve("dist/
     fs.mkdirSync(agentDir);
     const before = options.order === "before";
     fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({
-      extensions: before ? [] : [path.resolve(extension)], enableInstallTelemetry: false, ...options.settings,
+      extensions: before ? [] : [path.resolve(extension)], ...options.settings,
     }));
     let sessionFile: string | undefined;
     if (options.seeded) {
