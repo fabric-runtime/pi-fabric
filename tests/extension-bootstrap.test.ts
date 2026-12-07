@@ -62,7 +62,9 @@ describe("extension-only bootstrap", () => {
     vi.resetModules();
     compilerLoaded.mockClear();
     const { default: register, FABRIC_MANAGED_HOST_VERSION } = await import("../src/extension-bootstrap.js");
+    const { FABRIC_MANAGED_HOST_VERSION: indexManagedHostVersion } = await import("../src/extension.js");
     expect(FABRIC_MANAGED_HOST_VERSION).toBe(2);
+    expect(FABRIC_MANAGED_HOST_VERSION).toBe(indexManagedHostVersion);
     const host = fixture();
     const originalRegister = host.pi.registerTool;
     await register(host.pi);

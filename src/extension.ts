@@ -15,7 +15,6 @@ import { isPiMcpResourceToolName, isSelectedNativeMcpTool } from "./core/native-
 import { installRegisteredToolCapture } from "./capture/interceptor.js";
 import { registerFabricCommand } from "./commands/fabric.js";
 import { resolveAgentDir } from "./core/agent-dir.js";
-import { FileLockTimeoutError } from "./core/file-lock.js";
 import { settleLifecyclePublication } from "./core/lifecycle-settlement.js";
 import { setActiveCompiledSurface } from "./entropy/active.js";
 import {
@@ -758,7 +757,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     if (!current()) return false;
     const entropy = await import("./entropy/index.js");
     if (!current()) return false;
-    const { entropyRepairRows,
+    const { entropyRepairRows, FileLockTimeoutError,
       liveSurfaceSnapshot, loadCompiledSurfaceAsync, saveCompiledSurfaceAsync,
       sessionWindowEvidenceAsync } = entropy;
     let retry = false;

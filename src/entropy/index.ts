@@ -1,3 +1,4 @@
+export { FileLockTimeoutError } from "../core/file-lock.js";
 export * from "./types.js";
 export * from "./normal-form.js";
 export * from "./fingerprint.js";

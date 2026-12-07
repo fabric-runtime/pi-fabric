@@ -46,6 +46,7 @@ const stable = [
   "cli/host/bootstrap.js",
 ];
 const lazy = [
+  "extension.js",
   "extension-copy.js",
   "durable/worker-host.js",
   "native-discovery.js",
@@ -268,8 +269,9 @@ const validator = readFileSync(join(dist, "worker/result.js"), "utf8");
 if ([...validator.matchAll(staticImport)].length || /\bimport\s*\(/.test(validator)) {
   throw new Error("Worker validator must be self-contained");
 }
-// Measure the entry Pi actually loads, including every shared static chunk.
-const startupFiles = staticClosure(ownExtensions.map(inDist));
+// Measure the entry Pi actually loads, including its bootstrap target
+// (dist/extension.js) and every shared static chunk.
+const startupFiles = staticClosure([...ownExtensions.map(inDist), join(dist, "extension.js")]);
 const startupBytes = [...startupFiles].reduce((sum, file) => sum + Buffer.byteLength(readFileSync(file)), 0);
 if (startupBytes > 1000 * 1024 || startupFiles.size > 41) {
   throw new Error(`Startup static graph grew beyond its budget: ${startupBytes} bytes in ${startupFiles.size} files`);
@@ -291,6 +293,14 @@ for (const file of startupFiles) {
       throw new Error(`Startup imports the Pi SDK at runtime from ${file}; use import type or src/core/host-sdk.ts`);
     }
   }
+}
+// extension-bootstrap.js throws before chunk load on compiled hosts so jiti
+// re-enters its virtualModules realm for that tiny file alone (#342).
+const bootstrapStaticImports = [...readFileSync(join(dist, "extension-bootstrap.js"), "utf8").matchAll(staticImport)];
+if (bootstrapStaticImports.length > 0) {
+  throw new Error(
+    `extension-bootstrap.js must have no static imports (would evaluate before compiled-host jiti delegation): ${bootstrapStaticImports.map((match) => match[1]).join(", ")}`,
+  );
 }
 // The same holds after startup. Managed installs omit host peers, so a bare SDK
 // import in a natively loaded lazy module has nothing on disk to resolve: the

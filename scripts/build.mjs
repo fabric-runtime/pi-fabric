@@ -65,6 +65,7 @@ const primaryEntryPoints = [
 // path lets a session that loaded the previous index resolve delayed modules
 // after the installed package is replaced, while preserving lazy evaluation.
 const lazyEntryPoints = [
+  "src/extension.ts",
   "src/extension-copy.ts",
   // Herdr agent status; loaded at the first agent run inside Herdr.
   "src/agents/herdr-status.ts",

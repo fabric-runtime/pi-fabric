@@ -285,11 +285,23 @@ const extensionRunnerConstructors = async (): Promise<ExtensionRunnerConstructor
   return constructors.size > 0 ? [...constructors] : inRealmExtensionRunner();
 };
 
-// The markers of Pi's own test (config.ts isBunBinary): Bun runs a compiled
-// binary from a virtual file system, /$bunfs/root/pi on POSIX and
-// B:/~BUN/root/pi on Windows, and argv[1] names that virtual entry.
-const isCompiledPiBinary = (cli: string | undefined = process.argv[1]): boolean =>
-  typeof cli === "string" && /\$bunfs|~BUN|%7EBUN/.test(cli);
+// The markers of Pi's own compiled-host checks (config.ts isBunBinary,
+// loader.ts isNodeSeaBinary): Bun runs a compiled binary from a virtual file
+// system (/$bunfs/root/pi on POSIX, B:/~BUN/root/pi on Windows), and Node SEA
+// binaries report process.features.sea / node:sea isSea().
+const isCompiledPiBinary = (cli: string | undefined = process.argv[1]): boolean => {
+  if (typeof cli === "string" && /\$bunfs|~BUN|%7EBUN/.test(cli)) return true;
+  const features = (process as unknown as { features?: { sea?: unknown } }).features;
+  if (features?.sea === true) return true;
+  try {
+    const getBuiltin = (process as unknown as {
+      getBuiltinModule?: (id: string) => { isSea?: () => boolean } | undefined;
+    }).getBuiltinModule;
+    return getBuiltin?.("node:sea")?.isSea?.() === true;
+  } catch {
+    return false;
+  }
+};
 
 const inRealmExtensionRunner = async (): Promise<ExtensionRunnerConstructor[]> => {
   try {
@@ -321,10 +333,14 @@ export const installRegisteredToolCapture = async (
     } catch { /* Diagnostics must not interrupt capture. */ }
   };
   const hubs = (await extensionRunnerConstructors()).map(captureHub);
+  const hostSdkLoader = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-fabric.hostSdkLoader")];
+  const jitiMapped = typeof hostSdkLoader === "function" &&
+    (hostSdkLoader as unknown as Record<symbol, unknown>)[Symbol.for("pi-fabric.hostSdkLoader.jiti")] === true;
   trace("install", {
     hubs: hubs.length,
     compiled: isCompiledPiBinary(),
-    mappedLoader: typeof (globalThis as Record<symbol, unknown>)[Symbol.for("pi-fabric.hostSdkLoader")] === "function",
+    mappedLoader: typeof hostSdkLoader === "function",
+    jitiMapped,
   });
   // No class to observe means no refresh will ever supply the runner.
   if (hubs.length === 0) options.catalog.markRunnerUnavailable();
