@@ -131,6 +131,8 @@ const retryHarness = async (hasUI = false) => {
     },
     shutdown: (reason = "quit") => emit(harness.handlers, "session_shutdown", { reason }, context),
     restart: () => emit(harness.handlers, "session_start", {}, context),
+    beforeSwitch: () => emit(harness.handlers, "session_before_switch", {}, context),
+    beforeFork: () => emit(harness.handlers, "session_before_fork", {}, context),
   };
 };
 
@@ -281,6 +283,51 @@ describe("entropy background scheduler", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(update).toHaveBeenCalledTimes(1);
     await harness.shutdown();
+  });
+
+  it("cancels queued retries on session_before_switch and session_before_fork (#309)", async () => {
+    const harness = await retryHarness();
+    const { update } = mockRetryIO();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await harness.trigger();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+    await harness.beforeSwitch();
+    expect(vi.getTimerCount()).toBe(0);
+    await harness.trigger();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(1);
+    await harness.beforeFork();
+    expect(vi.getTimerCount()).toBe(0);
+    await harness.shutdown();
+  });
+
+  it("quietly abandons entropy compiles when a captured ctx becomes stale (#309)", async () => {
+    const harness = await retryHarness();
+    mockRetryIO();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(harness.context.sessionManager, "getSessionFile").mockImplementation(() => {
+      throw new Error("This extension ctx is stale after session replacement or reload");
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await harness.trigger();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(warn).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    await harness.shutdown();
+  });
+
+  it("ignores late turn_end scheduling once session_shutdown has begun (#309)", async () => {
+    const harness = await retryHarness();
+    const { update } = mockRetryIO();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await harness.shutdown("reload");
+    await harness.trigger();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(update).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each(["restart", "shutdown"] as const)("does not rearm a retry completing during %s", async (action) => {

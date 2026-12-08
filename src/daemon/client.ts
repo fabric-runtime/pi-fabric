@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -183,12 +183,14 @@ export class FabricDaemonClient {
     fs.mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
 
     const deadline = Date.now() + (options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS);
-    const lockToken = `start-${process.pid}-${Date.now()}`;
+    const lockToken = `start-${process.pid}-${Date.now()}-${randomUUID()}`;
     let launched = false;
+    let spawnedExit: { code: number | null; signal: NodeJS.Signals | null; error?: Error } | undefined;
 
     while (Date.now() < deadline) {
       const live = await FabricDaemonClient.connectExisting(options);
       if (live) return live;
+      if (spawnedExit) break;
 
       if (!launched) {
         reapStaleShortLock(paths.lockPath, { staleMs: 15_000 });
@@ -196,8 +198,24 @@ export class FabricDaemonClient {
           try {
             const recheck = await FabricDaemonClient.connectExisting(options);
             if (recheck) return recheck;
-            await FabricDaemonClient.#spawnDaemon(paths, options);
+            const child = await FabricDaemonClient.#spawnDaemon(paths, options);
+            child.once("exit", (code, signal) => {
+              spawnedExit = { code, signal };
+            });
+            child.once("error", (error) => {
+              spawnedExit = { code: null, signal: null, error };
+            });
+            child.unref();
             launched = true;
+
+            // Hold start.lock until the spawned daemon is reachable (or exits)
+            // so concurrent cold starts never race to spawn duplicate daemons.
+            while (Date.now() < deadline) {
+              const spawnedReady = await FabricDaemonClient.connectExisting(options);
+              if (spawnedReady) return spawnedReady;
+              if (spawnedExit) break;
+              await delay(50);
+            }
           } finally {
             releaseShortLock(paths.lockPath, lockToken);
           }
@@ -205,6 +223,9 @@ export class FabricDaemonClient {
       }
       await delay(50);
     }
+
+    const lateReady = await FabricDaemonClient.connectExisting(options);
+    if (lateReady) return lateReady;
 
     const logTail = (() => {
       try {
@@ -218,7 +239,7 @@ export class FabricDaemonClient {
     );
   }
 
-  static async #spawnDaemon(paths: DaemonPaths, options: DaemonClientOptions): Promise<void> {
+  static async #spawnDaemon(paths: DaemonPaths, options: DaemonClientOptions): Promise<ChildProcess> {
     const entry = resolveDaemonEntry("bootstrap", import.meta.url);
     const runtime = await resolveScriptRuntime({ requireNode: true });
     const args: string[] = [
@@ -236,12 +257,11 @@ export class FabricDaemonClient {
 
     const logFd = fs.openSync(paths.logPath, "a", 0o600);
     try {
-      const child = spawn(runtime, args, {
+      return spawn(runtime, args, {
         detached: true,
         stdio: ["ignore", logFd, logFd],
         windowsHide: true,
       });
-      child.unref();
     } finally {
       fs.closeSync(logFd);
     }

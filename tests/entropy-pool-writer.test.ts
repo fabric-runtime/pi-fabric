@@ -110,4 +110,59 @@ describe("observation pool writer", () => {
     // single stall of this thread while it runs.
     expect(delay.max / 1e6).toBeLessThan(Math.max(50, elapsed / 2));
   });
+
+  it.skipIf(!dist)("completes updates when the idle worker closes during summarization (#432)", async () => {
+    const dir = agentDir();
+    const writer = new dist!.ObservationPoolWriter(undefined, 50);
+    writers.push(writer);
+    const realClose = writer.close.bind(writer);
+    let releaseClosed!: () => void;
+    const closed = new Promise<void>((resolve) => { releaseClosed = resolve; });
+    writer.close = async () => {
+      await realClose();
+      releaseClosed();
+    };
+    let calls = 0;
+    const cache = {
+      async summarize() {
+        const n = ++calls;
+        if (n === 2) {
+          await closed;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        return [{
+          file: `synthetic-window-${n}`,
+          summary: { digest: `synthetic-digest-${n}`, counts: {} },
+        }];
+      },
+    } as unknown as SessionObservationCache;
+
+    await expect(writer.update(dir, [], cache)).resolves.toEqual({ written: true });
+    expect(writer.inProcess).toBe(false);
+    await expect(writer.update(dir, [], cache)).resolves.toEqual({ written: true });
+    expect(writer.inProcess).toBe(false);
+    const loaded = await dist!.loadObservationPoolAsync(dir);
+    expect(loaded.error).toBeUndefined();
+    expect(loaded.file?.tracked.map((entry) => entry.digest)).toEqual([
+      "synthetic-digest-1",
+      "synthetic-digest-2",
+    ]);
+  });
+
+  it("settles an in-flight worker update promptly when close() is called (#432)", async () => {
+    const dir = agentDir();
+    const hangingWorker = path.join(dir, "hanging-worker.mjs");
+    fs.writeFileSync(
+      hangingWorker,
+      'import { parentPort } from "node:worker_threads"; parentPort?.on("message", () => {});\n',
+    );
+    const writer = new ObservationPoolWriter(pathToFileURL(hangingWorker), 60_000);
+    writers.push(writer);
+    const cache = new SessionObservationCache();
+    const pending = writer.update(dir, windows(1, 2, 1), cache);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await writer.close();
+    await expect(pending).rejects.toThrow("Observation pool writer closed");
+    expect(writer.inProcess).toBe(false);
+  });
 });

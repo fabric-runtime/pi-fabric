@@ -28,8 +28,10 @@ export const fabricToolLoadout = (
   options: { nativeProfile?: boolean } = {},
 ): ToolLoadoutChanges | undefined => {
   if (!exclusive) return undefined;
+  const fabric = loadout.declared.find((tool) => tool.name === FABRIC_TOOL_NAME);
+  if (!fabric) return undefined;
   const hiddenDeclarations = loadout.registered.map((tool) => tool.name)
-    .filter((name) => name !== "fabric_exec" && !foreground.includes(name));
+    .filter((name) => name !== FABRIC_TOOL_NAME && !foreground.includes(name));
   const hidden = new Set(hiddenDeclarations);
   // "codemode script" lines describe nativeTools.* results (and tools.* in the
   // native profile), not pi.*/extensions.*, which resolve Fabric results and reject.
@@ -43,10 +45,9 @@ export const fabricToolLoadout = (
     return hidden.has(tool.name) && rules.length > 0
       ? [`${tool.name}:`, ...rules.map((rule) => `- ${label(rule)}`)] : [];
   });
-  const fabric = loadout.declared.find((tool) => tool.name === "fabric_exec");
   return {
     hiddenDeclarations,
-    ...(fabric && guidelines.length > 0 ? { descriptions: {
+    ...(guidelines.length > 0 ? { descriptions: {
       fabric_exec: `${fabric.description}\n\nGuidelines for tools called inside fabric_exec:\n${guidelines.join("\n")}`,
     } } : {}),
   };
@@ -68,7 +69,7 @@ export const fabricToolPlacement = (input: {
   foreground?: readonly string[];
 }): FabricToolPlacementResultV1 => {
   const active = new Set(input.active);
-  const exclusive = input.mode !== "orchestration";
+  const exclusive = input.mode !== "orchestration" && active.has(FABRIC_TOOL_NAME);
   const tools: Record<string, FabricToolPlacement> = {};
   const programCallable: string[] = [];
   for (const name of input.tools ?? input.registered) {
@@ -246,7 +247,7 @@ export class FabricToolOwnership {
     const active = this.host.getActiveTools();
     if (active.includes(FABRIC_TOOL_NAME)) return false;
     this.host.setActiveTools([...active, FABRIC_TOOL_NAME]);
-    return true;
+    return this.host.getActiveTools().includes(FABRIC_TOOL_NAME);
   }
 
   // Native prepareLoadout owns visibility. No active tools were removed, so

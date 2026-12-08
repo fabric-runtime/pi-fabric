@@ -703,4 +703,24 @@ describe("Fabric agent list", () => {
     expect(widget.render(100).join("\n")).not.toContain("↓ to manage");
     expect(widget.handleMouse({ type: "click", button: "left", x: 0, y: 2, screenX: 0, screenY: 2, width: 100, height: 3, shift: false, alt: false, ctrl: false })).toBeUndefined();
   });
+
+  it("renders and handles interaction when wrapped in a Proxy (#463)", () => {
+    const { widget, opened } = setup();
+    const proxy = new Proxy(widget, {});
+    const lines = proxy.render(120);
+    expect(lines.length).toBeGreaterThan(1);
+    expect(proxy.hasChanged()).toBe(false);
+    expect(proxy.hasRows()).toBe(true);
+    proxy.focused = true;
+    proxy.selectFirst();
+    proxy.handleInput("\x1b[B");
+    proxy.handleInput("\r");
+    expect(opened.length).toBe(1);
+    expect(proxy.handleMouse({
+      type: "move", button: "none", x: 4, y: 2, screenX: 4, screenY: 2,
+      width: 120, height: lines.length, shift: false, alt: false, ctrl: false,
+    })).toMatchObject({ handled: true });
+    proxy.invalidate();
+    expect(proxy.render(120).length).toBe(lines.length);
+  });
 });

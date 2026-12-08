@@ -9,6 +9,8 @@ export type { FabricManagedHostOptions } from "./managed-host.js";
 
 const HOST_SDK_LOADER_KEY = Symbol.for("pi-fabric.hostSdkLoader");
 const HOST_SDK_LOADER_JITI_KEY = Symbol.for("pi-fabric.hostSdkLoader.jiti");
+const JITI_IMPORT_KEY = Symbol.for("pi-fabric.jitiImport");
+const JITI_REQUIRE_KEY = Symbol.for("pi-fabric.jitiRequire");
 
 const isCompiledHost = (): boolean => {
   const cli = process.argv[1];
@@ -42,6 +44,23 @@ declare const jitiImport: unknown;
 const inJiti = typeof jitiImport === "function";
 if (isCompiledHost() && !inJiti && typeof module !== "object") {
   throw new Error("pi-fabric: delegate extension-bootstrap to jiti virtualModules realm");
+}
+if (inJiti) {
+  // Expose jiti's package-JSON-aware loaders to natively loaded chunks (such as
+  // optional Shiki highlighting) on compiled hosts where Bun's native resolver
+  // cannot follow package.json exports (#445). Read module.require rather than
+  // calling bare require() so esbuild keeps extension-bootstrap free of static
+  // helper imports.
+  (globalThis as Record<symbol, unknown>)[JITI_IMPORT_KEY] ??=
+    (specifier: string) => (jitiImport as (id: string) => Promise<unknown>)(specifier);
+  const jitiModule = typeof module === "object" && module !== null
+    ? (module as { require?: unknown })
+    : undefined;
+  if (typeof jitiModule?.require === "function") {
+    const jitiRequire = jitiModule.require as (id: string) => unknown;
+    (globalThis as Record<symbol, unknown>)[JITI_REQUIRE_KEY] ??=
+      (specifier: string) => jitiRequire(specifier);
+  }
 }
 
 const { createFabricExtension } = await import("./extension.js");

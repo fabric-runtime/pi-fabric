@@ -16,9 +16,9 @@ export interface ResultRowBalance {
 export type LimitRenderer = (limit: number, width: number) => readonly string[];
 
 export class HiddenRowBorrowingComponent implements Component {
-  #cachedWidth: number | undefined;
-  #cachedDeficit: number | undefined;
-  #cachedRows: string[] | undefined;
+  private cachedWidth: number | undefined;
+  private cachedDeficit: number | undefined;
+  private cachedRows: string[] | undefined;
 
   constructor(
     private readonly baseLimit: number,
@@ -30,11 +30,11 @@ export class HiddenRowBorrowingComponent implements Component {
   render(width: number): string[] {
     const deficit = resultRowDeficit(this.balance, width);
     if (
-      this.#cachedWidth === width &&
-      this.#cachedDeficit === deficit &&
-      this.#cachedRows
+      this.cachedWidth === width &&
+      this.cachedDeficit === deficit &&
+      this.cachedRows
     ) {
-      return this.#cachedRows;
+      return this.cachedRows;
     }
 
     const base = this.renderLimit(this.baseLimit, width);
@@ -53,16 +53,16 @@ export class HiddenRowBorrowingComponent implements Component {
     }
     // Upstream components (pi's Text wrap) can overproduce at tiny widths;
     // never emit a row wider than the requested width (issue #84).
-    this.#cachedWidth = width;
-    this.#cachedDeficit = deficit;
-    this.#cachedRows = best.map((row) => truncateToWidth(row, Math.max(1, width)));
-    return this.#cachedRows;
+    this.cachedWidth = width;
+    this.cachedDeficit = deficit;
+    this.cachedRows = best.map((row) => truncateToWidth(row, Math.max(1, width)));
+    return this.cachedRows;
   }
 
   invalidate(): void {
-    this.#cachedWidth = undefined;
-    this.#cachedDeficit = undefined;
-    this.#cachedRows = undefined;
+    this.cachedWidth = undefined;
+    this.cachedDeficit = undefined;
+    this.cachedRows = undefined;
   }
 }
 

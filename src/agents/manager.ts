@@ -678,6 +678,36 @@ const failedRecord = (
   };
 };
 
+const WINDOWS_EXTENDED_PREFIX_RE = /^\\\\\?\\(?=[A-Za-z]:\\)/;
+
+const realFsPath = (targetPath: string): string | undefined => {
+  try {
+    const nativeReal = process.platform === "win32"
+      ? fs.realpathSync.native(targetPath).replace(WINDOWS_EXTENDED_PREFIX_RE, "")
+      : fs.realpathSync.native(targetPath);
+    if (!(process.platform === "win32" && nativeReal.startsWith("\\\\"))) return nativeReal;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return undefined;
+  }
+  try {
+    const real = fs.realpathSync(targetPath);
+    if (!(process.platform === "win32" && real.startsWith("\\\\"))) return real;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+};
+
+const canonicalWorkerPath = (workerPath: string): string => {
+  const resolved = path.resolve(workerPath);
+  const direct = realFsPath(resolved);
+  if (direct !== undefined) return direct;
+  const parent = realFsPath(path.dirname(resolved));
+  const normalized = parent !== undefined ? path.join(parent, path.basename(resolved)) : resolved;
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+};
+
 export class AgentManager {
   readonly #runs = new Map<string, ManagedAgent>();
   readonly #semaphore: AgentAdmission;
@@ -815,10 +845,15 @@ export class AgentManager {
       path.basename(this.#runRoot) === "nested" &&
       path.basename(path.dirname(this.#runRoot)) === this.#parentLineage.runId;
     this.#retention = options.retention ?? DEFAULT_FABRIC_CONFIG.retention;
-    this.#hasCustomWorkerPath = options.workerPath !== undefined;
+    const defaultWorkerPath = fileURLToPath(new URL("../worker.js", import.meta.url));
+    this.#workerPath = options.workerPath ?? defaultWorkerPath;
+    // The Pi extension and resident host pass Fabric's own packaged worker.js
+    // explicitly; only a path resolving to a different file counts as custom
+    // for shared-daemon eligibility (#504).
+    this.#hasCustomWorkerPath =
+      options.workerPath !== undefined &&
+      canonicalWorkerPath(options.workerPath) !== canonicalWorkerPath(defaultWorkerPath);
     this.#sharedDaemonOptions = options.sharedDaemon;
-    this.#workerPath =
-      options.workerPath ?? fileURLToPath(new URL("../worker.js", import.meta.url));
     this.#fabricExtensionPath =
       options.fabricExtensionPath ?? fileURLToPath(new URL("../index.js", import.meta.url));
     this.#piBinary = resolvePiBinary(options.piBinary);

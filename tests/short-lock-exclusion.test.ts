@@ -213,6 +213,17 @@ describe("short-lock critical-section exclusion", () => {
     expect(fs.readdirSync(lock)).toEqual(["owner"]);
   });
 
+  it("publishes a complete owner atomically when hard links fail with EACCES (Termux)", () => {
+    const lock = lockIn();
+    const text = formatShortLockOwner("A");
+    vi.spyOn(fs, "linkSync").mockImplementation(() => {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    });
+    expect(tryAcquireShortLock(lock, text)).toBe(true);
+    expect(fs.readFileSync(path.join(lock, "owner"), "utf8")).toBe(text);
+    expect(fs.readdirSync(lock)).toEqual(["owner"]);
+  });
+
   it("fallback cannot publish into a replacement directory after its owner check", () => {
     const lock = lockIn();
     const held = formatShortLockOwner("A");

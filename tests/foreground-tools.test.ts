@@ -247,11 +247,15 @@ describe("FabricState.foregroundTools", () => {
 });
 
 describe("foreground extension wiring", () => {
-  const boot = async (config: Record<string, unknown>) => {
+  const boot = async (config: Record<string, unknown>, options: { allowlist?: readonly string[] } = {}) => {
     const { default: piFabric } = await import("../src/index.js");
     const { FABRIC_TOOL_PLACEMENT_EVENT } = await import("../src/protocol.js");
     const listeners = new Map<string, (value: unknown) => unknown>();
     const handlers = new Map<string, Array<(...args: never[]) => unknown>>();
+    const allowed = options.allowlist ? new Set(options.allowlist) : undefined;
+    let active = allowed
+      ? ["ask_user", "todo", "read", "grep", "find", "ls"].filter((name) => allowed.has(name))
+      : ["fabric_exec", "ask_user", "todo", "read"];
     const pi = {
       events: {
         emit: vi.fn(),
@@ -260,16 +264,17 @@ describe("foreground extension wiring", () => {
           return () => listeners.delete(channel);
         }),
       },
-      // No fabric_exec: the prompt-building before_agent_start handlers stay idle.
-      getActiveTools: vi.fn(() => ["ask_user", "todo", "read"]),
-      getAllTools: vi.fn(() => registered),
+      getActiveTools: vi.fn(() => [...active]),
+      getAllTools: vi.fn(() => allowed ? registered.filter((tool) => allowed.has(tool.name)) : registered),
       on: vi.fn((event: string, handler: (...args: never[]) => unknown) => {
         handlers.set(event, [...(handlers.get(event) ?? []), handler]);
       }),
       registerCommand: vi.fn(),
       registerMessageRenderer: vi.fn(),
       registerTool: vi.fn(),
-      setActiveTools: vi.fn(),
+      setActiveTools: vi.fn((names: string[]) => {
+        active = allowed ? names.filter((name) => allowed.has(name)) : [...names];
+      }),
     } as unknown as ExtensionAPI;
     await piFabric(pi);
     const fabricTool = (pi.registerTool as ReturnType<typeof vi.fn>).mock.calls
@@ -287,7 +292,7 @@ describe("foreground extension wiring", () => {
       cwd,
       hasUI: true,
       isProjectTrusted: () => true,
-      sessionManager: { getSessionId: () => sessionId },
+      sessionManager: { getSessionId: () => sessionId, getBranch: () => [], getEntries: () => [] },
       ui: { setStatus: vi.fn(), notify },
     } as unknown as ExtensionContext;
     const run = async (event: string, payload: unknown) => {
@@ -308,7 +313,7 @@ describe("foreground extension wiring", () => {
         type: "context_with_system",
         messages: [{ role: "system", content: "s", timestamp: 1 }],
       })).filter(Boolean) as Array<{ messages: Array<{ toolsAdded?: Array<{ name: string }> }> }>;
-      return projected!.messages[0]!.toolsAdded!.map((tool) => tool.name);
+      return projected?.messages[0]?.toolsAdded?.map((tool) => tool.name);
     };
     return {
       run, notify, placement, declared, hidden,
@@ -403,6 +408,32 @@ describe("foreground extension wiring", () => {
     host.setSession("session-2");
     await host.run("before_agent_start", agentStart);
     expect(host.notify).toHaveBeenCalledTimes(2);
+    await host.shutdown();
+  });
+
+  it("does not replace model tools when a session allowlist excludes fabric_exec (#441)", async () => {
+    const host = await boot(
+      { fullCodeMode: true, capture: { keepVisible: ["todo"] }, foreground: { tools: [entry("ask_user")] } },
+      { allowlist: ["read", "grep", "find", "ls"] },
+    );
+    const messages = [{
+      role: "system",
+      content: "s",
+      toolsAdded: [
+        { name: "read", description: "read", parameters: {} },
+        { name: "grep", description: "grep", parameters: {} },
+      ],
+      timestamp: 1,
+    }];
+    const results = (await host.run("context_with_system", { type: "context_with_system", messages })).filter(Boolean);
+    expect(results).toEqual([]);
+    expect(await host.declared()).toBeUndefined();
+    expect(host.placement(["read"])).toMatchObject({
+      mode: "full-code",
+      tools: { read: "model" },
+    });
+    await host.run("before_agent_start", agentStart);
+    expect(host.notify).not.toHaveBeenCalled();
     await host.shutdown();
   });
 });

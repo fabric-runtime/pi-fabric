@@ -70,6 +70,9 @@ export class ObservationPoolWriter {
     this.#idle = undefined;
     const worker = this.#worker;
     this.#worker = undefined;
+    const pending = this.#pending;
+    this.#pending = undefined;
+    pending?.reject(new Error("Observation pool writer closed"));
     await worker?.terminate();
   }
 
@@ -80,6 +83,16 @@ export class ObservationPoolWriter {
   ): Promise<{ written: boolean }> {
     const local = async () => ({ written: (await updateObservationPoolAsync(agentDir, windows, cache)).written });
     if (this.#inProcess) return local();
+    if (!this.#worker && this.workerUrl.protocol === "file:" && !fs.existsSync(fileURLToPath(this.workerUrl))) {
+      this.#inProcess = true;
+      return local();
+    }
+    // Finish cooperative summarization before acquiring the worker so an idle
+    // timer firing during summarize() cannot terminate the handle we post to.
+    const summaries = await cache.summarize(windows);
+    if (this.#inProcess) return local();
+    if (this.#idle) clearTimeout(this.#idle);
+    this.#idle = undefined;
     let worker: Worker;
     try {
       if (!this.#worker && this.workerUrl.protocol === "file:" && !fs.existsSync(fileURLToPath(this.workerUrl))) {
@@ -90,9 +103,6 @@ export class ObservationPoolWriter {
       this.#inProcess = true;
       return local();
     }
-    const summaries = await cache.summarize(windows);
-    if (this.#idle) clearTimeout(this.#idle);
-    this.#idle = undefined;
     worker.ref();
     try {
       return await new Promise<{ written: boolean }>((resolve, reject) => {

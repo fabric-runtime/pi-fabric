@@ -111,4 +111,24 @@ describe("shiki host-loader theme resolution (#46)", () => {
   it("returns undefined for an unknown theme id so callers fall back gracefully", async () => {
     expect(await resolveShikiThemeObject("not-a-real-theme")).toBeUndefined();
   });
+
+  it("falls back to compiled-host jitiImport when native dynamic import fails (#445)", async () => {
+    const { importShikiModule } = await import("../src/ui/shiki-catalog.js");
+    const JITI_IMPORT_KEY = Symbol.for("pi-fabric.jitiImport");
+    const fallbackMod = { createHighlighter: createHighlighterMock };
+    const jitiLoad = vi.fn(async (specifier: string) => {
+      expect(specifier).toBe("shiki");
+      return fallbackMod;
+    });
+    (globalThis as Record<symbol, unknown>)[JITI_IMPORT_KEY] = jitiLoad;
+    try {
+      const resolved = await importShikiModule("shiki", async () => {
+        throw new Error("Cannot find package 'shiki'");
+      });
+      expect(resolved).toBe(fallbackMod);
+      expect(jitiLoad).toHaveBeenCalledOnce();
+    } finally {
+      delete (globalThis as Record<symbol, unknown>)[JITI_IMPORT_KEY];
+    }
+  });
 });

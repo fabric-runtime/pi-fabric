@@ -300,52 +300,55 @@ export class FabricWidget implements Component, Focusable {
   ) {}
 
   /** Set by the TUI when the widget gains or loses keyboard focus. */
+  // Use TypeScript `private` fields/methods (not `#private`) so TUI hosts or
+  // extensions that wrap mounted components in a Proxy never hit private-brand
+  // Receiver TypeErrors (#463).
   focused = false;
-  #selectedId: string | undefined;
+  private selectedId: string | undefined;
   /** Row under the pointer; it draws like the selection, as Claude Code's hover does. */
-  #hoveredId: string | undefined;
+  private hoveredId: string | undefined;
   /** Selectable rows of the last render, with their line index below the spacer. */
-  #rows: Array<FabricWidgetRow & { line: number }> = [];
+  private rows: Array<FabricWidgetRow & { line: number }> = [];
   /** Rows above the header in the last render: the spacer, or none on a one-row budget. */
-  #spacerRows = 1;
-  #renderedInteraction: string | undefined;
-  get #scrollOffset(): number { return this.viewport.offset; }
-  set #scrollOffset(offset: number) { this.viewport.offset = offset; }
-  #maxScrollOffset = 0;
-  #followSelection = false;
+  private spacerRows = 1;
+  private renderedInteraction: string | undefined;
+  private get scrollOffset(): number { return this.viewport.offset; }
+  private set scrollOffset(offset: number) { this.viewport.offset = offset; }
+  private maxScrollOffset = 0;
+  private followSelection = false;
 
   /** Select the row on screen, or the first row; used when focus arrives from the keyboard. */
   selectDefault(): void {
-    const rows = this.#selectableRows();
-    if (rows.some((row) => row.id === this.#selectedId)) return;
+    const rows = this.selectableRows();
+    if (rows.some((row) => row.id === this.selectedId)) return;
     const viewing = this.interaction?.viewing?.();
-    this.#selectedId = rows.find((row) => row.id === viewing)?.id ?? rows[0]?.id;
-    this.#followSelection = true;
+    this.selectedId = rows.find((row) => row.id === viewing)?.id ?? rows[0]?.id;
+    this.followSelection = true;
   }
 
   /** Select the top row; ↓ from the editor lands on the row next to it. */
   selectFirst(): void {
-    this.#selectedId = this.#selectableRows()[0]?.id;
-    this.#followSelection = true;
+    this.selectedId = this.selectableRows()[0]?.id;
+    this.followSelection = true;
   }
 
   /** True while at least one row can take focus. */
   hasRows(): boolean {
-    return this.#selectableRows().length > 0;
+    return this.selectableRows().length > 0;
   }
 
-  #interactionKey(): string {
-    return `${this.focused}|${this.#selectedId ?? ""}|${this.#hoveredId ?? ""}|${this.#scrollOffset}|${this.#followSelection}|${this.interaction?.viewing?.() ?? ""}|${this.interaction?.collapseIdle?.() ?? ""}`;
+  private interactionKey(): string {
+    return `${this.focused}|${this.selectedId ?? ""}|${this.hoveredId ?? ""}|${this.scrollOffset}|${this.followSelection}|${this.interaction?.viewing?.() ?? ""}|${this.interaction?.collapseIdle?.() ?? ""}`;
   }
 
   handleInput(data: string): void {
     // The keyboard takes over from the pointer.
-    this.#hoveredId = undefined;
-    const rows = this.#selectableRows();
-    const index = Math.max(0, rows.findIndex((row) => row.id === this.#selectedId));
+    this.hoveredId = undefined;
+    const rows = this.selectableRows();
+    const index = Math.max(0, rows.findIndex((row) => row.id === this.selectedId));
     const select = (next: number): void => {
       const row = rows[Math.max(0, Math.min(rows.length - 1, next))];
-      if (row) { this.#selectedId = row.id; this.#followSelection = true; }
+      if (row) { this.selectedId = row.id; this.followSelection = true; }
     };
     if (matchesKey(data, "escape") || matchesKey(data, FABRIC_WIDGET_FOCUS_SHORTCUT)) {
       this.interaction?.release();
@@ -371,34 +374,34 @@ export class FabricWidget implements Component, Focusable {
     if (!this.interaction) return undefined;
     if (event.type === "wheel") {
       // Only this mounted component's bounds, never the editor/transcript or spacer.
-      if (event.x < 0 || event.x >= (this.#lastWidth ?? 0) ||
-        event.y < this.#spacerRows || event.y >= (this.#lastLines?.length ?? 0) ||
-        this.#maxScrollOffset === 0 || !Number.isFinite(event.wheelDelta) || !event.wheelDelta) return undefined;
-      const offset = Math.max(0, Math.min(this.#maxScrollOffset, this.#scrollOffset + Math.trunc(event.wheelDelta)));
-      const changed = offset !== this.#scrollOffset;
-      this.#scrollOffset = offset;
-      this.#followSelection = false;
-      this.#hoveredId = undefined;
+      if (event.x < 0 || event.x >= (this.lastWidth ?? 0) ||
+        event.y < this.spacerRows || event.y >= (this.lastLines?.length ?? 0) ||
+        this.maxScrollOffset === 0 || !Number.isFinite(event.wheelDelta) || !event.wheelDelta) return undefined;
+      const offset = Math.max(0, Math.min(this.maxScrollOffset, this.scrollOffset + Math.trunc(event.wheelDelta)));
+      const changed = offset !== this.scrollOffset;
+      this.scrollOffset = offset;
+      this.followSelection = false;
+      this.hoveredId = undefined;
       return { handled: true, render: changed };
     }
     // The spacer row, when drawn, sits above the header.
-    const row = this.#rows.find((candidate) => candidate.line === event.y - this.#spacerRows);
+    const row = this.rows.find((candidate) => candidate.line === event.y - this.spacerRows);
     if (event.type === "move") {
       // Native Main is not a keyboard row, but hovering its header must still
       // override the retained agent selection after a conversation closes.
       // The spacer and outside rows clear hover; pi-tui has no leave event.
-      const header = event.y === this.#spacerRows && (this.#lastLines?.length ?? 0) > this.#spacerRows;
+      const header = event.y === this.spacerRows && (this.lastLines?.length ?? 0) > this.spacerRows;
       const hoveredId = row?.id ?? (header ? HEADER_ROW : undefined);
-      if (hoveredId === this.#hoveredId) return { handled: true };
-      this.#hoveredId = hoveredId;
+      if (hoveredId === this.hoveredId) return { handled: true };
+      this.hoveredId = hoveredId;
       return { handled: true, render: true };
     }
     if (event.type === "press") return { handled: true };
     if (event.type !== "click" || event.button !== "left") return undefined;
-    this.#hoveredId = undefined;
+    this.hoveredId = undefined;
     // Only a row takes focus; a click elsewhere leaves the editor focused.
     if (!row) return undefined;
-    this.#selectedId = row.id;
+    this.selectedId = row.id;
     // A click opens the row like Enter.
     if (this.interaction.open) {
       this.interaction.open(row);
@@ -408,17 +411,17 @@ export class FabricWidget implements Component, Focusable {
   }
 
   /** Focused keyboard traversal can scroll; pointer targets remain viewport-only. */
-  #selectableRows(): FabricWidgetRow[] {
-    const budget = this.#rowLimit();
+  private selectableRows(): FabricWidgetRow[] {
+    const budget = this.rowLimit();
     if (budget === 0) return [];
-    const plan = this.#planContent(this.snapshot());
+    const plan = this.planContent(this.snapshot());
     const body = Math.max(1, budget - (budget >= 2 ? 1 : 0));
-    const viewport = widgetViewport(plan.items.length, body - 1, this.#scrollOffset);
+    const viewport = widgetViewport(plan.items.length, body - 1, this.scrollOffset);
     return this.focused && body > 1 ? plan.rows : plan.rows.filter((row) => row.line === 0 ||
       (row.line > viewport.offset && row.line <= viewport.offset + viewport.windowRows));
   }
 
-  #rowLimit(width = this.#lastWidth): number {
+  private rowLimit(width = this.lastWidth): number {
     const limit = this.focused
       ? widgetFocusedRowLimit(this.maxRows, this.terminalRows?.())
       : widgetRowLimit(this.maxRows, this.terminalRows?.());
@@ -427,11 +430,11 @@ export class FabricWidget implements Component, Focusable {
       ? limit : Math.min(limit, Math.max(0, Math.floor(available)));
   }
 
-  #lastWidth: number | undefined;
-  #lastLimit: number | undefined;
-  #lastSnapshot: FabricDashboardSnapshot | undefined;
-  #lastLines: string[] | undefined;
-  #pending:
+  private lastWidth: number | undefined;
+  private lastLimit: number | undefined;
+  private lastSnapshot: FabricDashboardSnapshot | undefined;
+  private lastLines: string[] | undefined;
+  private pending:
     | { width: number; limit: number; snapshot: FabricDashboardSnapshot; lines: string[] }
     | undefined;
 
@@ -440,50 +443,50 @@ export class FabricWidget implements Component, Focusable {
     const snapshot = this.snapshot();
     // The pane can shrink between renders, so the row budget is part of the
     // cache key: a box measured against a taller terminal must not be reused.
-    const limit = this.#rowLimit(width);
-    const interactionChanged = this.#renderedInteraction !== this.#interactionKey();
-    if (interactionChanged) this.#pending = undefined;
+    const limit = this.rowLimit(width);
+    const interactionChanged = this.renderedInteraction !== this.interactionKey();
+    if (interactionChanged) this.pending = undefined;
     const lines =
       !interactionChanged &&
-      this.#pending?.width === width &&
-      this.#pending.limit === limit &&
-      this.#pending.snapshot === snapshot
-        ? this.#pending.lines
+      this.pending?.width === width &&
+      this.pending.limit === limit &&
+      this.pending.snapshot === snapshot
+        ? this.pending.lines
         : !interactionChanged &&
-            this.#lastWidth === width &&
-            this.#lastLimit === limit &&
-            this.#lastSnapshot === snapshot &&
-            this.#lastLines
-          ? this.#lastLines
-          : this.#renderLines(snapshot, width, limit);
-    this.#pending = undefined;
-    this.#renderedInteraction = this.#interactionKey();
-    this.#lastWidth = width;
-    this.#lastLimit = limit;
-    this.#lastSnapshot = snapshot;
-    this.#lastLines = lines;
+            this.lastWidth === width &&
+            this.lastLimit === limit &&
+            this.lastSnapshot === snapshot &&
+            this.lastLines
+          ? this.lastLines
+          : this.renderLines(snapshot, width, limit);
+    this.pending = undefined;
+    this.renderedInteraction = this.interactionKey();
+    this.lastWidth = width;
+    this.lastLimit = limit;
+    this.lastSnapshot = snapshot;
+    this.lastLines = lines;
     this.interaction?.rendered?.();
     return lines;
   }
 
   hasChanged(): boolean {
-    if (this.#lastWidth === undefined || this.#lastLines === undefined) return true;
+    if (this.lastWidth === undefined || this.lastLines === undefined) return true;
     const snapshot = this.snapshot();
-    const limit = this.#rowLimit();
-    const lines = this.#renderLines(snapshot, this.#lastWidth, limit);
-    this.#pending = { width: this.#lastWidth, limit, snapshot, lines };
+    const limit = this.rowLimit();
+    const lines = this.renderLines(snapshot, this.lastWidth, limit);
+    this.pending = { width: this.lastWidth, limit, snapshot, lines };
     return (
-      lines.length !== this.#lastLines.length ||
-      lines.some((line, index) => line !== this.#lastLines?.[index])
+      lines.length !== this.lastLines.length ||
+      lines.some((line, index) => line !== this.lastLines?.[index])
     );
   }
 
   invalidate(): void {
-    this.#pending = undefined;
-    this.#lastWidth = undefined;
-    this.#lastLimit = undefined;
-    this.#lastSnapshot = undefined;
-    this.#lastLines = undefined;
+    this.pending = undefined;
+    this.lastWidth = undefined;
+    this.lastLimit = undefined;
+    this.lastSnapshot = undefined;
+    this.lastLines = undefined;
   }
 
   /**
@@ -491,31 +494,31 @@ export class FabricWidget implements Component, Focusable {
    * Code. It counts toward the row budget like any other row, so a one-row
    * budget drops it and keeps the header.
    */
-  #renderLines(snapshot: FabricDashboardSnapshot, width: number, limit: number): string[] {
-    if (limit === 0) { this.#rows = []; this.#spacerRows = 0; return []; }
+  private renderLines(snapshot: FabricDashboardSnapshot, width: number, limit: number): string[] {
+    if (limit === 0) { this.rows = []; this.spacerRows = 0; return []; }
     const spacer = limit >= 2 ? 1 : 0;
     const body = Math.max(1, limit - spacer);
-    const plan = this.#planContent(snapshot);
+    const plan = this.planContent(snapshot);
     const { rows, items } = plan;
-    if (this.#selectedId !== undefined && !rows.some((row) => row.id === this.#selectedId)) {
-      this.#selectedId = rows[0]?.id;
+    if (this.selectedId !== undefined && !rows.some((row) => row.id === this.selectedId)) {
+      this.selectedId = rows[0]?.id;
     }
-    if (this.#hoveredId !== undefined && this.#hoveredId !== HEADER_ROW && !rows.some((row) => row.id === this.#hoveredId)) {
-      this.#hoveredId = undefined;
+    if (this.hoveredId !== undefined && this.hoveredId !== HEADER_ROW && !rows.some((row) => row.id === this.hoveredId)) {
+      this.hoveredId = undefined;
     }
     // Pin Main. At the bottom a child replaces the overflow cue, keeping the
     // viewport height fixed without leaving a blank row or moving the footer.
-    let viewport = widgetViewport(items.length, body - 1, this.#scrollOffset);
-    if (this.focused && this.#followSelection && viewport.windowRows > 0) {
-      const selected = (rows.find(row => row.id === this.#selectedId)?.line ?? 0) - 1;
+    let viewport = widgetViewport(items.length, body - 1, this.scrollOffset);
+    if (this.focused && this.followSelection && viewport.windowRows > 0) {
+      const selected = (rows.find(row => row.id === this.selectedId)?.line ?? 0) - 1;
       let offset = viewport.offset;
       if (selected < offset) offset = Math.max(0, selected);
       else if (selected >= offset + viewport.windowRows) offset = selected - viewport.windowRows + 1;
       viewport = widgetViewport(items.length, body - 1, offset);
     }
-    this.#followSelection = false;
-    this.#scrollOffset = viewport.offset;
-    this.#maxScrollOffset = viewport.maxOffset;
+    this.followSelection = false;
+    this.scrollOffset = viewport.offset;
+    this.maxScrollOffset = viewport.maxOffset;
     const capacity = viewport.windowRows;
     const start = viewport.offset + 1;
     const below = Math.max(0, items.length - viewport.offset - capacity);
@@ -528,34 +531,34 @@ export class FabricWidget implements Component, Focusable {
     // Fit the header against the reserved space, so hints are dropped whole
     // in priority order rather than cut off when the label is appended.
     const headerWidth = label && width >= visibleWidth(label) + 2 ? width - visibleWidth(label) - 1 : width;
-    const marked = this.#hoveredId ??
-      (this.focused && this.#selectedId !== undefined ? this.#selectedId : this.interaction?.viewing?.() ?? plan.headerId);
-    const header = this.#renderHeaderLine(plan, headerWidth, marked);
-    const boundedHeader = label ? this.#withRightLabel(header, label, width) : truncateToWidth(header, width);
+    const marked = this.hoveredId ??
+      (this.focused && this.selectedId !== undefined ? this.selectedId : this.interaction?.viewing?.() ?? plan.headerId);
+    const header = this.renderHeaderLine(plan, headerWidth, marked);
+    const boundedHeader = label ? this.withRightLabel(header, label, width) : truncateToWidth(header, width);
     // Format ONLY the visible viewport window instead of all rows so 2,000 active
     // agents stay O(viewport) per render.
     const visibleItems = items.slice(viewport.offset, viewport.offset + capacity);
     const visibleLines = [
       boundedHeader,
-      ...visibleItems.map((item) => truncateToWidth(this.#renderBodyItem(item, snapshot, width, marked), width)),
+      ...visibleItems.map((item) => truncateToWidth(this.renderBodyItem(item, snapshot, width, marked), width)),
     ];
     if (viewport.hasCue) visibleLines.push(truncateToWidth(this.theme.fg("dim", `↓ ${below} more`), width));
     // Only participant rows, never the overflow footer, are pointer targets.
-    this.#rows = rows.filter(row => row.line === 0 || (row.line >= start && row.line < start + capacity))
+    this.rows = rows.filter(row => row.line === 0 || (row.line >= start && row.line < start + capacity))
       .map(row => ({ ...row, line: row.line === 0 ? 0 : row.line - start + 1 }));
     if (rows.length === 0 && this.interaction?.collapseIdle?.()) return [];
-    this.#spacerRows = spacer;
+    this.spacerRows = spacer;
     return [...(spacer ? [""] : []), ...visibleLines];
   }
 
   /** Key hints for the header, most important first; the line fitter drops them from the end. */
-  #hints(hasRows: boolean): string[] {
+  private hints(hasRows: boolean): string[] {
     if (!this.interaction || this.interaction.hints === false) return [];
     if (this.focused) return [...(this.interaction.open ? ["⏎ open"] : []), "↑↓ select", "esc back"];
     return hasRows ? [FABRIC_WIDGET_FOCUS_HINT] : [];
   }
 
-  #planContent(snapshot: FabricDashboardSnapshot): WidgetContentPlan {
+  private planContent(snapshot: FabricDashboardSnapshot): WidgetContentPlan {
     const candidateRun = snapshot.runs[0];
     const candidateFinishedAt = candidateRun?.finishedAt ?? candidateRun?.updatedAt ?? 0;
     const run =
@@ -722,7 +725,7 @@ export class FabricWidget implements Component, Focusable {
     return { headerId, headerStatus, label, run, parts, hasRows, rows, items };
   }
 
-  #renderHeaderLine(
+  private renderHeaderLine(
     plan: WidgetContentPlan,
     headerWidth: number,
     marked: string,
@@ -733,11 +736,11 @@ export class FabricWidget implements Component, Focusable {
       `${colorStatus(this.theme, plan.headerStatus, circle(marked === plan.headerId))} ${this.theme.fg("accent", this.theme.bold(plan.label))}`,
       plan.run?.name ? { text: safeText(plan.run.name), gap: " ", color: "muted" } : undefined,
       plan.parts,
-      this.#hints(plan.hasRows),
+      this.hints(plan.hasRows),
     );
   }
 
-  #renderBodyItem(
+  private renderBodyItem(
     item: WidgetBodyItem,
     snapshot: FabricDashboardSnapshot,
     width: number,
@@ -778,7 +781,7 @@ export class FabricWidget implements Component, Focusable {
     );
   }
 
-  #withRightLabel(line: string, label: string, width: number): string {
+  private withRightLabel(line: string, label: string, width: number): string {
     const labelWidth = visibleWidth(label);
     // Preserve the row marker when the terminal is too narrow for both.
     if (width < labelWidth + 2) return truncateToWidth(line, width);

@@ -435,6 +435,23 @@ async function spawnRemoteShard(options: {
   };
 }
 
+const isLiveUnixSocket = (socketPath: string): Promise<boolean> =>
+  new Promise((resolve) => {
+    const probe = net.createConnection(socketPath);
+    let settled = false;
+    const finish = (live: boolean): void => {
+      if (settled) return;
+      settled = true;
+      probe.destroy();
+      resolve(live);
+    };
+    probe.setTimeout(500, () => finish(true));
+    probe.once("connect", () => finish(true));
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      finish(error.code !== "ECONNREFUSED" && error.code !== "ENOENT");
+    });
+  });
+
 /**
  * Shared sharded `pi-durable` daemon coordinator server.
  *
@@ -464,6 +481,7 @@ export class FabricDaemonServer {
   #idleTimer: NodeJS.Timeout | undefined;
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 };
   #closing = false;
+  #ownsSocket = false;
   #closedPromise: Promise<void> | undefined;
 
   private constructor(
@@ -498,6 +516,9 @@ export class FabricDaemonServer {
     }
 
     if (process.platform !== "win32" && fs.existsSync(paths.socketPath)) {
+      if (await isLiveUnixSocket(paths.socketPath)) {
+        throw new Error(`Fabric daemon is already running (socket ${paths.socketPath})`);
+      }
       fs.rmSync(paths.socketPath, { force: true });
     }
 
@@ -530,6 +551,7 @@ export class FabricDaemonServer {
         server.once("error", reject);
         server.listen(paths.socketPath, () => {
           server.off("error", reject);
+          daemon.#ownsSocket = true;
           resolve();
         });
       });
@@ -1430,6 +1452,7 @@ export class FabricDaemonServer {
       }
       this.#clients.clear();
 
+      const ownsSocket = this.#ownsSocket || this.#server.listening;
       await new Promise<void>((resolve) => {
         if (!this.#server.listening) return resolve();
         this.#server.close(() => resolve());
@@ -1447,7 +1470,7 @@ export class FabricDaemonServer {
       } catch {
         // Best-effort owner cleanup.
       }
-      if (process.platform !== "win32") {
+      if (process.platform !== "win32" && ownsSocket) {
         try { fs.rmSync(this.paths.socketPath, { force: true }); } catch {}
       }
     })();

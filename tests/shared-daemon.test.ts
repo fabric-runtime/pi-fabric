@@ -2,6 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyImmutable, type Op } from "@earendil-works/chord/delta";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
@@ -350,4 +351,77 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(conversations.length).toBe(1);
     expect(conversations[0]!.name).toBe("helper");
   });
+
+  it.skipIf(process.platform === "win32")("preserves the live daemon socket when a racing start fails (#505)", async () => {
+    const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
+    const { agentDir, runtimeDir, stateDir, server } = await startTestDaemon(offline);
+
+    // Even if owner.json is missing (the race window between listen() and owner
+    // write), a second server start must refuse without unlinking the live socket.
+    fs.rmSync(server.paths.ownerPath, { force: true });
+    await expect(FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testbuild01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    })).rejects.toThrow(/already running|EADDRINUSE/i);
+
+    expect(fs.existsSync(server.paths.socketPath)).toBe(true);
+    // A fresh connection still reaches the surviving daemon.
+    const reached = await new Promise<boolean>((resolve) => {
+      const sock = net.createConnection(server.paths.socketPath);
+      sock.once("connect", () => { sock.destroy(); resolve(true); });
+      sock.once("error", () => { sock.destroy(); resolve(false); });
+    });
+    expect(reached).toBe(true);
+  });
+
+  it.skipIf(process.platform === "win32" || !fs.existsSync(path.resolve("dist/daemon.js")))("serializes concurrent daemon cold starts onto one daemon without orphaning d.sock (#505)", async () => {
+    const { FabricDaemonClient: DistDaemonClient } = await import(
+      pathToFileURL(path.resolve("dist/daemon.js")).href
+    ) as typeof import("../src/daemon.js");
+    const root = makeTempDir("pf-daemon-cold-race-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const buildHash = "coldrace01";
+    const opts = {
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash,
+      maxShards: 1,
+      idleExitMs: 0,
+      startupTimeoutMs: 25_000,
+    };
+
+    const clients = await Promise.all(
+      Array.from({ length: 6 }, () => DistDaemonClient.ensureConnected(opts)),
+    );
+    cleanups.push(async () => {
+      await clients[0]!.shutdown().catch(() => undefined);
+      for (const client of clients) client.close();
+    });
+
+    const statuses = await Promise.all(clients.map((client) => client.status()));
+    const pids = new Set(statuses.map((status) => status.pid));
+    expect(pids.size).toBe(1);
+
+    const socketPath = path.join(runtimeDir, "d.sock");
+    expect(fs.existsSync(socketPath)).toBe(true);
+    const logPath = path.join(runtimeDir, "daemon.log");
+    const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+    expect(logText).not.toContain("EADDRINUSE");
+
+    const lateClient = await DistDaemonClient.connectExisting(opts);
+    expect(lateClient).toBeDefined();
+    expect((await lateClient!.status()).pid).toBe([...pids][0]);
+    lateClient!.close();
+  }, 30_000);
 });

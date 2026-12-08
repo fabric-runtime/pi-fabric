@@ -55,6 +55,24 @@ describe("FabricToolOwnership", () => {
     expect(fabricToolLoadout(loadout, true)?.hiddenDeclarations).toEqual(names.slice(1));
     expect(fabricToolLoadout(loadout, false)).toBeUndefined();
   });
+
+  it("stands down when the session allowlist excludes fabric_exec (#441)", () => {
+    const allowlist = new Set(["read", "grep", "find", "ls"]);
+    let active = ["read", "grep", "find", "ls"];
+    const host = {
+      getActiveTools: () => [...active],
+      setActiveTools: vi.fn((names: string[]) => {
+        active = names.filter((name) => allowlist.has(name));
+      }),
+    };
+    const ownership = new FabricToolOwnership(host);
+    expect(ownership.apply(true)).toBe(false);
+    expect(active).toEqual(["read", "grep", "find", "ls"]);
+
+    const declared = active.map((name) => ({ name }));
+    const loadout = { registered: declared, declared, callable: declared } as unknown as Parameters<typeof fabricToolLoadout>[0];
+    expect(fabricToolLoadout(loadout, true)).toBeUndefined();
+  });
 });
 
 describe("hidden-tool guidance", () => {

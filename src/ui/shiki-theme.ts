@@ -1,4 +1,5 @@
 import type { ThemeRegistration } from "shiki";
+import { importShikiModule } from "./shiki-catalog.js";
 
 // Theme resolution for issue #46.
 //
@@ -92,6 +93,6 @@ export async function resolveShikiThemeObject(
 ): Promise<ThemeRegistration | undefined> {
   const loader = THEME_IMPORTS[themeId as keyof typeof THEME_IMPORTS];
   if (!loader) return undefined;
-  const mod = await loader();
-  return mod.default;
+  const mod = await importShikiModule(`@shikijs/themes/${themeId}`, loader);
+  return (mod as { default?: ThemeRegistration }).default ?? (mod as unknown as ThemeRegistration);
 }

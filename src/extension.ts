@@ -748,12 +748,29 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     epoch: number;
   }
 
+  const isStaleExtensionContextError = (error: unknown): boolean =>
+    error instanceof Error && /extension ctx is stale/i.test(error.message);
+
+  const isExtensionContextActive = (context: ExtensionContext): boolean => {
+    try {
+      void context.cwd;
+      void context.sessionManager;
+      return true;
+    } catch (error) {
+      if (isStaleExtensionContextError(error)) return false;
+      throw error;
+    }
+  };
+
   const compileEntropyNow = async (
     context: ExtensionContext,
     epoch: number,
   ): Promise<boolean> => {
     const current = (): boolean =>
-      epoch === entropyLifecycleEpoch && state.initialized && state.config.entropy.compile;
+      epoch === entropyLifecycleEpoch &&
+      state.initialized &&
+      state.config.entropy.compile &&
+      isExtensionContextActive(context);
     if (!current()) return false;
     const entropy = await import("./entropy/index.js");
     if (!current()) return false;
@@ -820,6 +837,13 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
         }
         retry = await compileEntropyNow(request.context, request.epoch);
       } catch (error) {
+        if (isStaleExtensionContextError(error)) {
+          retry = false;
+          if (entropyCompilePending?.epoch === request.epoch) {
+            entropyCompilePending = undefined;
+          }
+          return;
+        }
         console.warn(
           `[pi-fabric] entropy compile failed: ${
             error instanceof Error ? error.message : String(error)
@@ -854,7 +878,10 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   const scheduleEntropyCompile = (
     context: ExtensionContext,
     delayMs = 250,
+    allowWhileStopping = false,
   ): void => {
+    if (entropyStopping && !allowWhileStopping) return;
+    if (!isExtensionContextActive(context)) return;
     clearEntropyRetry(false);
     const request = { context, delayMs, epoch: entropyLifecycleEpoch };
     if (entropyCompileInFlight) {
@@ -868,16 +895,26 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     while (entropyCompileInFlight) await entropyCompileInFlight;
   };
 
+  pi.on("session_before_switch", () => {
+    clearEntropyRetry();
+  });
+
+  pi.on("session_before_fork", () => {
+    clearEntropyRetry();
+  });
+
   pi.on("session_start", async (_event, context) => {
     stopHistoryPaging();
-    await sealScope();
+    // Invalidate previous-session entropy timers and epoch before awaiting
+    // sealScope() so an old captured context cannot fire across replacement (#309).
     clearEntropyRetry();
-    entropyStopping = false;
     entropyLifecycleEpoch += 1;
     void entropyCaches?.pool.close();
     entropyCaches = undefined;
     entropyEvidenceThisTurn = false;
     entropyCompilePending = undefined;
+    await sealScope();
+    entropyStopping = false;
     pendingHandoffs.clear();
     directToolApproval.clear();
     state.sessionApprovals.clear();
@@ -1518,7 +1555,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // finish before teardown; the TUI event loop remains responsive.
     if (entropyEvidenceThisTurn) {
       entropyEvidenceThisTurn = false;
-      scheduleEntropyCompile(context, 0);
+      scheduleEntropyCompile(context, 0, true);
     }
     await settleEntropyCompiles();
     entropyLifecycleEpoch += 1;
@@ -1564,6 +1601,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   let foregroundNoticeSession: string | undefined;
   pi.on("before_agent_start", (_event, context) => {
     reassertToolOwnership();
+    if (!pi.getActiveTools().includes("fabric_exec")) return;
     const foreground = state.foregroundTools();
     if (foreground.refused.length === 0) return;
     const sessionId = context.sessionManager?.getSessionId?.() ?? "";
@@ -1579,7 +1617,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // setting that does declare a tool beside fabric_exec.
   let keepVisibleNoticeKey: string | undefined;
   pi.on("before_agent_start", (_event, context) => {
-    if (!state.bootstrapped) return;
+    if (!state.bootstrapped || !pi.getActiveTools().includes("fabric_exec")) return;
     const ignored = ineffectiveKeepVisible(state.config, state.foregroundTools().tools);
     if (ignored.length === 0) return;
     const enforce = state.config.schema.mode === "enforce";
@@ -1634,7 +1672,13 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   pi.on("context_with_system", (event) => {
     if (!fabricOwnsModelTools()) return;
     reassertToolOwnership();
-    const foreground = state.foregroundTools().tools;
+    const activeTools = pi.getActiveTools();
+    // Respect session tool allowlists/exclusions: if the host refused to
+    // activate fabric_exec, keep the session's own model-facing tool surface
+    // intact instead of replacing it with an uncallable fabric_exec (#441).
+    if (!activeTools.includes("fabric_exec")) return;
+    const activeSet = new Set(activeTools);
+    const foreground = state.foregroundTools().tools.filter((name) => activeSet.has(name));
     const registered = foreground.length === 0 ? [] : pi.getAllTools();
     const declared = foreground.flatMap((name) => registered.filter((tool) => tool.name === name)
       .map(({ description, parameters }) => ({ name, description, parameters })));

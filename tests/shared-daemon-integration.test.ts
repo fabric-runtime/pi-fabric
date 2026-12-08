@@ -229,4 +229,157 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
     expect(actorConv.kind).toBe("actor");
     expect(actorConv.id).toBe("actor:actor-42");
   });
+
+  it("uses the shared daemon when passed the packaged default workerPath (or a symlink), but stays off for custom workers (#504)", async () => {
+    const root = makeTempDir("pf-daemon-workerpath-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    const runsDir = path.join(root, "runs");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "test", reasoning: true }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(
+      Array.from({ length: 20 }, () => () => fauxAssistantMessage("daemon-ok")),
+    );
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "wpcheck01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "test",
+          name: "Offline Test",
+          key: "offline/test",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "test" }),
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "wpcheck01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const defaultWorkerPath = path.resolve("src/worker.js");
+    const defaultManager = new AgentManager(
+      workDir,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runner: "pi-durable",
+        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "auto" },
+      },
+      {
+        runRoot: runsDir,
+        fullCodeMode: false,
+        workerPath: defaultWorkerPath,
+        sharedDaemon: {
+          agentDir,
+          runtimeDir,
+          stateDir,
+          buildHash: "wpcheck01",
+          client: client!,
+        },
+      },
+    );
+    cleanups.push(() => defaultManager.close());
+
+    const viaDefault = await defaultManager.run({
+      task: "packaged worker path",
+      name: "default-worker",
+      runner: "pi-durable",
+    });
+    expect(viaDefault.status).toBe("completed");
+    expect(viaDefault.transport).toBe("hosted");
+
+    if (process.platform !== "win32") {
+      const symlinkDir = path.join(root, "sym");
+      fs.symlinkSync(path.resolve("src"), symlinkDir, "dir");
+      const symlinkManager = new AgentManager(
+        workDir,
+        {
+          ...DEFAULT_FABRIC_CONFIG.agents,
+          runner: "pi-durable",
+          sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "auto" },
+        },
+        {
+          runRoot: runsDir,
+          fullCodeMode: false,
+          workerPath: path.join(symlinkDir, "worker.js"),
+          sharedDaemon: {
+            agentDir,
+            runtimeDir,
+            stateDir,
+            buildHash: "wpcheck01",
+            client: client!,
+          },
+        },
+      );
+      cleanups.push(() => symlinkManager.close());
+      const viaSymlink = await symlinkManager.run({
+        task: "symlinked worker path",
+        name: "symlink-worker",
+        runner: "pi-durable",
+      });
+      expect(viaSymlink.status).toBe("completed");
+      expect(viaSymlink.transport).toBe("hosted");
+    }
+
+    // A genuinely different custom worker path must NOT route to the shared daemon.
+    const customWorkerPath = path.join(root, "custom-worker.mjs");
+    fs.writeFileSync(customWorkerPath, "process.exit(1);\n");
+    const customManager = new AgentManager(
+      workDir,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runner: "pi-durable",
+        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "always" },
+      },
+      {
+        runRoot: runsDir,
+        fullCodeMode: false,
+        workerPath: customWorkerPath,
+        sharedDaemon: {
+          agentDir,
+          runtimeDir,
+          stateDir,
+          buildHash: "wpcheck01",
+          client: client!,
+        },
+      },
+    );
+    cleanups.push(() => customManager.close());
+    const beforeCount = (await client!.listConversations({ kind: "agent" })).conversations.length;
+    const customRun = await customManager.run({
+      task: "custom worker stays off daemon",
+      name: "custom-worker",
+      runner: "pi-durable",
+    });
+    expect(customRun.transport).toBe("process");
+    const afterCount = (await client!.listConversations({ kind: "agent" })).conversations.length;
+    expect(afterCount).toBe(beforeCount);
+  });
 });

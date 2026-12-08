@@ -69,7 +69,34 @@ describe("optional preview startup", () => {
     expect(parser.fabricExecTitleHint('await pi.read({"path": "example.py"})', "python")).toBeTruthy();
     parser.fabricExecTitleHint('await pi.read({"path": "other.py"})', "python");
     expect(loads.mock.calls.map(([id]) => id).sort()).toEqual([
-      "@lezer/python", "shiki/langs", "shiki/themes", fileURLToPath(import.meta.resolve("yaml")),
+      "@lezer/python",
+      fileURLToPath(import.meta.resolve("shiki/langs")),
+      fileURLToPath(import.meta.resolve("shiki/themes")),
+      fileURLToPath(import.meta.resolve("yaml")),
     ].sort());
+  });
+
+  it("falls back to the compiled-host jitiRequire loader for shiki catalogs when native require fails (#445)", async () => {
+    const JITI_REQUIRE_KEY = Symbol.for("pi-fabric.jitiRequire");
+    const realLangs = await import("shiki/langs");
+    const realThemes = await import("shiki/themes");
+    const jitiRequire = vi.fn((specifier: string) => {
+      if (specifier === "shiki/langs") return realLangs;
+      if (specifier === "shiki/themes") return realThemes;
+      throw new Error(`Unexpected specifier: ${specifier}`);
+    });
+    loads.mockImplementation((id: string) => {
+      if (id.includes("shiki")) throw new Error("Cannot find package 'shiki'");
+    });
+    (globalThis as Record<symbol, unknown>)[JITI_REQUIRE_KEY] = jitiRequire;
+    try {
+      const catalog = await import("../src/ui/shiki-catalog.js");
+      expect(Object.keys(catalog.shikiLanguages())).toContain("typescript");
+      expect(catalog.shikiThemeType("github-light")).toBe("light");
+      expect(jitiRequire).toHaveBeenCalledWith("shiki/langs");
+      expect(jitiRequire).toHaveBeenCalledWith("shiki/themes");
+    } finally {
+      delete (globalThis as Record<symbol, unknown>)[JITI_REQUIRE_KEY];
+    }
   });
 });

@@ -12,12 +12,12 @@ const stateLabel = (record: FabricPermissionRecord): string => ({
 /** No hover descriptions: a compact queue, then an explicit detail view before
  * any approval. Details scroll independently and never displace the footer. */
 export class FabricPermissionsComponent {
-  #list: SelectList;
-  #records: FabricPermissionRecord[] = [];
-  #detailId: string | undefined;
-  #scroll = 0;
-  #error = "";
-  #listHeight = 0;
+  private list: SelectList;
+  private records: FabricPermissionRecord[] = [];
+  private detailId: string | undefined;
+  private scroll = 0;
+  private error = "";
+  private listHeight = 0;
   readonly decisions: FabricPermissionRecord[] = [];
 
   constructor(
@@ -26,13 +26,13 @@ export class FabricPermissionsComponent {
     readonly done: () => void,
     readonly height: () => number = () => 24,
   ) {
-    this.#list = this.#createList();
+    this.list = this.createList();
   }
 
-  #createList(selectedId?: string): SelectList {
-    this.#records = this.queue.list();
-    this.#listHeight = this.height();
-    const list = new SelectList(this.#records.map(record => ({
+  private createList(selectedId?: string): SelectList {
+    this.records = this.queue.list();
+    this.listHeight = this.height();
+    const list = new SelectList(this.records.map(record => ({
       value: record.id,
       label: `${stateLabel(record).padEnd(9)} ${text(record.ref)}  ·  ${record.risk}`,
     })), Math.max(1, Math.min(10, this.height() - 8)), {
@@ -42,42 +42,42 @@ export class FabricPermissionsComponent {
       scrollInfo: value => this.theme.fg("muted", value),
       noMatch: value => this.theme.fg("muted", value),
     });
-    const selectedIndex = this.#records.findIndex(record => record.id === selectedId);
+    const selectedIndex = this.records.findIndex(record => record.id === selectedId);
     if (selectedIndex >= 0) list.setSelectedIndex(selectedIndex);
-    list.onSelect = item => { this.#detailId = item.value; this.#scroll = 0; };
+    list.onSelect = item => { this.detailId = item.value; this.scroll = 0; };
     list.onCancel = this.done;
     return list;
   }
 
-  #refresh(): void { this.#list = this.#createList(this.#list.getSelectedItem()?.value); }
-  invalidate(): void { this.#list.invalidate(); }
+  private refresh(): void { this.list = this.createList(this.list.getSelectedItem()?.value); }
+  invalidate(): void { this.list.invalidate(); }
 
   handleInput(data: string): void {
-    this.#error = "";
-    if (matchesKey(data, "r")) { this.#refresh(); return; }
-    if (!this.#detailId) { this.#list.handleInput(data); return; }
-    if (matchesKey(data, Key.escape)) { this.#detailId = undefined; this.#refresh(); return; }
-    if (matchesKey(data, Key.up)) { this.#scroll = Math.max(0, this.#scroll - 1); return; }
-    if (matchesKey(data, Key.down)) { this.#scroll++; return; }
+    this.error = "";
+    if (matchesKey(data, "r")) { this.refresh(); return; }
+    if (!this.detailId) { this.list.handleInput(data); return; }
+    if (matchesKey(data, Key.escape)) { this.detailId = undefined; this.refresh(); return; }
+    if (matchesKey(data, Key.up)) { this.scroll = Math.max(0, this.scroll - 1); return; }
+    if (matchesKey(data, Key.down)) { this.scroll++; return; }
     if (matchesKey(data, "a") || matchesKey(data, "d")) {
       try {
-        this.decisions.push(this.queue.decide(this.#detailId, matchesKey(data, "a") ? "allowed" : "denied"));
-        this.#detailId = undefined;
-        this.#refresh();
-      } catch (error) { this.#error = error instanceof Error ? error.message : String(error); }
+        this.decisions.push(this.queue.decide(this.detailId, matchesKey(data, "a") ? "allowed" : "denied"));
+        this.detailId = undefined;
+        this.refresh();
+      } catch (error) { this.error = error instanceof Error ? error.message : String(error); }
     }
   }
 
   render(width: number): string[] {
     const theme = this.theme;
     const rows = Math.max(8, this.height());
-    if (this.#listHeight !== this.height()) this.#refresh();
+    if (this.listHeight !== this.height()) this.refresh();
     const bodyWidth = Math.max(1, width - 2);
     const line = "─".repeat(Math.max(0, width));
     const header = theme.bold(theme.fg("accent", "Permissions")) + theme.fg("muted", `  ${this.queue.pendingCount} blocked`);
     let body: readonly string[];
     let hint: string;
-    const record = this.#detailId ? this.queue.list().find(item => item.id === this.#detailId) : undefined;
+    const record = this.detailId ? this.queue.list().find(item => item.id === this.detailId) : undefined;
     if (record) {
       const content = [
         `${text(record.ref)}  ·  ${record.risk}  ·  ${stateLabel(record)}`,
@@ -90,17 +90,17 @@ export class FabricPermissionsComponent {
         ...text(record.preview).split("\n").flatMap(value => wrapTextWithAnsi(value, bodyWidth)),
       ];
       const visible = Math.max(1, rows - 4);
-      this.#scroll = Math.min(this.#scroll, Math.max(0, content.length - visible));
-      const page = content.slice(this.#scroll, this.#scroll + visible);
+      this.scroll = Math.min(this.scroll, Math.max(0, content.length - visible));
+      const page = content.slice(this.scroll, this.scroll + visible);
       while (page.length < visible) page.push("");
       body = page;
       hint = record.status === "pending" ? "a allow once · d deny · ↑↓ scroll · esc back" : "↑↓ scroll · esc back";
     } else {
-      body = this.#records.length ? this.#list.render(bodyWidth) : ["No blocked calls."];
+      body = this.records.length ? this.list.render(bodyWidth) : ["No blocked calls."];
       hint = "↑↓ select · enter review · r refresh · esc close";
     }
     const bodyLines = body.map(value => ` ${value}`);
-    if (this.#error && bodyLines.length > 0) bodyLines[bodyLines.length - 1] = ` ${theme.fg("error", text(this.#error))}`;
+    if (this.error && bodyLines.length > 0) bodyLines[bodyLines.length - 1] = ` ${theme.fg("error", text(this.error))}`;
     return [header, theme.fg("border", line), ...bodyLines, theme.fg("border", line), theme.fg("muted", hint)]
       .map(value => truncateToWidth(value, width));
   }

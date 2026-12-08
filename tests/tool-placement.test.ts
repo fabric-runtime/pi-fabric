@@ -58,6 +58,22 @@ describe("fabricToolPlacement", () => {
     });
     expect(result.tools).toEqual({ read: "program", nope: "unavailable" });
   });
+
+  it("keeps allowlisted active tools model-facing when fabric_exec is inactive (#441)", () => {
+    const result = fabricToolPlacement({
+      mode: "full-code",
+      registered,
+      active: ["read", "bash"],
+      program: (name) => name === "read" || name === "bash",
+    });
+    expect(result.tools).toEqual({
+      fabric_exec: "unavailable",
+      read: "model",
+      bash: "model",
+      my_tool: "unavailable",
+      hidden_tool: "unavailable",
+    });
+  });
 });
 
 describe("tool placement event", () => {

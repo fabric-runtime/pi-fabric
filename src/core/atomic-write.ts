@@ -732,8 +732,8 @@ const sameInode = (left: LockInode, right: LockInode): boolean =>
   left.dev === right.dev && left.ino === right.ino;
 
 // link() is unsupported on some filesystems (FAT/exFAT, some network and
-// FUSE mounts, sandboxes that forbid hard links).
-const LINK_UNSUPPORTED_CODES = new Set(["EPERM", "ENOTSUP", "EXDEV", "ENOSYS"]);
+// FUSE mounts, Android/Termux and sandboxes that forbid hard links).
+const LINK_UNSUPPORTED_CODES = new Set(["EPERM", "EACCES", "ENOTSUP", "EXDEV", "ENOSYS"]);
 
 /**
  * Publishes `temporary` as `ownerPath` without replacing an existing owner:

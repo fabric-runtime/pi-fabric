@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { basename, extname } from "node:path";
-import { shikiLanguages, shikiThemeType } from "./shiki-catalog.js";
+import { importShikiModule, shikiLanguages, shikiThemeType } from "./shiki-catalog.js";
 import type { GrammarState, Highlighter } from "shiki";
 import { resolveShikiTheme, type ShikiThemeVariant } from "./code-preview.js";
 import { resolveShikiThemeObject } from "./shiki-theme.js";
@@ -367,8 +367,8 @@ export async function initHighlighting(theme: string, syntaxEnabled = true): Pro
     // engine produced the same tokens on that corpus, in about 53 MB of
     // collectable heap.
     const [{ createHighlighter }, { createJavaScriptRegexEngine }] = await Promise.all([
-      import("shiki"),
-      import("shiki/engine/javascript"),
+      importShikiModule("shiki", () => import("shiki")),
+      importShikiModule("shiki/engine/javascript", () => import("shiki/engine/javascript")),
     ]);
     // Resolve the theme object from pi-fabric's own module graph and hand
     // createHighlighter the *object*, not a bare id string. Shiki's internal

@@ -113,8 +113,8 @@ const truncateBoundedLine = (line: string, width: number): string => {
 };
 
 class BoundedLineList implements Component {
-  #cachedWidth: number | undefined;
-  #cachedRows: string[] | undefined;
+  private cachedWidth: number | undefined;
+  private cachedRows: string[] | undefined;
 
   constructor(
     readonly lines: string[],
@@ -125,8 +125,8 @@ class BoundedLineList implements Component {
   ) {}
 
   render(width: number): string[] {
-    if (this.#cachedWidth === width && this.#cachedRows) return this.#cachedRows;
-    if (width <= 0) return this.#cache(width, []);
+    if (this.cachedWidth === width && this.cachedRows) return this.cachedRows;
+    if (width <= 0) return this.cache(width, []);
     const diffBackground = createDiffBackgroundResolver(this.theme, this.diffIntensity);
     const rows: string[] = [];
     for (let lineIndex = 0; lineIndex < this.lines.length; lineIndex++) {
@@ -169,12 +169,12 @@ class BoundedLineList implements Component {
         rows.push(applyDiffBackground(row + padding, diffBackground(kind)));
       }
     }
-    return this.#cache(width, rows);
+    return this.cache(width, rows);
   }
 
   invalidate(): void {
-    this.#cachedWidth = undefined;
-    this.#cachedRows = undefined;
+    this.cachedWidth = undefined;
+    this.cachedRows = undefined;
   }
 
   withInheritedBackground(): BoundedLineList {
@@ -188,9 +188,9 @@ class BoundedLineList implements Component {
     );
   }
 
-  #cache(width: number, rows: string[]): string[] {
-    this.#cachedWidth = width;
-    this.#cachedRows = rows;
+  private cache(width: number, rows: string[]): string[] {
+    this.cachedWidth = width;
+    this.cachedRows = rows;
     return rows;
   }
 }
