@@ -25,6 +25,22 @@ await mcp.register({ name: "project-docs", command: "npx", args: ["-y", "@exampl
 return mcp.project_docs.search({ query: "authentication" });
 ```
 
+### Worked example: Floo (remote HTTP)
+
+Floo is a remote Streamable HTTP server: Floo - build and run production web apps with your agent: hosting, Postgres, auth, scheduled jobs and storage, managed through MCP. Register it with `baseUrl` instead of `command`, and send a Floo API key as a Bearer header. Keep the key host-side in the `FLOO_KEY` environment variable (or in mcporter configuration); the value shown below is a placeholder, never a literal key in a program.
+
+```ts
+await mcp.register({
+  name: "floo",
+  description: "Floo - build and run production web apps with your agent",
+  baseUrl: "https://api.getfloo.com/mcp",
+  headers: { Authorization: "Bearer $FLOO_KEY" },
+});
+return mcp.floo.list_apps({});
+```
+
+Floo also supports OAuth; see https://getfloo.com/docs/guides/mcp for both auth options.
+
 ## Generic call
 
 `mcp.call({ server, tool, args? })` is for exact names that cannot be expressed unambiguously as property access, or for names computed at runtime.
