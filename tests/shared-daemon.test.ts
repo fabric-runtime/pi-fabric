@@ -352,6 +352,111 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(conversations[0]!.name).toBe("helper");
   });
 
+  it("routes non-pi-durable runner requests through AgentManager and honors agents.launchWrapper", async () => {
+    const workDir = makeTempDir("pf-daemon-ext-work-");
+    const root = makeTempDir("pf-daemon-ext-root-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    const wrapperMarker = path.join(root, "wrapper-env.json");
+    const fakeWrapper = path.join(root, "fake-wrapper.mjs");
+    fs.writeFileSync(
+      fakeWrapper,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import { spawnSync } from 'node:child_process';",
+        `fs.writeFileSync(${JSON.stringify(wrapperMarker)}, JSON.stringify({ cwd: process.env.PI_FABRIC_LAUNCH_CWD, runId: process.env.PI_FABRIC_LAUNCH_RUN_ID }));`,
+        "const [cmd, ...args] = process.argv.slice(2);",
+        "const res = spawnSync(cmd, args, { stdio: 'inherit' });",
+        "process.exit(res.status ?? 1);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const fakeClaude = path.join(root, "fake-claude.mjs");
+    fs.writeFileSync(
+      fakeClaude,
+      [
+        "#!/usr/bin/env node",
+        "import readline from 'node:readline';",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.once('line', () => {",
+        "  process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'claude-sess-1', model: 'claude-sonnet-4-6' }) + '\\n');",
+        "  process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'external-claude-ok' }], usage: { input_tokens: 5, output_tokens: 3 } } }) + '\\n');",
+        "  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'external-claude-ok', total_cost_usd: 0.001, num_turns: 1, usage: { input_tokens: 5, output_tokens: 3 } }) + '\\n');",
+        "  rl.close();",
+        "});",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        agents: {
+          launchWrapper: [process.execPath, fakeWrapper],
+          claude: { binary: fakeClaude, model: "claude/claude-sonnet-4-6" },
+        },
+      }),
+      "utf8",
+    );
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`final:${lastMessageText(ctx.messages)}`);
+      }
+      const code = [
+        `const child = await agents.run({ name: "ext-claude", runner: "claude", tools: ["read"], task: "hello" });`,
+        `const listed = await agents.list();`,
+        `return { status: child.status, text: child.text, listedCount: listed.length };`,
+      ].join("\n");
+      return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+    });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testext01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testext01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const parent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+    });
+    await client!.submit({ conversationId: parent.id, content: "run-external-child" });
+    const settled = await client!.wait(parent.id, 20_000);
+    expect(settled.status).toBe("done");
+    expect(settled.text).toContain("external-claude-ok");
+    expect(settled.text).toContain("completed");
+    expect(fs.existsSync(wrapperMarker)).toBe(true);
+    const seen = JSON.parse(fs.readFileSync(wrapperMarker, "utf8")) as { cwd?: string; runId?: string };
+    expect(seen.cwd).toBe(fs.realpathSync(workDir));
+    expect(typeof seen.runId).toBe("string");
+  });
+
   it.skipIf(process.platform === "win32")("preserves the live daemon socket when a racing start fails (#505)", async () => {
     const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
     const { agentDir, runtimeDir, stateDir, server } = await startTestDaemon(offline);
