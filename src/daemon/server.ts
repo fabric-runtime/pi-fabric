@@ -13,10 +13,15 @@ import {
   writeJsonAtomic,
 } from "../core/atomic-write.js";
 import type {
+  AgentChildQuestionRequest,
+  AgentChildQuestionResponse,
   AgentRunRequest,
   AgentRunResult,
   AgentUsage,
 } from "../agents/types.js";
+import { routeChildQuestion } from "../decisions/host.js";
+import { DecisionStore } from "../decisions/store.js";
+import { MeshStore } from "../mesh/store.js";
 import type { AgentManager } from "../agents/manager.js";
 import type { FabricAgentRunner, FabricConfig } from "../config.js";
 import type { FabricThinking } from "../thinking.js";
@@ -131,6 +136,12 @@ interface ShardHandle {
   transformMarkdown(params: DaemonTransformMarkdownParams): Promise<string>;
   beforeSwitch(params: DaemonBeforeSwitchParams): Promise<{ cancel: boolean }>;
   setInteractiveUi(conversationId: string, active: boolean): Promise<void>;
+  /** Route a child agent's question through the conversation's bridged UI; undefined when it has no Pi extension bridge. */
+  routeChildQuestion(
+    conversationId: string,
+    request: AgentChildQuestionRequest,
+    options: { questionRenderers?: boolean },
+  ): Promise<AgentChildQuestionResponse | undefined>;
   syncUiClientState(params: DaemonSyncUiClientStateParams): Promise<void>;
   createConversation(params: DaemonCreateConversationParams): Promise<DaemonConversationSummary>;
   getConversation(id: string): Promise<DaemonConversationSummary>;
@@ -306,6 +317,7 @@ function wrapLocalShard(shard: DaemonShard): ShardHandle {
     setInteractiveUi: async (conversationId, active) => {
       shard.setInteractiveUi(conversationId, active);
     },
+    routeChildQuestion: (conversationId, request, options) => shard.routeChildQuestion(conversationId, request, options),
     syncUiClientState: (params) => shard.syncUiClientState(params),
     createConversation: (params) => shard.createConversation(params),
     getConversation: (id) => shard.getConversationSummary(id),
@@ -351,6 +363,7 @@ async function spawnRemoteShard(options: {
   let nextRpcId = 1;
   const pendingRpc = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   const watchCallbacks = new Map<string, DaemonWatchCallbacks>();
+  const childQuestionDecisions = new Map<string, (decisionId: string) => void>();
   let stderrTail = "";
   child.stderr?.on("data", (chunk: Buffer) => {
     stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
@@ -450,6 +463,9 @@ async function spawnRemoteShard(options: {
         case "submission_settled":
           options.bridge.onSubmissionSettled(ev as unknown as SettlementResult);
           break;
+        case "child_question_decision":
+          childQuestionDecisions.get(String(ev.questionId))?.(String(ev.decisionId));
+          break;
         case "watch_snapshot":
           watchCallbacks.get(String(ev.subscriptionId))?.onSnapshot(ev.view as any);
           break;
@@ -496,6 +512,33 @@ async function spawnRemoteShard(options: {
     beforeSwitch: (params) => callRpc<{ cancel: boolean }>("conversation.beforeSwitch", params),
     setInteractiveUi: async (conversationId, active) => {
       await callRpc("conversation.setInteractiveUi", { conversationId, active });
+    },
+    routeChildQuestion: async (conversationId, request, options) => {
+      if (request.signal.aborted) return { cancelled: true };
+      const questionId = randomUUID();
+      const cancel = () => {
+        void callRpc("conversation.childQuestionCancel", { questionId }).catch(() => undefined);
+      };
+      childQuestionDecisions.set(questionId, request.onDecision);
+      request.signal.addEventListener("abort", cancel, { once: true });
+      try {
+        return await callRpc<AgentChildQuestionResponse | undefined>("conversation.childQuestion", {
+          questionId,
+          conversationId,
+          request: {
+            runId: request.runId,
+            name: request.name,
+            ...(request.actorId !== undefined ? { actorId: request.actorId } : {}),
+            ...(request.childSessionId !== undefined ? { childSessionId: request.childSessionId } : {}),
+            question: request.question,
+            ...(request.hold ? { hold: true } : {}),
+          },
+          questionRenderers: options.questionRenderers === true,
+        }) ?? undefined;
+      } finally {
+        request.signal.removeEventListener("abort", cancel);
+        childQuestionDecisions.delete(questionId);
+      }
     },
     syncUiClientState: async (params) => {
       await callRpc("conversation.syncUiState", params);
@@ -576,8 +619,10 @@ export class FabricDaemonServer {
   readonly #lastSettlement = new Map<string, SettlementResult>();
   readonly #pendingApprovals = new Map<string, DaemonPendingApproval>();
   readonly #pendingUiPrompts = new Map<string, PendingUiPromptEntry>();
+  readonly #questionAborts = new Map<string, Set<AbortController>>();
   readonly #uiStateByConversation = new Map<string, DaemonUiStateSnapshot>();
   readonly #externalManagers = new Map<string, AgentManager>();
+  readonly #headlessDecisionStores = new Map<string, DecisionStore>();
   readonly #externalAgents = new Map<string, ExternalAgentEntry>();
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
@@ -736,9 +781,70 @@ export class FabricDaemonServer {
       ...(parentMeta.projectRoot ? { projectRoot: parentMeta.projectRoot } : {}),
       mainAgentId: parentMeta.rootId ?? parentMeta.externalId,
       retention: fabricConfig.retention,
+      onChildQuestion: (request) => this.#routeExternalChildQuestion(parentMeta, fabricConfig, request),
     });
     this.#externalManagers.set(key, manager);
     return manager;
+  }
+
+  /**
+   * Route a question from an external child agent. With an interactive client
+   * attached to the parent conversation, the owning shard asks it through the
+   * conversation's bridged extension context and registered question
+   * renderers; otherwise the question becomes a project decision.
+   */
+  async #routeExternalChildQuestion(
+    parentMeta: DaemonConversationMeta,
+    fabricConfig: FabricConfig,
+    request: AgentChildQuestionRequest,
+  ): Promise<AgentChildQuestionResponse> {
+    const conversationId = parentMeta.externalId;
+    const controller = new AbortController();
+    const active = this.#questionAborts.get(conversationId) ?? new Set<AbortController>();
+    this.#questionAborts.set(conversationId, active);
+    active.add(controller);
+    let raisedId: string | undefined;
+    const routed: AgentChildQuestionRequest = {
+      ...request,
+      signal: AbortSignal.any([request.signal, controller.signal]),
+      onDecision: (decisionId) => {
+        raisedId = decisionId;
+        request.onDecision(decisionId);
+      },
+    };
+    try {
+      if (this.#findInteractiveWatcher(conversationId)) {
+        try {
+          const { shard } = await this.#shardForConversation(conversationId);
+          const response = await shard.routeChildQuestion(conversationId, routed, {
+            questionRenderers: fabricConfig.ui.questionRenderers === true,
+          });
+          if (response !== undefined) return response;
+        } catch (error) {
+          // The shard may have died after publishing the decision. Never ask twice.
+          if (raisedId) {
+            const store = this.#headlessDecisionStore(parentMeta);
+            await store.cancel(raisedId, { answeredBy: store.identity.id, via: "abort" }).catch(() => undefined);
+            throw error;
+          }
+          if (routed.signal.aborted) throw error;
+        }
+      }
+      return await routeChildQuestion(routed, { store: this.#headlessDecisionStore(parentMeta) });
+    } finally {
+      active.delete(controller);
+      if (!active.size) this.#questionAborts.delete(conversationId);
+    }
+  }
+
+  #headlessDecisionStore(parentMeta: DaemonConversationMeta): DecisionStore {
+    const root = path.join(parentMeta.projectRoot ?? parentMeta.cwd, ".pi", "fabric", "mesh");
+    let store = this.#headlessDecisionStores.get(root);
+    if (!store) {
+      store = new DecisionStore(new MeshStore(root, 256 * 1024, 1_000), { id: "daemon", name: "daemon", kind: "main" });
+      this.#headlessDecisionStores.set(root, store);
+    }
+    return store;
   }
 
   async #spawnExternalAgent(
@@ -1070,6 +1176,17 @@ export class FabricDaemonServer {
 
   async abort(id: string): Promise<void> {
     const { shard, summary } = await this.#shardForConversation(id);
+    for (const controller of this.#questionAborts.get(summary.id) ?? []) controller.abort();
+    for (const [requestId, entry] of this.#pendingUiPrompts) {
+      if (entry.conversationId !== summary.id) continue;
+      if (!this.#answerUiPrompt(entry.ownerClientId, { requestId, cancelled: true })) continue;
+      const owner = [...this.#clients].find((client) => client.id === entry.ownerClientId);
+      if (owner) this.#send(owner, {
+        type: "event",
+        subscriptionId: entry.ownerSubscriptionId,
+        event: { kind: "ui_prompt_cancelled", conversationId: summary.id, requestId },
+      });
+    }
     await shard.abort(summary.id);
   }
 
@@ -1722,6 +1839,7 @@ export class FabricDaemonServer {
 
       await Promise.allSettled([...this.#externalManagers.values()].map((manager) => manager.close()));
       this.#externalManagers.clear();
+      this.#headlessDecisionStores.clear();
       this.#externalAgents.clear();
 
       await Promise.allSettled([...this.#shards.values()].map((shard) => shard.close()));

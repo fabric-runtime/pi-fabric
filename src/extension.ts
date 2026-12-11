@@ -91,7 +91,6 @@ import {
   readFabricChildQuestionRouteRequestV1,
   FABRIC_TOOL_PLACEMENT_EVENT,
   readFabricActionPolicyRegistrationV1,
-  readFabricQuestionRendererRegistrationV1,
   FABRIC_HOST_POLICY_EVENT,
   readFabricHostPolicyRequestV1,
   readFabricProviderWithdrawalV1,
@@ -101,6 +100,7 @@ import {
   type FabricProviderRegistration,
   type FabricToolPlacementMode,
 } from "./protocol.js";
+import { registerQuestionRendererFromEvent } from "./core/action-policy-hooks.js";
 import type { AgentToolResultMessage } from "./agents/types.js";
 import { FabricUiController } from "./ui/controller.js";
 import { installFabricEscapeHalt } from "./ui/escape-halt.js";
@@ -382,24 +382,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // consulted only when ui.questionRenderers is true.
   const unsubscribeQuestionRendererRegistration = pi.events.on(
     FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
-    (value: unknown) => {
-      const registration = readFabricQuestionRendererRegistrationV1(value);
-      if (!registration) throw new Error("Invalid Pi Fabric question renderer registration");
-      let unregister: () => void;
-      try {
-        unregister = state.questionRenderers.register(
-          registration.name,
-          registration.render,
-          registration.externalSystems !== undefined
-            ? { externalSystems: registration.externalSystems }
-            : undefined,
-        );
-      } catch (error) {
-        registration.respond?.({ ok: false, error: error instanceof Error ? error.message : String(error) });
-        return;
-      }
-      registration.respond?.({ ok: true, unregister });
-    },
+    (value: unknown) => registerQuestionRendererFromEvent(state.questionRenderers, value),
   );
 
   // Child-side structured routing for asks backed by an outside store (for
