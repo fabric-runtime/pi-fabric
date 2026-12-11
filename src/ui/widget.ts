@@ -297,6 +297,7 @@ export class FabricWidget implements Component, Focusable {
     readonly retention = new FabricWidgetRetention(),
     readonly interaction?: FabricWidgetInteraction,
     readonly viewport: FabricWidgetViewportState = { offset: 0 },
+    readonly showWidgetSpacer = true,
   ) {}
 
   /** Set by the TUI when the widget gains or loses keyboard focus. */
@@ -496,7 +497,7 @@ export class FabricWidget implements Component, Focusable {
    */
   private renderLines(snapshot: FabricDashboardSnapshot, width: number, limit: number): string[] {
     if (limit === 0) { this.rows = []; this.spacerRows = 0; return []; }
-    const spacer = limit >= 2 ? 1 : 0;
+    const spacer = this.showWidgetSpacer && limit >= 2 ? 1 : 0;
     const body = Math.max(1, limit - spacer);
     const plan = this.planContent(snapshot);
     const { rows, items } = plan;
