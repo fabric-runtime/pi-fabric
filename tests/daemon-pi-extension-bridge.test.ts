@@ -1199,6 +1199,13 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
         },
       });
 
+      pi.registerCommand("report-mode", {
+        description: "Report ctx.mode and ctx.hasUI",
+        handler: async (_args: string, ctx: any) => {
+          ctx.ui.notify(`mode=${String(ctx.mode)};hasUI=${ctx.hasUI}`);
+        },
+      });
+
       pi.registerCommand("ask-all", {
         description: "Run select, confirm, input, editor dialogs",
         handler: async (_args: string, ctx: any) => {
@@ -1255,6 +1262,9 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     // 1. Headless mode (no interactive watcher): ctx.hasUI === false, blocking dialogs fail closed immediately!
     const headlessRes = await tuiClient!.runCommand({ conversationId: conv.id, name: "ask-all" });
     expect(headlessRes.output).toBe("headless:undefined:false");
+    // Pi's ExtensionMode contract: a session without dialog UI is not "tui".
+    const headlessMode = await tuiClient!.runCommand({ conversationId: conv.id, name: "report-mode" });
+    expect(headlessMode.output).toBe("mode=print;hasUI=false");
 
     // 2. Attach interactive TUI watcher -> receives live effects and answers select/confirm/input/editor!
     const receivedEffects: any[] = [];
@@ -1284,6 +1294,9 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
 
     const effRes = await tuiClient!.runCommand({ conversationId: conv.id, name: "emit-effects" });
     expect(effRes.output).toBe("hasUI=true;editor=prefilled;expanded=true");
+    // Extensions gate their TUI question renderers on ctx.mode === "tui".
+    const interactiveMode = await tuiClient!.runCommand({ conversationId: conv.id, name: "report-mode" });
+    expect(interactiveMode.output).toBe("mode=tui;hasUI=true");
     expect(receivedEffects.some((e) => e.op === "set_status" && e.key === "tps" && e.text === "84 tok/s")).toBe(true);
     expect(receivedEffects.some((e) => e.op === "set_widget" && e.key === "queue")).toBe(true);
     expect(receivedEffects.some((e) => e.op === "set_title" && e.title === "Fabric Session")).toBe(true);
