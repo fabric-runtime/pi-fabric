@@ -12,7 +12,14 @@ import {
   startOwnerHeartbeat,
   writeJsonAtomic,
 } from "../core/atomic-write.js";
-import type { AgentUsage } from "../agents/types.js";
+import type {
+  AgentRunRequest,
+  AgentRunResult,
+  AgentUsage,
+} from "../agents/types.js";
+import type { AgentManager } from "../agents/manager.js";
+import type { FabricAgentRunner, FabricConfig } from "../config.js";
+import type { FabricThinking } from "../thinking.js";
 import type { FabricDurableProvider } from "../durable-extension.js";
 import {
   decideDaemonAuth,
@@ -187,6 +194,99 @@ const readJson = <T>(filePath: string): T | undefined => {
     return undefined;
   }
 };
+
+interface ExternalAgentEntry {
+  manager: AgentManager;
+  parentId: string;
+  summary: DaemonConversationSummary;
+  settled: boolean;
+}
+
+const VALID_EXTERNAL_THINKING = new Set<FabricThinking>([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+function resolveDaemonWorkerPaths(fromUrl: string): { workerPath?: string; fabricExtensionPath?: string } {
+  const fromPath = fileURLToPath(fromUrl);
+  let dir = path.dirname(fromPath);
+  for (let i = 0; i < 4; i++) {
+    const workerJs = path.join(dir, "worker.js");
+    const indexJs = path.join(dir, "index.js");
+    if (fs.existsSync(workerJs)) {
+      return {
+        workerPath: workerJs,
+        ...(fs.existsSync(indexJs) ? { fabricExtensionPath: indexJs } : {}),
+      };
+    }
+    const distWorkerJs = path.join(dir, "dist", "worker.js");
+    const distIndexJs = path.join(dir, "dist", "index.js");
+    if (fs.existsSync(distWorkerJs)) {
+      return {
+        workerPath: distWorkerJs,
+        ...(fs.existsSync(distIndexJs) ? { fabricExtensionPath: distIndexJs } : {}),
+      };
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return {};
+}
+
+function buildExternalAgentRequest(
+  parentMeta: DaemonConversationMeta,
+  targetCwd: string,
+  request: Record<string, unknown>,
+  task: string,
+  requestedRunner?: string,
+): AgentRunRequest {
+  const tools = Array.isArray(request.tools)
+    ? request.tools.filter((t): t is string => typeof t === "string")
+    : undefined;
+  const thinking =
+    typeof request.thinking === "string" && VALID_EXTERNAL_THINKING.has(request.thinking as FabricThinking)
+      ? (request.thinking as FabricThinking)
+      : undefined;
+  const schema =
+    request.schema !== undefined && typeof request.schema === "object" && request.schema !== null && !Array.isArray(request.schema)
+      ? (request.schema as Record<string, unknown>)
+      : undefined;
+  return {
+    task,
+    cwd: targetCwd,
+    ...(typeof request.name === "string" && request.name.trim() ? { name: request.name } : {}),
+    ...(requestedRunner ? { runner: requestedRunner as FabricAgentRunner } : {}),
+    ...(typeof request.model === "string" && request.model.trim() ? { model: request.model } : {}),
+    ...(thinking ? { thinking } : {}),
+    ...(tools ? { tools } : {}),
+    ...(typeof request.systemPrompt === "string" ? { systemPrompt: request.systemPrompt } : {}),
+    ...(typeof request.appendSystemPrompt === "string" ? { appendSystemPrompt: request.appendSystemPrompt } : {}),
+    ...(typeof request.maxTurns === "number" && Number.isFinite(request.maxTurns) ? { maxTurns: request.maxTurns } : {}),
+    ...(typeof request.timeoutMs === "number" && Number.isFinite(request.timeoutMs) ? { timeoutMs: request.timeoutMs } : {}),
+    ...(typeof request.recursive === "boolean" ? { recursive: request.recursive } : {}),
+    ...(typeof request.worktree === "boolean" ? { worktree: request.worktree } : {}),
+    ...(typeof request.branch === "string" && request.branch.trim() ? { branch: request.branch } : {}),
+    ...(schema ? { schema } : {}),
+    ...(typeof request.persona === "string" && request.persona.trim() ? { persona: request.persona } : {}),
+    ...(typeof request.persistSession === "boolean" ? { persistSession: request.persistSession } : {}),
+    ...(typeof request.runnerSessionId === "string" && request.runnerSessionId.trim()
+      ? { runnerSessionId: request.runnerSessionId }
+      : {}),
+    ...(parentMeta.writePolicy ? { writePolicy: parentMeta.writePolicy } : {}),
+  };
+}
+
+function externalStatusToDaemonStatus(status: AgentRunResult["status"]): DaemonConversationSummary["status"] {
+  if (status === "completed") return "idle";
+  if (status === "stopped") return "stopped";
+  return "failed";
+}
 
 function wrapLocalShard(shard: DaemonShard): ShardHandle {
   return {
@@ -477,6 +577,8 @@ export class FabricDaemonServer {
   readonly #pendingApprovals = new Map<string, DaemonPendingApproval>();
   readonly #pendingUiPrompts = new Map<string, PendingUiPromptEntry>();
   readonly #uiStateByConversation = new Map<string, DaemonUiStateSnapshot>();
+  readonly #externalManagers = new Map<string, AgentManager>();
+  readonly #externalAgents = new Map<string, ExternalAgentEntry>();
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 };
@@ -598,15 +700,121 @@ export class FabricDaemonServer {
     }
   }
 
+  #markExternalAgentSettled(entry: ExternalAgentEntry, result?: AgentRunResult): void {
+    if (result) {
+      entry.summary = {
+        ...entry.summary,
+        status: externalStatusToDaemonStatus(result.status),
+        turns: result.turns,
+        toolCalls: result.toolCalls,
+        usage: result.usage,
+        ...(result.error ? { lastError: result.error } : {}),
+        updatedAt: Date.now(),
+      };
+    }
+    if (!entry.settled) {
+      entry.settled = true;
+      this.#stepIdle({ type: "RunEnd" });
+    }
+  }
+
+  async #getExternalAgentManager(
+    parentMeta: DaemonConversationMeta,
+    targetCwd: string,
+    fabricConfig: FabricConfig,
+  ): Promise<AgentManager> {
+    const key = `${parentMeta.externalId}:${targetCwd}`;
+    const existing = this.#externalManagers.get(key);
+    if (existing) return existing;
+    const { AgentManager: AgentManagerCtor } = await import("../agents/manager.js");
+    const workerPaths = resolveDaemonWorkerPaths(import.meta.url);
+    const manager = new AgentManagerCtor(targetCwd, fabricConfig.agents, {
+      ...workerPaths,
+      fullCodeMode: parentMeta.fullCodeMode,
+      ...(parentMeta.meshRoot ? { meshRoot: parentMeta.meshRoot } : {}),
+      ...(parentMeta.projectRoot ? { projectRoot: parentMeta.projectRoot } : {}),
+      mainAgentId: parentMeta.rootId ?? parentMeta.externalId,
+      retention: fabricConfig.retention,
+      onBackgroundComplete: (result) => {
+        const entry = this.#externalAgents.get(result.id);
+        if (entry) this.#markExternalAgentSettled(entry, result);
+      },
+    });
+    this.#externalManagers.set(key, manager);
+    return manager;
+  }
+
+  async #spawnExternalAgent(
+    parentMeta: DaemonConversationMeta,
+    targetCwd: string,
+    fabricConfig: FabricConfig,
+    request: Record<string, unknown>,
+    task: string,
+    requestedRunner?: string,
+  ): Promise<DaemonConversationSummary> {
+    const manager = await this.#getExternalAgentManager(parentMeta, targetCwd, fabricConfig);
+    const runRequest = buildExternalAgentRequest(parentMeta, targetCwd, request, task, requestedRunner);
+    this.#stepIdle({ type: "RunStart" });
+    try {
+      const handle = await manager.spawn(runRequest);
+      const now = Date.now();
+      const summary: DaemonConversationSummary = {
+        id: handle.id,
+        durableId: handle.id,
+        kind: "agent",
+        name: handle.name,
+        cwd: handle.cwd,
+        shardId: -1,
+        fullCodeMode: parentMeta.fullCodeMode,
+        status: handle.status === "queued" ? "running" : handle.status === "running" ? "running" : "idle",
+        ...(handle.model ? { model: handle.model } : {}),
+        ...(handle.thinking ? { thinking: handle.thinking } : {}),
+        turns: 0,
+        toolCalls: 0,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        createdAt: now,
+        updatedAt: now,
+        parentId: parentMeta.externalId,
+        rootId: parentMeta.rootId ?? parentMeta.externalId,
+      };
+      this.#externalAgents.set(handle.id, {
+        manager,
+        parentId: parentMeta.externalId,
+        summary,
+        settled: false,
+      });
+      return summary;
+    } catch (error) {
+      this.#stepIdle({ type: "RunEnd" });
+      throw error;
+    }
+  }
+
   #createBridge(): DaemonShardCoordinatorBridge {
     return {
       spawnAgent: async (parentMeta, request) => {
         const task = typeof request.task === "string" ? request.task : "";
         if (!task.trim()) throw new Error("agents.spawn requires a non-empty task");
+        const targetCwd = typeof request.cwd === "string" ? path.resolve(parentMeta.cwd, request.cwd) : parentMeta.cwd;
+        const requestedRunner =
+          typeof request.runner === "string" && request.runner.trim() ? request.runner.trim() : undefined;
+        const { loadFabricConfig } = await import("../config.js");
+        const fabricConfig = loadFabricConfig({
+          cwd: targetCwd,
+          agentDir: this.paths.agentDir,
+          projectTrusted: false,
+        });
+        const hasLaunchWrapper = Boolean(fabricConfig.agents.launchWrapper && fabricConfig.agents.launchWrapper.length > 0);
+        const routeThroughAgentManager =
+          (requestedRunner !== undefined && requestedRunner !== "pi-durable") ||
+          (hasLaunchWrapper && !this.#options.models);
+        if (routeThroughAgentManager) {
+          return this.#spawnExternalAgent(parentMeta, targetCwd, fabricConfig, request, task, requestedRunner);
+        }
         const created = await this.createConversation({
           kind: "agent",
           name: typeof request.name === "string" ? request.name : "agent",
-          cwd: typeof request.cwd === "string" ? path.resolve(parentMeta.cwd, request.cwd) : parentMeta.cwd,
+          cwd: targetCwd,
           ...(parentMeta.projectRoot ? { projectRoot: parentMeta.projectRoot } : {}),
           ...(parentMeta.meshRoot ? { meshRoot: parentMeta.meshRoot } : {}),
           parentId: parentMeta.externalId,
@@ -624,6 +832,26 @@ export class FabricDaemonServer {
         return created;
       },
       waitAgent: async (id, timeoutMs) => {
+        const external = this.#externalAgents.get(id);
+        if (external) {
+          const waited = await external.manager.wait(id, timeoutMs !== undefined ? { timeoutMs } : undefined);
+          if ("timedOut" in waited && waited.timedOut) {
+            return {
+              status: "running",
+              text: "",
+              error: "wait timed out",
+            };
+          }
+          const result = waited as AgentRunResult;
+          this.#markExternalAgentSettled(external, result);
+          return {
+            status: result.status,
+            text: result.text,
+            ...(result.value !== undefined ? { structured: result.value } : {}),
+            ...(result.error !== undefined ? { error: result.error } : {}),
+            ...(result.usage !== undefined ? { usage: result.usage } : {}),
+          };
+        }
         const res = await this.waitForSettlement(id, timeoutMs);
         return {
           status: res.status,
@@ -633,14 +861,37 @@ export class FabricDaemonServer {
           ...(res.usage !== undefined ? { usage: res.usage } : {}),
         };
       },
-      listAgents: async (parentId) => this.#indexDb.list({ ...(parentId ? { parentId } : {}), kind: "agent", limit: 500 }),
+      listAgents: async (parentId) => {
+        const durable = this.#indexDb.list({ ...(parentId ? { parentId } : {}), kind: "agent", limit: 500 });
+        const external: DaemonConversationSummary[] = [];
+        for (const entry of this.#externalAgents.values()) {
+          if (!parentId || entry.parentId === parentId) external.push(entry.summary);
+        }
+        return [...external, ...durable];
+      },
       steerAgent: async (id, message) => {
+        const external = this.#externalAgents.get(id);
+        if (external) {
+          external.manager.steer(id, message);
+          return;
+        }
         await this.submit({ conversationId: id, content: message, whenBusy: "steer" });
       },
       followUpAgent: async (id, message) => {
+        const external = this.#externalAgents.get(id);
+        if (external) {
+          external.manager.followUp(id, message);
+          return;
+        }
         await this.submit({ conversationId: id, content: message, whenBusy: "followUp" });
       },
       stopAgent: async (id) => {
+        const external = this.#externalAgents.get(id);
+        if (external) {
+          const stopped = await external.manager.stop(id);
+          this.#markExternalAgentSettled(external, stopped);
+          return;
+        }
         await this.abort(id);
       },
       onConversationUpdated: (summary) => {
@@ -1457,6 +1708,10 @@ export class FabricDaemonServer {
         if (!this.#server.listening) return resolve();
         this.#server.close(() => resolve());
       });
+
+      await Promise.allSettled([...this.#externalManagers.values()].map((manager) => manager.close()));
+      this.#externalManagers.clear();
+      this.#externalAgents.clear();
 
       await Promise.allSettled([...this.#shards.values()].map((shard) => shard.close()));
       this.#shards.clear();
