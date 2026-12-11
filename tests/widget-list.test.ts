@@ -56,6 +56,7 @@ const setup = (options: {
   current?: FabricDashboardSnapshot;
   terminalRows?: number;
   maxRows?: number;
+  showWidgetSpacer?: boolean;
   open?: boolean;
   interaction?: Partial<FabricWidgetInteraction>;
 } = {}) => {
@@ -72,7 +73,7 @@ const setup = (options: {
     requestRender: () => {},
     ...(options.open === false ? {} : { open: (row: FabricWidgetRow) => { opened.push(row); } }),
     ...options.interaction,
-  });
+  }, undefined, options.showWidgetSpacer);
   return { widget, opened, forwarded, released: () => released };
 };
 
@@ -672,6 +673,15 @@ describe("Fabric agent list", () => {
     viewing = undefined;
     widget.focused = false;
     expect(widget.render(120)[1]).toMatch(/^● Fabric/);
+  });
+
+  it("shows the header first and keeps agent rows when the user hides the widget spacer", () => {
+    const { widget } = setup({ current: manyAgents(2), maxRows: 3, showWidgetSpacer: false });
+    const lines = widget.render(100);
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toMatch(/^● Fabric/);
+    expect(lines[1]).toContain("agent-0");
+    expect(lines[2]).toContain("agent-1");
   });
 
   it("keeps a one-row budget to one row: the header, without the spacer", () => {

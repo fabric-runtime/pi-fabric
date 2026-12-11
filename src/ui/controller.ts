@@ -461,6 +461,7 @@ export class FabricUiController {
             this.#widgetRetention,
             interaction,
             this.#widgetViewport,
+            this.state.config.ui.showWidgetSpacer,
           ),
           onTargetChange: (id) => {
             if (this.#activeConversationReader !== id) this.#suspendConversationReader();
@@ -1020,6 +1021,7 @@ export class FabricUiController {
               availableRows: (width) => this.#footerDock?.availableRows(width),
             },
             this.#widgetViewport,
+            config.showWidgetSpacer,
           );
           // The registered widget is a zero-height anchor; the list itself docks
           // after Pi's footer, at the bottom of the screen, as in Claude Code.
