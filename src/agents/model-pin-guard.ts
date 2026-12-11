@@ -15,8 +15,9 @@ const identity = (model: unknown): string => {
 
 /**
  * Where an API's outgoing payload carries the model id, and the value Pi sends
- * there: the registry `id` of the model. Read from pi-ai 1.0.0, 1.0.4 and 1.3.0
- * `api/*.js` (`params = { model: model.id, ... }`, bedrock `modelId: model.id`).
+ * there: the registry `id` of the model. Read from pi-ai 1.0.0, 1.0.4, 1.3.0
+ * and 1.9.1 `api/*.js` (`params = { model: model.id, ... }`, bedrock `modelId: model.id`,
+ * google-interactions `model: model.id`).
  * Left out on purpose, so their payloads are never compared:
  * - `azure-openai-responses` sends a deployment name chosen from the environment;
  * - `pi-virtual` models route to a physical model at request time;
@@ -30,6 +31,7 @@ const PAYLOAD_MODEL_FIELD: Readonly<Record<Exclude<KnownApi, "azure-openai-respo
   "anthropic-messages": "model",
   "mistral-conversations": "model",
   "google-generative-ai": "model",
+  "google-interactions": "model",
   "google-vertex": "model",
   "pi-messages": "model",
   "bedrock-converse-stream": "modelId",

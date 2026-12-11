@@ -101,6 +101,7 @@ describe("model pin guard (child-side extension)", () => {
       ["anthropic-messages", "model"],
       ["mistral-conversations", "model"],
       ["google-generative-ai", "model"],
+      ["google-interactions", "model"],
       ["google-vertex", "model"],
       ["pi-messages", "model"],
       ["bedrock-converse-stream", "modelId"],

@@ -261,6 +261,23 @@ export async function createDurableAgentSession(
       ...(selection.allowed ? { allowedToolNames: selection.allowed } : {}),
       ...(options.excludeTools ? { excludedToolNames: options.excludeTools } : {}),
     });
+
+    // Pi 1.9.1's AgentSession._promptModel() destructures agent.state.model.
+    // Guard it for zero-model startup before clearing pi-agent-core's placeholder
+    // "unknown" model so InteractiveMode sees `session.model === undefined` before /login
+    // without crashing on system-prompt rebuilds.
+    const internalSession = session as unknown as {
+      _promptModel?: () => { id: string; name: string; provider: string } | undefined;
+      _rebuildSystemPrompt?: (toolNames: string[]) => void;
+    };
+    if (typeof internalSession._promptModel === "function") {
+      const originalPromptModel = internalSession._promptModel.bind(session);
+      internalSession._promptModel = () => (agent.state.model ? originalPromptModel() : undefined);
+    }
+    if (!model) {
+      agent.state.model = undefined as unknown as Model<any>;
+      internalSession._rebuildSystemPrompt?.(session.getActiveToolNames());
+    }
     agent.recoverHistory = messages => reconcileDurableHistory(sessionManager, agent, messages);
     const steer = session.steer.bind(session);
     session.steer = async (...args) => { const result = await steer(...args); await agent.awaitControls(); return result; };
@@ -393,10 +410,6 @@ export async function createDurableInteractiveSession(
     deferTaskStartup: true,
     ...(options.fabricJournalDirectory ? { fabricJournalDirectory: options.fabricJournalDirectory } : {}),
   });
-  // pi-agent-core's constructor substitutes a placeholder "unknown" model when
-  // initialState.model is undefined; clear it so AgentSession and InteractiveMode
-  // see `session.model === undefined` before /login.
-  if (!model) agent.state.model = undefined as unknown as Model<any>;
   agent.recoverHistory = (messages) => reconcileDurableHistory(sessionManager, agent, messages);
 
   let closing: Promise<void> | undefined;
@@ -439,6 +452,23 @@ export async function createDurableInteractiveSession(
       ...(selection.allowed ? { allowedToolNames: selection.allowed } : {}),
       ...(options.excludeTools ? { excludedToolNames: options.excludeTools } : {}),
     });
+
+    // Pi 1.9.1's AgentSession._promptModel() destructures agent.state.model.
+    // Guard it for zero-model startup before clearing pi-agent-core's placeholder
+    // "unknown" model so InteractiveMode sees `session.model === undefined` before /login
+    // without crashing on system-prompt rebuilds.
+    const internalSession = session as unknown as {
+      _promptModel?: () => { id: string; name: string; provider: string } | undefined;
+      _rebuildSystemPrompt?: (toolNames: string[]) => void;
+    };
+    if (typeof internalSession._promptModel === "function") {
+      const originalPromptModel = internalSession._promptModel.bind(session);
+      internalSession._promptModel = () => (agent.state.model ? originalPromptModel() : undefined);
+    }
+    if (!model) {
+      agent.state.model = undefined as unknown as Model<any>;
+      internalSession._rebuildSystemPrompt?.(session.getActiveToolNames());
+    }
 
     const steer = session.steer.bind(session);
     session.steer = async (...args) => {

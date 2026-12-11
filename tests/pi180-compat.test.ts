@@ -28,7 +28,7 @@ afterEach(() => {
 
 describe("Pi 1.8.0 compatibility", () => {
   it("formats hosted resume commands for default, custom, and external session files", () => {
-    expect(VERSION).toBe("1.8.0");
+    expect(VERSION).toBe("1.9.1");
     const root = makeTempDir("pf-pi180-resume-");
     const agentDir = path.join(root, "agent");
     const cwd = path.join(root, "work");

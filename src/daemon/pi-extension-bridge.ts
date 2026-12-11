@@ -25,6 +25,7 @@ import type {
   RegisteredCommand,
   RegisteredTool,
   ToolDefinition,
+  ToolInfo,
   UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -498,6 +499,13 @@ function buildFallbackPiAiProvider(name: string, config: ProviderConfig): Provid
       maxTokens: typeof rec.maxTokens === "number" ? rec.maxTokens : 16_384,
       ...(config.headers || m.headers ? { headers: { ...(config.headers ?? {}), ...(m.headers ?? {}) } } : {}),
       ...(rec.compat ? { compat: rec.compat } : {}),
+      ...(typeof rec.rank === "number" ? { rank: rec.rank } : {}),
+      ...(typeof rec.label === "string" ? { label: rec.label } : {}),
+      ...(rec.samplingParams ? { samplingParams: rec.samplingParams } : {}),
+      ...(rec.samplingParamsByThinkingLevel ? { samplingParamsByThinkingLevel: rec.samplingParamsByThinkingLevel } : {}),
+      ...(rec.thinkingLevelMap ? { thinkingLevelMap: rec.thinkingLevelMap } : {}),
+      ...(rec.promptCache ? { promptCache: rec.promptCache } : {}),
+      ...(rec.inputLimits ? { inputLimits: rec.inputLimits } : {}),
     } as Model<Api>;
   });
   const streamSimple = config.streamSimple;
@@ -676,6 +684,7 @@ function createScopedExtensionApi(params: {
   onSetSessionName?: (name: string) => void;
   onGetSessionName?: () => string | undefined;
   getAllToolNames: () => string[];
+  getAllToolInfos?: () => ToolInfo[];
 }): { api: ExtensionAPI; instance: ScopedExtensionInstance } {
   const handlers = new Map<string, HandlerFn[]>();
   const tools = new Map<string, RegisteredTool>();
@@ -815,7 +824,10 @@ function createScopedExtensionApi(params: {
       });
     },
     getActiveTools: () => params.getAllToolNames(),
-    getAllTools: () => params.getAllToolNames().map((name) => ({ name, description: "" })),
+    getAllTools: () =>
+      params.getAllToolInfos
+        ? params.getAllToolInfos()
+        : params.getAllToolNames().map((name) => ({ name, description: "" })),
     setActiveTools(toolNames: string[]): void {
       params.onSetActiveTools?.(toolNames);
     },
@@ -996,6 +1008,44 @@ export async function createPiExtensionBridge(
   let markdownTransformersRegistered = 0;
   let hasToolExecutionUpdateHandlers = false;
   const probeBuses: MiniEventBus[] = [];
+  const collectToolInfos = (): ToolInfo[] => {
+    const out: ToolInfo[] = [];
+    const seen = new Set<string>();
+    for (const [toolName, registered] of discoveredTools) {
+      seen.add(toolName);
+      const def = registered.definition;
+      out.push({
+        name: toolName,
+        description: def.description ?? "",
+        parameters: def.parameters,
+        ...(def.outputSchema !== undefined ? { outputSchema: def.outputSchema } : {}),
+        ...(def.promptGuidelines !== undefined ? { promptGuidelines: def.promptGuidelines } : {}),
+        ...(def.reachesTools !== undefined ? { reachesTools: def.reachesTools } : {}),
+        exposure: def.exposure ?? "direct",
+        ...(def.namespace !== undefined ? { namespace: def.namespace } : {}),
+        ...(def.annotations !== undefined ? { annotations: def.annotations } : {}),
+        sourceInfo: registered.sourceInfo ?? {
+          path: (registered as unknown as { extensionPath?: string }).extensionPath ?? "",
+          source: "local",
+          scope: "user",
+          origin: "top-level",
+        },
+      } as ToolInfo);
+    }
+    for (const [toolName, builtIn] of options.builtInTools) {
+      if (seen.has(toolName)) continue;
+      out.push({
+        name: toolName,
+        description: builtIn.description ?? "",
+        parameters: builtIn.parameters,
+        ...(builtIn.structuredOutputSchema !== undefined ? { outputSchema: builtIn.structuredOutputSchema } : {}),
+        exposure: "direct",
+        ...(builtIn.namespace !== undefined ? { namespace: builtIn.namespace } : {}),
+        sourceInfo: { path: "", source: "builtin", scope: "user", origin: "top-level" },
+      } as ToolInfo);
+    }
+    return out;
+  };
 
   for (const item of loadedFactories) {
     let subscribedAnyEvent = false;
@@ -1013,6 +1063,7 @@ export async function createPiExtensionBridge(
       onAppendEntry: () => {},
       onSendMessage: () => {},
       getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
+      getAllToolInfos: collectToolInfos,
     });
     try {
       await item.factory(api);
@@ -1574,6 +1625,7 @@ export async function createPiExtensionBridge(
           }
         },
         getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
+        getAllToolInfos: collectToolInfos,
       });
       try {
         await item.factory(api);
