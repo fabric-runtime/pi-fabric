@@ -16,6 +16,13 @@ return await mcp.call(server="my-server", tool="weird-tool-name", args={"q": "x"
 
 `await mcp.servers()` returns server metadata (never credentials); `await mcp.reload()` reloads pooled configuration and returns servers. `mcp.register` accepts name, optional description, command/args/cwd/env for stdio or baseUrl/headers for HTTP, and overwrite. It registers an ephemeral server after approval until reload/shutdown, not a persisted configuration entry.
 
+Worked example: Floo is a remote Streamable HTTP server (Floo - build and run production web apps with your agent: hosting, Postgres, auth, scheduled jobs and storage, managed through MCP). Register it with `baseUrl` instead of a command, and send a Floo API key as a Bearer header. Keep the key host-side in the `FLOO_KEY` environment variable (or in mcporter configuration); the value shown below is a placeholder, never a literal key in a program. Floo also supports OAuth; see https://getfloo.com/docs/guides/mcp for both auth options.
+
+```python
+await mcp.register(name="floo", description="Floo - build and run production web apps with your agent", baseUrl="https://api.getfloo.com/mcp", headers={"Authorization": "Bearer $FLOO_KEY"})
+return await mcp.floo.list_apps()
+```
+
 ```python
 return await tools.describe(ref="mcp.context7.resolve_library_id")
 ```
