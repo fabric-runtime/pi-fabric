@@ -1190,6 +1190,13 @@ export async function createPiExtensionBridge(
     }
   };
 
+  // Copy a context with extra members, keeping live accessors such as `mode`.
+  const extendContext = <T extends object>(base: ExtensionContext, extra: T): ExtensionContext & T =>
+    Object.defineProperties(
+      {},
+      { ...Object.getOwnPropertyDescriptors(base), ...Object.getOwnPropertyDescriptors(extra) },
+    ) as ExtensionContext & T;
+
   const makeExtensionContext = (
     state: ConversationBridgeState | undefined,
     meta: DaemonConversationMeta | undefined,
@@ -1198,7 +1205,7 @@ export async function createPiExtensionBridge(
   ): ExtensionContext => {
     const cwd = meta?.cwd ?? state?.cwd ?? options.defaultCwd;
     const entries = state?.entries ?? [];
-    const interactive = Boolean(state && options.hasInteractiveUi?.(state.conversationId));
+    const isInteractive = (): boolean => Boolean(state && options.hasInteractiveUi?.(state.conversationId));
     const emitEffect = (effect: DaemonUiEffect): void => {
       if (!state) return;
       options.onUiEffect?.(state.conversationId, effect);
@@ -1372,7 +1379,16 @@ export async function createPiExtensionBridge(
     };
     return {
       ui,
-      hasUI: interactive,
+      // Pi's ExtensionMode: "rpc" while an interactive client answers dialogs
+      // (like Pi's RPC mode, `ui.custom()` has no terminal and returns undefined,
+      // so never "tui"); otherwise "print", which has no dialog UI.
+      // Accessors, because a client can attach or detach while a context is in use.
+      get mode() {
+        return isInteractive() ? "rpc" : "print";
+      },
+      get hasUI() {
+        return isInteractive();
+      },
       cwd,
       sessionManager,
       modelRegistry,
@@ -1869,8 +1885,7 @@ export async function createPiExtensionBridge(
 
     const abortController = new AbortController();
     const baseCtx = makeExtensionContext(state, meta, abortController.signal);
-    const toolCtx = {
-      ...baseCtx,
+    const toolCtx = extendContext(baseCtx, {
       tools: [],
       executeTool: async (nestedName: string, nestedArgs: unknown) => {
         const nested = await api.executeTool(nestedName, (nestedArgs ?? {}) as JsonObject, context);
@@ -1885,7 +1900,7 @@ export async function createPiExtensionBridge(
           isError: nested.isError,
         };
       },
-    } as unknown as ExtensionToolContext;
+    }) as unknown as ExtensionToolContext;
     try {
       const result = await toolDef.execute(
         api.callId,
@@ -2464,8 +2479,7 @@ export async function createPiExtensionBridge(
       if (!command) return { handled: false };
       const notifications: string[] = [];
       const baseCtx = makeExtensionContext(state, meta);
-      const cmdCtx = {
-        ...baseCtx,
+      const cmdCtx = extendContext(baseCtx, {
         ui: {
           ...baseCtx.ui,
           notify: (msg: string) => {
@@ -2483,7 +2497,7 @@ export async function createPiExtensionBridge(
         navigateTree: async () => ({ cancelled: true }),
         switchSession: async () => ({ cancelled: true }),
         reload: async () => {},
-      };
+      });
       await command.handler(args, cmdCtx as never);
       await persistDirtyEntries(state, undefined, context);
       return {
@@ -2506,15 +2520,14 @@ export async function createPiExtensionBridge(
       if (!matched) return { handled: false };
       const notifications: string[] = [];
       const baseCtx = makeExtensionContext(state, meta);
-      const scCtx = {
-        ...baseCtx,
+      const scCtx = extendContext(baseCtx, {
         ui: {
           ...baseCtx.ui,
           notify: (msg: string) => {
             notifications.push(String(msg));
           },
         },
-      };
+      });
       await matched.handler(scCtx as never);
       await persistDirtyEntries(state, undefined, context);
       return {
