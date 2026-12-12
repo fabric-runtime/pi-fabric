@@ -1294,9 +1294,9 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
 
     const effRes = await tuiClient!.runCommand({ conversationId: conv.id, name: "emit-effects" });
     expect(effRes.output).toBe("hasUI=true;editor=prefilled;expanded=true");
-    // Extensions gate their TUI question renderers on ctx.mode === "tui".
+    // Dialogs work but ui.custom() does not, which is Pi's "rpc" mode, not "tui".
     const interactiveMode = await tuiClient!.runCommand({ conversationId: conv.id, name: "report-mode" });
-    expect(interactiveMode.output).toBe("mode=tui;hasUI=true");
+    expect(interactiveMode.output).toBe("mode=rpc;hasUI=true");
     expect(receivedEffects.some((e) => e.op === "set_status" && e.key === "tps" && e.text === "84 tok/s")).toBe(true);
     expect(receivedEffects.some((e) => e.op === "set_widget" && e.key === "queue")).toBe(true);
     expect(receivedEffects.some((e) => e.op === "set_title" && e.title === "Fabric Session")).toBe(true);

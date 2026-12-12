@@ -67,6 +67,6 @@ describe("bridged extension context mode", () => {
     );
 
     expect(result.handled).toBe(true);
-    expect(seen).toEqual(["print/false", "tui/true"]);
+    expect(seen).toEqual(["print/false", "rpc/true"]);
   });
 });

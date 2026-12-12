@@ -1379,11 +1379,12 @@ export async function createPiExtensionBridge(
     };
     return {
       ui,
-      // Pi's ExtensionMode: "tui" only while an interactive client answers
-      // dialogs; otherwise "print", which like a headless daemon has no dialog UI.
+      // Pi's ExtensionMode: "rpc" while an interactive client answers dialogs
+      // (like Pi's RPC mode, `ui.custom()` has no terminal and returns undefined,
+      // so never "tui"); otherwise "print", which has no dialog UI.
       // Accessors, because a client can attach or detach while a context is in use.
       get mode() {
-        return isInteractive() ? "tui" : "print";
+        return isInteractive() ? "rpc" : "print";
       },
       get hasUI() {
         return isInteractive();
