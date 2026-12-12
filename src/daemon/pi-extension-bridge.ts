@@ -21,6 +21,8 @@ import type {
   ExtensionRuntime,
   ExtensionToolContext,
   ModelRuntime,
+  PendingNamespace,
+  ToolNamespace,
   ProviderConfig,
   RegisteredCommand,
   RegisteredTool,
@@ -381,6 +383,10 @@ function createMiniEventBus(onSubscribe?: (channel: string) => void): MiniEventB
   };
 }
 
+// Pi shares declarations across extensions, but never across conversation runtimes.
+type PendingNamespaces = Map<string, PendingNamespace>;
+const namespacesByApi = new WeakMap<ExtensionAPI, PendingNamespaces>();
+
 interface LoadedPiFactory {
   id: string;
   sourcePath: string;
@@ -603,6 +609,8 @@ async function loadPiFactoryFromFile(
   // caller's scoped ExtensionAPI!
   return (async (pi: ExtensionAPI) => {
     const rt = sdk.createExtensionRuntime();
+    const pending = namespacesByApi.get(pi);
+    if (pending) rt.pendingNamespaces = pending;
     const bus = {
       emit: (ch: string, d: unknown) => pi.events.emit(ch, d),
       on: (ch: string, h: (d: unknown) => void) => pi.events.on(ch, h),
@@ -611,6 +619,12 @@ async function loadPiFactoryFromFile(
     if (res.errors.length > 0) {
       throw new Error(res.errors.map((e) => e.error).join("; "));
     }
+    // Keep registrations made after the loader returns visible to the scoped instance.
+    rt.refreshTools = () => {
+      for (const loaded of res.extensions) {
+        for (const tool of loaded.tools.values()) pi.registerTool(tool.definition);
+      }
+    };
     for (const reg of rt.pendingProviderRegistrations) {
       pi.registerProvider(reg.name, reg.config);
     }
@@ -683,6 +697,7 @@ function createScopedExtensionApi(params: {
   onSetThinkingLevel?: (level: string) => void;
   onSetSessionName?: (name: string) => void;
   onGetSessionName?: () => string | undefined;
+  pending: PendingNamespaces;
   getAllToolNames: () => string[];
   getAllToolInfos?: () => ToolInfo[];
 }): { api: ExtensionAPI; instance: ScopedExtensionInstance } {
@@ -716,6 +731,17 @@ function createScopedExtensionApi(params: {
         if (idx >= 0) list!.splice(idx, 1);
       };
     },
+    registerPendingNamespace(namespace: ToolNamespace, ready: Promise<unknown>): void {
+      const name = namespace.name;
+      const entry = { namespace, ready: ready.then(() => undefined) };
+      params.pending.set(name, entry);
+      const settle = () => {
+        // A reconnect may have replaced this declaration before it settled.
+        if (params.pending.get(name) === entry) params.pending.delete(name);
+      };
+      void entry.ready.then(settle, settle);
+    },
+    getPendingNamespaces: () => Array.from(params.pending.values()),
     registerTool(tool: ToolDefinition): void {
       tools.set(tool.name, {
         definition: tool,
@@ -852,6 +878,7 @@ function createScopedExtensionApi(params: {
     events: params.eventBus,
   } as unknown as ExtensionAPI;
 
+  namespacesByApi.set(api, params.pending);
   return { api, instance };
 }
 
@@ -1007,6 +1034,7 @@ export async function createPiExtensionBridge(
   const probeInstances: ScopedExtensionInstance[] = [];
   let markdownTransformersRegistered = 0;
   let hasToolExecutionUpdateHandlers = false;
+  const probePending: PendingNamespaces = new Map();
   const probeBuses: MiniEventBus[] = [];
   const collectToolInfos = (): ToolInfo[] => {
     const out: ToolInfo[] = [];
@@ -1056,6 +1084,7 @@ export async function createPiExtensionBridge(
     const { api, instance } = createScopedExtensionApi({
       sourcePath: item.sourcePath,
       eventBus: probeBus,
+      pending: probePending,
       onRegisterProvider: registerProviderIntoModels,
       onUnregisterProvider: unregisterProviderFromModels,
       onRegisterVirtualModel: registerVirtualModelIntoModels,
@@ -1545,10 +1574,12 @@ export async function createPiExtensionBridge(
 
     wireDecisionsEventBus(state);
 
+    const pending: PendingNamespaces = new Map();
     for (const item of scopedFactories) {
       const { api, instance } = createScopedExtensionApi({
         sourcePath: item.sourcePath,
         eventBus: state.eventBus,
+        pending,
         onRegisterProvider: registerProviderIntoModels,
         onUnregisterProvider: unregisterProviderFromModels,
         onRegisterVirtualModel: registerVirtualModelIntoModels,
