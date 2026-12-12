@@ -179,20 +179,34 @@ export class DurableAgent extends Agent {
           // One rerun only: a program that keeps crashing its process must not loop.
           execute = await runtime.memo("fabric.rerun", true, ctx);
         }
+        // A detached program (background: true, or Ctrl+B) keeps running after
+        // the call returns its handle, and this task then commits terminal. The
+        // fence guards only the call's own attempt, so once the call settles it
+        // retires: later marks are no-ops, never writes to the ended task.
+        let retired = false;
+        const marks: Promise<unknown>[] = [];
+        const mark = <T>(write: () => Promise<T>): Promise<T> => {
+          const pending = write();
+          marks.push(pending.catch(() => undefined));
+          return pending;
+        };
         const fence: ToolFence | undefined = fabricExec ? {
           toolCallId: call.id,
           accept: async () => {
             // A journal-aware Fabric skips accept when it resumes. Any other caller
             // would rerun recorded effects from the start.
             if (recorded !== undefined) throw new Error("This Fabric version cannot resume an interrupted fabric_exec from its journal. Nothing was rerun.");
-            await runtime.memo("fabric.fence", true, ctx);
+            if (!retired) await mark(() => runtime.memo("fabric.fence", true, ctx));
           },
-          arm: async () => { await runtime.memo("fabric.armed", true, ctx); },
+          arm: async () => { if (!retired) await mark(() => runtime.memo("fabric.armed", true, ctx)); },
           ...(journalPath ? { journal: {
             path: journalPath,
             ...(recorded !== undefined ? { digest: recorded } : {}),
             accept: async (digest: string) => {
-              if (await runtime.memo("fabric.journal", digest, ctx) !== digest) throw new Error("fabric_exec already recorded a different journal");
+              // The result is committed and its journal deleted, so nothing can
+              // read this one. Its open handle keeps writing to the unlinked file.
+              if (retired) return await removeFabricJournal(journalPath);
+              if (await mark(() => runtime.memo("fabric.journal", digest, ctx)) !== digest) throw new Error("fabric_exec already recorded a different journal");
             },
           } } : {}),
         } : undefined;
@@ -205,7 +219,11 @@ export class DurableAgent extends Agent {
             onUpdate: async result => {
               await this.transientEvent(change => runtime.commit(change, ctx), { type: "tool_execution_update", toolCallId: call.id, toolName: call.name, args: call.arguments, partialResult: result });
             },
-          }));
+          })).finally(async () => {
+            // Let a mark already in flight land before the terminal commit.
+            retired = true;
+            await Promise.all(marks);
+          });
         const result: ToolResultMessage = { role: "toolResult", toolCallId: call.id, toolName: call.name,
           content: outcome.result.content ?? [], details: outcome.result.details, isError: outcome.isError,
           ...(outcome.result.usage ? { usage: outcome.result.usage } : {}), timestamp: Date.now() };
