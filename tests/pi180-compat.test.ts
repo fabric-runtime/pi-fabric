@@ -32,7 +32,8 @@ describe("Pi 1.8.0 compatibility", () => {
     const root = makeTempDir("pf-pi180-resume-");
     const agentDir = path.join(root, "agent");
     const cwd = path.join(root, "work");
-    const customDir = path.join(root, "custom-sessions");
+    // Exercise quoted paths on every platform, including Windows backslashes.
+    const customDir = path.join(root, "custom sessions");
     fs.mkdirSync(agentDir, { recursive: true });
     fs.mkdirSync(cwd, { recursive: true });
     fs.mkdirSync(customDir, { recursive: true });
@@ -50,7 +51,7 @@ describe("Pi 1.8.0 compatibility", () => {
       customManager.appendMessage({ role: "user", content: "custom", timestamp: Date.now() });
       const customFile = customManager.getSessionFile()!;
       expect(formatHostedResumeCommand(customManager, agentDir, agentDir)).toBe(
-        `pi-fabric --session-dir ${customDir} --session ${customManager.getSessionId()}`,
+        `pi-fabric --session-dir ${JSON.stringify(customDir)} --session ${customManager.getSessionId()}`,
       );
 
       // Pi 1.8.0: SessionManager.open(file) without sessionDir uses cwd's default
@@ -59,8 +60,7 @@ describe("Pi 1.8.0 compatibility", () => {
       expect(openedExternal.getCustomSessionDir()).toBeUndefined();
       expect(openedExternal.usesDefaultSessionDir()).toBe(true);
       const externalCmd = formatHostedResumeCommand(openedExternal, agentDir, agentDir);
-      expect(externalCmd).toContain(customFile);
-      expect(externalCmd).not.toContain("--session-dir");
+      expect(externalCmd).toBe(`pi-fabric --session ${JSON.stringify(customFile)}`);
     } finally {
       if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
