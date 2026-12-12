@@ -1074,6 +1074,7 @@ export async function createPiExtensionBridge(
     probeInstances.push(instance);
 
     const hasPerConvEvents = [
+      "session_start",
       "tool_call",
       "tool_result",
       "context",
@@ -1236,15 +1237,69 @@ export async function createPiExtensionBridge(
       getLeafId: () => entries.at(-1)?.id ?? null,
     };
     const modelRegistry = {
-      getAll: () => (options.modelRuntime ? options.modelRuntime.getAllModels() : options.models.getModels?.() ?? []),
+      getAll: () => (options.modelRuntime ? [...options.modelRuntime.getModels()] : options.models.getModels?.() ?? []),
       getAvailable: () =>
-        options.modelRuntime ? options.modelRuntime.getAvailableSnapshot() : options.models.getModels?.() ?? [],
+        options.modelRuntime ? [...options.modelRuntime.getAvailableSnapshot()] : options.models.getModels?.() ?? [],
       find: (provider: string, id: string) =>
         options.modelRuntime ? options.modelRuntime.getModel(provider, id) : options.models.getModel?.(provider, id),
-      getApiKey: async (m: Model<Api>) => {
+      getProvider: (provider: string) => options.modelRuntime?.getProvider(provider),
+      getProviderDisplayName: (provider: string) => options.modelRuntime?.getProvider(provider)?.name ?? provider,
+      getProviderAuthStatus: (provider: string) => options.modelRuntime?.getProviderAuthStatus(provider),
+      hasConfiguredAuth: (m: Model<Api>) => options.modelRuntime?.hasConfiguredAuth(m.provider) ?? false,
+      isUsingOAuth: (m: Model<Api>) => options.modelRuntime?.isUsingOAuth(m.provider) ?? false,
+      getRegisteredProviderConfig: (provider: string) => options.modelRuntime?.getRegisteredProviderConfig(provider),
+      getRegisteredNativeProvider: (provider: string) => options.modelRuntime?.getRegisteredNativeProvider(provider),
+      getRegisteredProviderIds: () => options.modelRuntime?.getRegisteredProviderIds() ?? [],
+      refresh: async (refreshOptions?: Parameters<ModelRuntime["refresh"]>[0]) =>
+        options.modelRuntime?.refresh(refreshOptions),
+      getProviderAuth: async (provider: string) => options.modelRuntime?.getAuth(provider),
+      getApiKeyForProvider: async (provider: string): Promise<string | undefined> => {
         if (!options.modelRuntime) return undefined;
-        const auth = await options.modelRuntime.getAuth(m);
-        return auth && "apiKey" in auth ? (auth as { apiKey?: string }).apiKey : undefined;
+        try {
+          return (await options.modelRuntime.getAuth(provider))?.auth.apiKey;
+        } catch {
+          return undefined;
+        }
+      },
+      getApiKeyAndHeaders: async (m: Model<Api>) => {
+        if (!options.modelRuntime) {
+          return { ok: false as const, error: `No API key found for "${m.provider}"` };
+        }
+        try {
+          const resolution = await options.modelRuntime.getAuth(m);
+          if (!resolution) {
+            const compatibility = options.modelRuntime.getCompatibilityRequestConfig(m);
+            if (compatibility.authHeader) {
+              return { ok: false as const, error: `No API key found for "${m.provider}"` };
+            }
+            return { ok: true as const, headers: compatibility.headers };
+          }
+          return {
+            ok: true as const,
+            apiKey: resolution.auth.apiKey,
+            headers: resolution.auth.headers,
+            ...(resolution.auth.baseUrl ? { baseUrl: resolution.auth.baseUrl } : {}),
+            env: resolution.env,
+          };
+        } catch (error) {
+          const cause = error instanceof Error ? error.cause : undefined;
+          const message = cause instanceof Error ? cause.message : error instanceof Error ? error.message : String(error);
+          return {
+            ok: false as const,
+            error:
+              message === "authHeader requires a resolved API key"
+                ? `No API key found for "${m.provider}"`
+                : message,
+          };
+        }
+      },
+      getApiKey: async (m: Model<Api>): Promise<string | undefined> => {
+        if (!options.modelRuntime) return undefined;
+        try {
+          return (await options.modelRuntime.getAuth(m))?.auth.apiKey;
+        } catch {
+          return undefined;
+        }
       },
       registerProvider: registerProviderIntoModels,
       unregisterProvider: unregisterProviderFromModels,
