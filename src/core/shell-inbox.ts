@@ -179,7 +179,9 @@ export class ShellEventInbox {
     if (type === "started" && job.observes?.kind === "task" && job.monitor?.delivery === "wake") this.#pending.delete(job.observes.id);
     if ((type === "monitor" || type === "finished") && !job.observes && hasWakeObserver(this.jobs, "task", job.id)) return;
     if (type === "finished" && job.observes?.kind === "task" && job.monitor?.delivery === "wake") {
-      this.#pending.delete(job.observes.id);
+      // A stopped observer can finish log cleanup after the source has queued
+      // its own completion. Only a successful observer replaces that wakeup.
+      if (job.status === "exited") this.#pending.delete(job.observes.id);
       this.#pending.delete(job.id);
     }
     // Reattached durable tasks were announced by the process that spilled them.
