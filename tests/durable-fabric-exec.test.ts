@@ -28,9 +28,12 @@ function durableHost(prefix: string, fabricCode: string) {
   }));
   fs.writeFileSync(path.join(agentDir, "fabric.json"), JSON.stringify({
     fullCodeMode: true, mesh: { enabled: false }, mcp: { enabled: false },
-    agents: { runner: "pi-durable", maxDepth: 3, timeoutMs: 30000 },
+    agents: { runner: "pi-durable", sharedDaemon: { mode: "off" }, maxDepth: 3, timeoutMs: 30000 },
   }));
   for (const key of ["PI_FABRIC_DEPTH", "PI_FABRIC_BUDGET", "PI_FABRIC_BUDGET_FILE", "PI_FABRIC_BUDGET_ID", "PI_FABRIC_WRITE_POLICY", "PI_FABRIC_TOOL_ALLOWLIST", "PI_FABRIC_SCOPE", "PI_FABRIC_LINEAGE", "PI_FABRIC_PARENT_RUN", "PI_FABRIC_ACTOR_ID", "PI_SESSION_ID", "PI_PACKAGE_DIR"]) vi.stubEnv(key, undefined);
+  // The recursive leaf must use a process too. A detached shared daemon
+  // inherits the fixture cwd and can keep it locked on Windows after close.
+  vi.stubEnv("PI_FABRIC_SHARED_DAEMON", "0");
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
   vi.stubEnv("PI_OFFLINE", "1");
   vi.stubEnv("DURABLE_TEST_FAUX_MODULE", import.meta.resolve("@earendil-works/pi-ai/providers/faux"));
