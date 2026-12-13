@@ -3,6 +3,7 @@
 // the static freedom score of a JSON Schema. Everything here is a pure
 // function of its inputs; the same value always yields the same fingerprint.
 
+import { editDistance } from "../util.js";
 import type { EntropyTrend } from "./types.js";
 
 const SIGNATURE_MAX_KEYS = 32;
@@ -76,22 +77,7 @@ export const shapeSignature = (args: Record<string, unknown>): string => {
 export const signatureDistance = (left: string, right: string): number => {
   if (left === right) return 0;
   const bound = Math.max(left.length, right.length);
-  if (bound === 0) return 0;
-  let previous: number[] = [];
-  for (let index = 0; index <= right.length; index++) {
-    previous.push(index);
-  }
-  for (let index = 1; index <= left.length; index++) {
-    const current: number[] = [index];
-    for (let inner = 1; inner <= right.length; inner++) {
-      const substitution = previous[inner - 1]! + (left[index - 1] === right[inner - 1] ? 0 : 1);
-      const insertion = current[inner - 1]! + 1;
-      const deletion = previous[inner]! + 1;
-      current.push(Math.min(substitution, insertion, deletion));
-    }
-    previous = current;
-  }
-  return roundMetric(previous[right.length]! / bound);
+  return roundMetric(editDistance(left, right) / bound);
 };
 
 // Shannon entropy in bits over a count distribution, rounded to 1e-6.

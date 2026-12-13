@@ -6,20 +6,82 @@ export const countNewlines = (value: string): number => {
   return count;
 };
 
-/** Levenshtein distance, for "did you mean" suggestions over short names. */
-export const editDistance = (left: string, right: string): number => {
-  const row = Array.from({ length: right.length + 1 }, (_, index) => index);
-  for (let i = 1; i <= left.length; i += 1) {
-    let diagonal = row[0]!;
-    row[0] = i;
-    for (let j = 1; j <= right.length; j += 1) {
-      const above = row[j]!;
-      row[j] = Math.min(above + 1, row[j - 1]! + 1, diagonal + (left[i - 1] === right[j - 1] ? 0 : 1));
+// Scratch space is private to synchronous calls. Allocate on first use and
+// avoid retaining a large row after an unusually long signature.
+let masks: Int32Array | undefined;
+let scratch: Uint32Array | undefined;
+
+/** UTF-16 code-unit Levenshtein distance, capped at limit + 1 for integer limits. */
+export function editDistance(a: string, b: string, limit = Infinity): number {
+  if (a === b) return 0;
+  if (a.length > b.length) return editDistance(b, a, limit);
+  if (b.length - a.length > limit) return limit + 1;
+
+  let start = 0;
+  let end = a.length;
+  while (start < end && a.charCodeAt(start) === b.charCodeAt(start)) start++;
+  while (end > start && a.charCodeAt(end - 1) === b.charCodeAt(end - 1 + b.length - a.length)) end--;
+  const m = end - start;
+  const n = m + b.length - a.length;
+  if (!m) return n;
+
+  // Myers' bit-vector recurrence fits a short pattern in one JS bitwise word.
+  // Only the pattern must be ASCII. Other text units have an empty match mask.
+  if (m <= 32) {
+    const matches = masks ??= new Int32Array(128);
+    let i = 0;
+    for (; i < m; i++) {
+      const code = a.charCodeAt(start + i);
+      if (code >= matches.length) break;
+      matches[code] = matches[code]! | (1 << i);
+    }
+    if (i === m) {
+      let positive = -1;
+      let negative = 0;
+      let score = m;
+      const high = 1 << (m - 1);
+      for (let j = 0; j < n; j++) {
+        const equal = matches[b.charCodeAt(start + j)] ?? 0;
+        const vertical = equal | negative;
+        const horizontal = (((equal & positive) + positive) ^ positive) | equal;
+        let plus = negative | ~(horizontal | positive);
+        let minus = positive & horizontal;
+        if (plus & high) score++;
+        if (minus & high) score--;
+        plus = (plus << 1) | 1;
+        minus <<= 1;
+        positive = minus | ~(vertical | plus);
+        negative = plus & vertical;
+      }
+      matches.fill(0);
+      return Math.min(score, limit + 1);
+    }
+    matches.fill(0);
+  }
+
+  // Longer or non-ASCII patterns use one row. A path within the limit
+  // cannot leave the diagonal band, even if the scratch row has stale cells.
+  const row = m <= 1024 ? (scratch ??= new Uint32Array(1025)) : new Uint32Array(m + 1);
+  for (let j = 0; j <= Math.min(m, limit); j++) row[j] = j;
+  for (let i = 1; i <= n; i++) {
+    const first = Math.max(1, i - limit);
+    const last = Math.min(m, i + limit);
+    let diagonal = row[first - 1]!;
+    row[first - 1] = first === 1 ? i : limit + 1;
+    const code = b.charCodeAt(start + i - 1);
+    let best = Infinity;
+    for (let j = first; j <= last; j++) {
+      const above = j === i + limit ? limit + 1 : row[j]!;
+      const cost = code === a.charCodeAt(start + j - 1) ? 0 : 1;
+      const value = Math.min(above + 1, row[j - 1]! + 1, diagonal + cost);
+      row[j] = value;
+      best = Math.min(best, value);
       diagonal = above;
     }
+    if (best > limit) return limit + 1;
   }
-  return row[right.length]!;
-};
+  return Math.min(row[m]!, limit + 1);
+}
 
 const isHighSurrogate = (value: string, index: number): boolean => {
   const code = value.charCodeAt(index);

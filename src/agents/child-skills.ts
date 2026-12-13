@@ -102,9 +102,11 @@ const show = (value: string): string => JSON.stringify(value);
 const unknownSkills = (missing: string[], available: string[]): Error => {
   const [first] = missing;
   let suggestion: { name: string; distance: number } | undefined;
+  const lowered = first!.toLowerCase();
+  const limit = Math.max(2, Math.floor(first!.length / 3));
   for (const candidate of available) {
-    const distance = editDistance(first!.toLowerCase(), candidate.toLowerCase());
-    if (distance <= Math.max(2, Math.floor(first!.length / 3)) && (!suggestion || distance < suggestion.distance)) {
+    const distance = editDistance(lowered, candidate.toLowerCase(), limit);
+    if (distance <= limit && (!suggestion || distance < suggestion.distance)) {
       suggestion = { name: candidate, distance };
     }
   }
