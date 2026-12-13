@@ -201,6 +201,7 @@ where absent values do not participate, and time spent inside a `humanWaitRefs` 
     "enabled": true,
     "widget": "auto",
     "maxRows": 6,
+    "showWidgetSpacer": true,
     "refreshMs": 500,
     "eventHistory": 80,
     "haltOnEscape": true,
@@ -794,7 +795,8 @@ See the [TypeScript MCP reference](../skillsets/typescript/fabric-exec/reference
   - `herdr` is `"off"` (default), `"tab"`, `"pane"`, or `"both"`. When Pi runs interactively inside Herdr, Fabric puts the label in front of that tab or pane name. It reads the live name before each change, so a rename by Herdr, by you, or by Pi's own name sync keeps its new text, and Fabric adds its label back within a few seconds. On shutdown, or when you turn the setting off, Fabric removes only its own label word. A pane with no name of its own goes back to having none.
   - Labels exist only while `mesh.enabled` is `true`. Change these settings under `/fabric settings` → **UI**; a change applies at once.
 - `ui.herdrStatus` defaults to `true`. In an interactive root session inside a Herdr pane (`HERDR_ENV=1` with `HERDR_PANE_ID` and `HERDR_SOCKET_PATH`), Fabric tells Herdr about the agents this session runs. Herdr's Pi integration reports the pane idle when the turn ends, so Fabric replaces the pane's idle, done, and working text with a count such as `⏳ 2 Fabric agents · scout, reviewer` through `pane.report_metadata`. That metadata is display-only and expires after two minutes unless refreshed, so a crashed session does not leave it behind. While a routed child question waits on the user, Fabric emits `herdr:blocked`, which Herdr's Pi integration shows as a blocked pane. Fabric also emits `herdr:busy` while agents run; Herdr does not act on that event yet. Child agents and headless sessions report nothing. The presenter loads at the first agent run, so other sessions pay nothing for it. Turn it off under `/fabric settings` → **UI**.
-- The widget renders at the bottom of the screen, below Pi's footer and a blank row. If Pi's layout is not the one Fabric expects, it renders below the editor instead, last among the widgets other extensions place there. Set `ui.enabled` to `false` to disable both the widget and the dashboard controller.
+- `ui.showWidgetSpacer` defaults to `true`. Set it to `false` to remove the blank row before the activity widget without reducing `ui.maxRows`.
+- The widget renders at the bottom of the screen, below Pi's footer. If Pi's layout is not the one Fabric expects, it renders below the editor instead, last among the widgets other extensions place there. Set `ui.enabled` to `false` to disable both the widget and the dashboard controller.
 
 See the [interface reference](interface.md).
 

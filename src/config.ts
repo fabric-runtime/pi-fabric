@@ -408,6 +408,7 @@ interface FabricUiConfig {
   enabled: boolean;
   widget: FabricUiWidgetMode;
   maxRows: number;
+  showWidgetSpacer: boolean;
   refreshMs: number;
   eventHistory: number;
   haltOnEscape: boolean;
@@ -747,6 +748,7 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     enabled: true,
     widget: "auto",
     maxRows: 6,
+    showWidgetSpacer: true,
     refreshMs: 500,
     eventHistory: 80,
     haltOnEscape: true,
@@ -1549,6 +1551,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
       enabled: booleanValue(ui.enabled, DEFAULT_FABRIC_CONFIG.ui.enabled),
       widget: widgetModeValue(ui.widget, DEFAULT_FABRIC_CONFIG.ui.widget),
       maxRows: boundedInteger(ui.maxRows, DEFAULT_FABRIC_CONFIG.ui.maxRows, 1, 20),
+      showWidgetSpacer: booleanValue(ui.showWidgetSpacer, DEFAULT_FABRIC_CONFIG.ui.showWidgetSpacer),
       refreshMs: boundedInteger(ui.refreshMs, DEFAULT_FABRIC_CONFIG.ui.refreshMs, 100, 10_000),
       eventHistory: boundedInteger(
         ui.eventHistory,

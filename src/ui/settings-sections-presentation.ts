@@ -170,6 +170,10 @@ export const buildUiSection = (
             "Put this session's Fabric peer label before the Herdr tab name, the pane name, both, or neither. Applies only when Pi runs inside Herdr.",
           values: SESSION_LABEL_HERDR_TARGETS,
         }),
+        setting("ui.showWidgetSpacer", "Show empty line before widget", String(config.ui.showWidgetSpacer), {
+          description: "Separate the activity widget from the content above it with an empty line.",
+          values: BOOLEANS,
+        }),
         setting("ui.maxRows", "Max rows", String(config.ui.maxRows), {
           description: "Maximum rows rendered by the activity widget.",
           submenu: numericSubmenu(

@@ -297,6 +297,7 @@ export class FabricWidget implements Component, Focusable {
     readonly retention = new FabricWidgetRetention(),
     readonly interaction?: FabricWidgetInteraction,
     readonly viewport: FabricWidgetViewportState = { offset: 0 },
+    readonly showWidgetSpacer: () => boolean = () => true,
   ) {}
 
   /** Set by the TUI when the widget gains or loses keyboard focus. */
@@ -338,7 +339,7 @@ export class FabricWidget implements Component, Focusable {
   }
 
   private interactionKey(): string {
-    return `${this.focused}|${this.selectedId ?? ""}|${this.hoveredId ?? ""}|${this.scrollOffset}|${this.followSelection}|${this.interaction?.viewing?.() ?? ""}|${this.interaction?.collapseIdle?.() ?? ""}`;
+    return `${this.showWidgetSpacer()}|${this.focused}|${this.selectedId ?? ""}|${this.hoveredId ?? ""}|${this.scrollOffset}|${this.followSelection}|${this.interaction?.viewing?.() ?? ""}|${this.interaction?.collapseIdle?.() ?? ""}`;
   }
 
   handleInput(data: string): void {
@@ -415,10 +416,14 @@ export class FabricWidget implements Component, Focusable {
     const budget = this.rowLimit();
     if (budget === 0) return [];
     const plan = this.planContent(this.snapshot());
-    const body = Math.max(1, budget - (budget >= 2 ? 1 : 0));
+    const body = Math.max(1, budget - this.spacerHeight(budget));
     const viewport = widgetViewport(plan.items.length, body - 1, this.scrollOffset);
     return this.focused && body > 1 ? plan.rows : plan.rows.filter((row) => row.line === 0 ||
       (row.line > viewport.offset && row.line <= viewport.offset + viewport.windowRows));
+  }
+
+  private spacerHeight(limit: number): number {
+    return this.showWidgetSpacer() && limit >= 2 ? 1 : 0;
   }
 
   private rowLimit(width = this.lastWidth): number {
@@ -496,7 +501,7 @@ export class FabricWidget implements Component, Focusable {
    */
   private renderLines(snapshot: FabricDashboardSnapshot, width: number, limit: number): string[] {
     if (limit === 0) { this.rows = []; this.spacerRows = 0; return []; }
-    const spacer = limit >= 2 ? 1 : 0;
+    const spacer = this.spacerHeight(limit);
     const body = Math.max(1, limit - spacer);
     const plan = this.planContent(snapshot);
     const { rows, items } = plan;
