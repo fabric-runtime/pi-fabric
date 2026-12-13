@@ -3,7 +3,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyImmutable, type Op } from "@earendil-works/chord/delta";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ConversationView } from "@earendil-works/pi-durable";
@@ -397,6 +397,7 @@ describe("Shared sharded pi-durable daemon", () => {
       path.join(agentDir, "fabric.json"),
       JSON.stringify({
         agents: {
+          notifyOnComplete: false,
           launchWrapper: [process.execPath, fakeWrapper],
           claude: { binary: fakeClaude, model: "claude/claude-sonnet-4-6" },
         },
@@ -411,6 +412,7 @@ describe("Shared sharded pi-durable daemon", () => {
       }
       const code = [
         `const child = await agents.run({ name: "ext-claude", runner: "claude", tools: ["read"], task: "hello" });`,
+        `await agents.spawn({ name: "unattended", runner: "claude", tools: ["read"], task: "hello" });`,
         `const listed = await agents.list();`,
         `return { status: child.status, text: child.text, listedCount: listed.length };`,
       ].join("\n");
@@ -451,6 +453,9 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(settled.status).toBe("done");
     expect(settled.text).toContain("external-claude-ok");
     expect(settled.text).toContain("completed");
+    await vi.waitFor(async () => {
+      expect(await server.status()).toMatchObject({ totalConversations: 3, activeConversations: 0 });
+    }, { timeout: 10_000 });
     expect(fs.existsSync(wrapperMarker)).toBe(true);
     const seen = JSON.parse(fs.readFileSync(wrapperMarker, "utf8")) as { cwd?: string; runId?: string };
     expect(seen.cwd).toBe(fs.realpathSync(workDir));
