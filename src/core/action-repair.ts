@@ -16,6 +16,8 @@
 // when exactly one declared member fits: ambiguity (or absence) leaves the
 // name untouched so the failure tier can enumerate the honest choices.
 
+import { editDistance } from "../util.js";
+
 interface ActionNameRepair {
   /** Canonical declared action name when exactly one candidate fits. */
   repaired?: string;
@@ -90,29 +92,6 @@ const camelTokens = (name: string): string[] =>
 // plural handling of declared schema keys in arg-normalization.
 const singularActionForm = (form: string): string =>
   form.length > 3 && form.endsWith("s") ? form.slice(0, -1) : form;
-
-const levenshtein = (left: string, right: string): number => {
-  if (left === right) return 0;
-  if (left.length === 0) return right.length;
-  if (right.length === 0) return left.length;
-  let previous = new Array<number>(right.length + 1);
-  let current = new Array<number>(right.length + 1);
-  for (let j = 0; j <= right.length; j++) previous[j] = j;
-  for (let i = 1; i <= left.length; i++) {
-    current[0] = i;
-    for (let j = 1; j <= right.length; j++) {
-      current[j] = Math.min(
-        previous[j]! + 1,
-        current[j - 1]! + 1,
-        previous[j - 1]! + (left[i - 1] === right[j - 1] ? 0 : 1),
-      );
-    }
-    const swap = previous;
-    previous = current;
-    current = swap;
-  }
-  return previous[right.length]!;
-};
 
 // Edit-distance budget scales with the spilled length; short names keep a
 // tight budget so "get" never quietly becomes "set".
@@ -213,9 +192,10 @@ const computeActionRepair = (
   if (derived.length > 0) return { suggestions: sortNames(derived) };
 
   // Bounded edit distance ranks suggestions, never semantic proof.
+  const suggestionLimit = Math.max(3, Math.floor(spilledForm.length / 2));
   const distances = forms.map((entry) => ({
     name: entry.name,
-    distance: levenshtein(spilledForm, entry.form),
+    distance: editDistance(spilledForm, entry.form, suggestionLimit),
   }));
   const min = Math.min(...distances.map((entry) => entry.distance));
   const threshold = editThreshold(spilledForm);
@@ -228,7 +208,7 @@ const computeActionRepair = (
 
   // Failure tier — rank a few close names so the error teaches the catalog.
   const suggestions = distances
-    .filter((entry) => entry.distance <= Math.max(3, Math.floor(spilledForm.length / 2)))
+    .filter((entry) => entry.distance <= suggestionLimit)
     .sort((left, right) =>
       left.distance - right.distance || left.name.localeCompare(right.name)
     )

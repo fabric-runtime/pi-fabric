@@ -145,8 +145,21 @@ describe("attached monitors", () => {
     sendMessage.mockClear();
     const raced = h.jobs.begin("bash", "finish during observer stop"); raced.spill();
     const watch = await h.start({kind:"task",id:raced.id},{delivery:"wake"});
+    // Force the stopped observer to publish last, regardless of filesystem timing.
+    const observer = h.jobs.get(watch.task.id)!;
+    const finishObserver = observer.finish.bind(observer);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const delayed = vi.spyOn(observer, "finish").mockImplementationOnce(async (...args) => {
+      await gate;
+      await finishObserver(...args);
+    });
     h.jobs.stop(watch.task.id);
-    await raced.finish(0); await vi.advanceTimersByTimeAsync(100);
+    await raced.finish(0);
+    release();
+    await delayed.mock.results[0]!.value;
+    expect(observer.status).toBe("killed");
+    await vi.advanceTimersByTimeAsync(100);
     expect(sendMessage.mock.calls.flatMap(call => call[0].details.ids)).toContain(raced.id);
     const branched = h.jobs.begin("bash", "survive branch change"); branched.spill();
     const branchWatch = await h.start({kind:"task",id:branched.id},{delivery:"wake"});

@@ -15,7 +15,7 @@ export const unregisteredRunnerNotice = (
   if (known.includes(runner)) return undefined;
   let suggestion: { id: string; distance: number } | undefined;
   for (const id of known) {
-    const distance = editDistance(runner, id);
+    const distance = editDistance(runner, id, 2);
     if (distance <= 2 && (!suggestion || distance < suggestion.distance)) suggestion = { id, distance };
   }
   return `Fabric agents.runner "${runner}" is not registered, so agent launches fail until an extension registers it.${

@@ -379,9 +379,10 @@ export const resolveAgentFile = (name: string, roots: AgentFileRoots): AgentDefi
   const available = [...new Set(catalog.layers.flatMap((layer) => [...layer.definitions.keys()]))].sort();
   const lowered = name.toLowerCase();
   let suggestion: { name: string; distance: number } | undefined;
+  const limit = Math.max(2, Math.floor(name.length / 3));
   for (const candidate of available) {
-    const distance = editDistance(lowered, candidate.toLowerCase());
-    if (distance <= Math.max(2, Math.floor(name.length / 3)) && (!suggestion || distance < suggestion.distance)) suggestion = { name: candidate, distance };
+    const distance = editDistance(lowered, candidate.toLowerCase(), limit);
+    if (distance <= limit && (!suggestion || distance < suggestion.distance)) suggestion = { name: candidate, distance };
   }
   throw new AgentFileError(
     "Unknown agent " + show(name) + "." +
