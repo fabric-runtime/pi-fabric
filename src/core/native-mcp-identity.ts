@@ -31,6 +31,22 @@ const PI_MCP_RESOURCE_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /** Whether a tool is one of Pi's MCP resource tools, whose registration follows server state. */
-export function isPiMcpResourceToolName(name: string): boolean {
+function isPiMcpResourceToolName(name: string): boolean {
   return PI_MCP_RESOURCE_TOOL_NAMES.has(name);
+}
+
+/**
+ * Whether a tool is managed by Pi's built-in MCP extension: either a server tool
+ * (`mcp__*` in an `mcp__*` namespace, including servers whose raw name contains
+ * hyphens) or one of Pi's three MCP resource tools. Pi registers and hides these
+ * asynchronously as servers connect or disconnect, so listing them in the cached
+ * system prompt roster invalidates provider prefix caches.
+ */
+export function isPiMcpTool(
+  definition: Pick<ToolDefinition, "name" | "namespace">,
+): boolean {
+  return (
+    isPiMcpResourceToolName(definition.name) ||
+    (definition.name.startsWith("mcp__") && Boolean(definition.namespace?.name?.startsWith("mcp__")))
+  );
 }

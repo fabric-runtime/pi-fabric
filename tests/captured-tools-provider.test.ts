@@ -304,6 +304,78 @@ describe("CapturedToolsProvider", () => {
     expect(calls).toEqual(names);
   });
 
+  it("keeps unselected Pi native MCP server tools callable and listed although the roster omits them", async () => {
+    // Unselected Pi MCP servers are omitted from the cached <fabric> roster so
+    // async connects do not break prompt caches, while remaining reachable as extensions.*.
+    const calls: string[] = [];
+    const definitions = [
+      defineTool({
+        name: "mcp__arc__get_component",
+        label: "arc/get_component",
+        description: "Fetch an Arc component",
+        namespace: { name: "mcp__arc", aliases: ["arc"] },
+        parameters: Type.Object({}),
+        async execute() {
+          calls.push("arc/get_component");
+          return { content: [{ type: "text" as const, text: "arc component ok" }], details: {} };
+        },
+      }),
+      defineTool({
+        name: "mcp__my_server__list_items",
+        label: "my-server/list_items",
+        description: "List items from my-server",
+        namespace: { name: "mcp__my_server", aliases: ["my-server"] },
+        parameters: Type.Object({}),
+        async execute() {
+          calls.push("my-server/list_items");
+          return { content: [{ type: "text" as const, text: "my-server items ok" }], details: {} };
+        },
+      }),
+    ];
+    const runner = {
+      createContext: () => ({ cwd: process.cwd() }), getActiveTools: () => [],
+      emit: vi.fn(async () => {}), emitToolCall: vi.fn(async () => undefined),
+      emitToolResult: vi.fn(async () => undefined),
+    } as unknown as ExtensionRunner;
+    const catalog = new CapturedToolCatalog();
+    catalog.replace(
+      definitions.map((definition) => ({ definition, sourceInfo: createSyntheticSourceInfo("<builtin:mcp>", { source: "builtin" }) })),
+      runner, DEFAULT_FABRIC_CONFIG.capture, "/extensions/pi-fabric/index.ts",
+    );
+    const registry = new ActionRegistry();
+    registry.register(new CapturedToolsProvider(catalog));
+    const config = structuredClone(DEFAULT_FABRIC_CONFIG);
+    config.approvals.execute = "allow";
+    const state = {
+      config, ensure: async () => {}, claimHandoff: async () => undefined,
+      prewalk: new PrewalkController(),
+      execution: new FabricExecutionService(registry, config),
+    } as unknown as FabricState;
+    const tool = createFabricExecTool(state, defaultCodePreviewSettings(), new Map(), (tool) => tool);
+    const output = await tool.execute("unselected-native-mcp", {
+      code: [
+        "const listed = (await tools.list({ provider: 'extensions' })).map((action) => action.ref);",
+        "const found = (await tools.search('get_component')).map((action) => action.ref);",
+        "const arc = (await tools.call({ ref: 'extensions.mcp__arc__get_component', args: {} })).text;",
+        "const hyphen = (await tools.call({ ref: 'extensions.mcp__my_server__list_items', args: {} })).text;",
+        "return JSON.stringify({ listed, found, ran: [arc, hyphen] });",
+      ].join("\n"),
+    }, undefined, undefined, {
+      cwd: process.cwd(), hasUI: false, sessionManager: { getSessionId: () => "fixture" },
+      tools: [], executeTool: async () => { throw new Error("unexpected nested host call"); },
+    } as unknown as import("@earendil-works/pi-coding-agent").ExtensionToolContext);
+    expect(output).not.toMatchObject({ isError: true });
+    const text = output.content.map((part) => part.type === "text" ? part.text : "").join("");
+    const result = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)) as { listed: string[]; found: string[]; ran: string[] };
+    expect(result.listed).toEqual(expect.arrayContaining([
+      "extensions.mcp__arc__get_component",
+      "extensions.mcp__my_server__list_items",
+    ]));
+    expect(result.found).toContain("extensions.mcp__arc__get_component");
+    expect(result.ran).toEqual(["arc component ok", "my-server items ok"]);
+    expect(calls).toEqual(["arc/get_component", "my-server/list_items"]);
+  });
+
   it("removes tools from discovery when a captured tool deactivates them (#113)", async () => {
     let activeTools = ["selector", "retired_tool"];
     const selector = defineTool({
