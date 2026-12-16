@@ -21,6 +21,19 @@ describe("QuickJsRuntime", () => {
     expect(result.terminationReason, result.error).toBe("completed");
     expect(result.value).toEqual(["HTTP 429", 429, 1500, null, null, null, null]);
   });
+  // Characterize the pinned WASM build. Revisit the warning when accounting changes.
+  it("can retain 16 MiB in separate buffers under an 8 MiB setting (#465)", async () => {
+    const result = await new QuickJsRuntime().execute(
+      `const keep = [];
+       for (let i = 0; i < 16; i++) keep.push(new ArrayBuffer(1024 * 1024));
+       return keep.reduce((total, buffer) => total + buffer.byteLength, 0);`,
+      async () => undefined,
+      { ...options, memoryLimitBytes: 8 * 1024 * 1024 },
+    );
+    expect(result.terminationReason, result.error).toBe("completed");
+    expect(result.value).toBe(16 * 1024 * 1024);
+  });
+
   it("rejects memory limits that overflow the WASM32 size_t", async () => {
     const result = await new QuickJsRuntime().execute(
       "return 1;",

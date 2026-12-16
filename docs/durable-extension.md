@@ -43,7 +43,7 @@ Every option is optional. `FABRIC_DURABLE_DEFAULTS` exports the defaults.
 | `tools` | every callable tool | Names of host tools programs may call. It only narrows the conversation's `Agent.callable`; it never widens it. `[]` grants none. |
 | `providers` | none | Fabric providers granted to programs, as `{ [name]: { description?, actions: { [action]: (args, { api, context }) => value } } }`. |
 | `timeoutMs` | `30000` | Deadline for the whole program, nested calls included. |
-| `memoryLimitBytes` | `67108864` (64 MiB) | QuickJS heap limit. |
+| `memoryLimitBytes` | `67108864` (64 MiB) | QuickJS allocation setting. The [WASM build can exceed this value](configuration.md#execution-kernels) across multiple allocations. |
 | `maxLogChars` | `20000` | `print()` and `console.*` output kept per program; the rest is cut with a notice. |
 | `maxResultChars` | `40000` | Characters of the whole result the model sees; the rest is cut with a notice. |
 | `maxArgumentBytes` | `262144` | Largest JSON argument object (UTF-8 bytes) for one nested tool call or provider action. A larger one is refused before the tool runs. |
