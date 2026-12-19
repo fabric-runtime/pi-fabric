@@ -310,6 +310,8 @@ const createManager = (
     workerPath,
     runRoot: path.join(root, "runs"),
     fullCodeMode: false,
+    // These temporary repositories have no bind mounts. Keep cleanup independent of host Docker.
+    dockerMountProbe: async () => [],
     ...options,
   });
   managers.push(manager);
