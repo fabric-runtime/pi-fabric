@@ -58,6 +58,32 @@ function runCliProcess(
 }
 
 describe("pi-fabric CLI argument parsing", () => {
+  it("lets Pi resolve extension flags before rejecting unknown options on piped stdio", async () => {
+    const root = makeTempDir("pf-cli-flags-");
+    const extension = path.join(root, "flags.mjs");
+    fs.writeFileSync(extension, `export default function (pi) {
+      pi.registerFlag("no-sandbox", { type: "boolean", description: "fixture boolean" });
+      pi.registerFlag("fixture-label", { type: "string", description: "fixture label" });
+      process.once("exit", () => {
+        console.log(JSON.stringify([pi.getFlag("no-sandbox"), pi.getFlag("fixture-label")]));
+      });
+    }`);
+    const result = await runCliProcess(
+      ["--no-sandbox", "--fixture-label=two words", "--agent-dir", root, "--cwd", root, "-ne", "-e", extension, "--help"],
+      { env: { PI_OFFLINE: "1" } },
+    );
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("fixture boolean");
+    expect(result.stdout).toContain("fixture label");
+    expect(result.stdout).toContain('[true,"two words"]');
+  });
+
+  it("does not discard daemon policy when an extension option appears first", async () => {
+    const result = await runCliProcess(["--fixture-flag", "--read-only", "--help"]);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("Unknown option: --fixture-flag");
+  });
+
   it("parses Pi-compatible flags, @file attachments, subcommands, and --compat-pi", () => {
     const sub = parseFabricCliArgs(["daemon", "status", "--json"]);
     expect(sub.subcommand).toBe("daemon");
