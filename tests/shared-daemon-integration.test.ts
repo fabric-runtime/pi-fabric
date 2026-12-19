@@ -382,4 +382,92 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
     const afterCount = (await client!.listConversations({ kind: "agent" })).conversations.length;
     expect(afterCount).toBe(beforeCount);
   });
+
+  it("keeps one shared daemon client across concurrent first-use runs", async () => {
+    const root = makeTempDir("pf-mgr-concurrent-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    const runsDir = path.join(root, "runs");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "test", reasoning: true }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(
+      Array.from({ length: 20 }, () => (ctx: { messages: Array<{ role?: string; content?: unknown }> }) => {
+        const last = ctx.messages.at(-1);
+        const text = typeof last?.content === "string" ? last.content : "";
+        return fauxAssistantMessage(`concurrent-ok:${text}`);
+      }),
+    );
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "conc0001",
+      maxShards: 2,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "test",
+          name: "Offline Test",
+          key: "offline/test",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "test" }),
+    });
+    cleanups.push(() => server.close());
+
+    // No injected client: the runner connects lazily, reproducing concurrent first use.
+    const manager = new AgentManager(
+      workDir,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runner: "pi-durable",
+        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "always" },
+      },
+      {
+        runRoot: runsDir,
+        fullCodeMode: false,
+        sharedDaemon: { agentDir, runtimeDir, stateDir, buildHash: "conc0001" },
+      },
+    );
+    cleanups.push(() => manager.close());
+
+    const results = await Promise.all(
+      Array.from({ length: 4 }, (_, index) =>
+        manager.run({ task: `concurrent ${index}`, name: `scout-${index}`, runner: "pi-durable" }),
+      ),
+    );
+    for (const result of results) {
+      expect(result.status).toBe("completed");
+      expect(result.transport).toBe("hosted");
+    }
+    await manager.close();
+
+    const probe = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "conc0001",
+    });
+    expect(probe).toBeDefined();
+    cleanups.push(() => probe!.close());
+    // Only the probe itself remains connected; leaked runners would add one client each.
+    expect((await probe!.status()).connectedClients).toBe(1);
+  });
 });
