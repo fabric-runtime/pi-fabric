@@ -252,6 +252,10 @@ export class InteractiveHostClient {
           this.#resolvePending(msg.reqId, true);
           continue;
         }
+        if (msg.type === "drain_ok") {
+          this.#resolvePending(msg.reqId, { windows: msg.windows, ...(msg.refused ? { refused: msg.refused } : {}) });
+          continue;
+        }
         if (msg.type === "error" && msg.reqId !== undefined) {
           this.#rejectPending(msg.reqId, new Error(msg.message));
           continue;
@@ -281,6 +285,83 @@ export class InteractiveHostClient {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Connects to live interactive hosts for the same agent dir that belong to
+   * other pi-fabric builds (their runtime dirs differ only in the build-hash
+   * suffix). Used by `pi-fabric daemon drain` to move old windows over.
+   */
+  static async connectOtherBuilds(
+    options: InteractiveHostClientOptions & { searchDirs?: string[] } = {},
+  ): Promise<Array<{ client: InteractiveHostClient; buildHash: string; runtimeDir: string }>> {
+    const own = resolveInteractiveHostPaths({
+      ...(options.agentDir ? { agentDir: options.agentDir } : {}),
+      ...(options.buildHash ? { buildHash: options.buildHash } : {}),
+    });
+    const leaf = path.basename(own.runtimeDir);
+    // A runtime dir pinned through PI_FABRIC_UI_HOST_DIR has no build suffix to vary.
+    const prefix = /^pf-ui-[^-]+-[0-9a-f]{8}-/.exec(leaf)?.[0];
+    if (!prefix) return [];
+    const searchDirs = [
+      ...new Set(
+        (options.searchDirs ?? [os.tmpdir(), "/tmp"]).map((dir) => {
+          try {
+            return fs.realpathSync(dir);
+          } catch {
+            return dir;
+          }
+        }),
+      ),
+    ];
+    const results: Array<{ client: InteractiveHostClient; buildHash: string; runtimeDir: string }> = [];
+    for (const dir of searchDirs) {
+      let entries: string[];
+      try {
+        entries = fs.readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.startsWith(prefix)) continue;
+        const runtimeDir = path.join(dir, entry);
+        const ownerPath = path.join(runtimeDir, "owner.json");
+        let buildHash: unknown;
+        let ownerAgentDir: unknown;
+        try {
+          const record = JSON.parse(fs.readFileSync(ownerPath, "utf8")) as { buildHash?: unknown; agentDir?: unknown };
+          buildHash = record.buildHash;
+          ownerAgentDir = record.agentDir;
+        } catch {
+          continue;
+        }
+        if (typeof buildHash !== "string" || buildHash === own.buildHash) continue;
+        if (typeof ownerAgentDir === "string" && path.resolve(ownerAgentDir) !== own.agentDir) continue;
+        const paths: InteractiveHostPaths = {
+          ...own,
+          runtimeDir,
+          socketPath: path.join(runtimeDir, "h.sock"),
+          ownerPath,
+          ownerEnvPath: path.join(runtimeDir, "owner.env"),
+          lockPath: path.join(runtimeDir, "start.lock"),
+          logPath: path.join(runtimeDir, "host.log"),
+          buildHash,
+        };
+        const owner = readLiveInteractiveHostOwner(paths);
+        if (!owner) continue;
+        try {
+          const client = await InteractiveHostClient.#connectWithOwner(
+            paths,
+            owner,
+            options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+          );
+          results.push({ client, buildHash, runtimeDir });
+        } catch {
+          // Host went away between the scan and the connect.
+        }
+      }
+    }
+    return results;
   }
 
   static async connectAllExisting(options: InteractiveHostClientOptions = {}): Promise<InteractiveHostClient[]> {
@@ -518,6 +599,10 @@ export class InteractiveHostClient {
       this.#resolvePending(msg.reqId, true);
       return;
     }
+    if (msg.type === "drain_ok") {
+      this.#resolvePending(msg.reqId, { windows: msg.windows, ...(msg.refused ? { refused: msg.refused } : {}) });
+      return;
+    }
     if (msg.type === "error" && msg.reqId !== undefined) {
       this.#rejectPending(msg.reqId, new Error(msg.message));
       return;
@@ -584,6 +669,15 @@ export class InteractiveHostClient {
     return this.#request<boolean>((reqId) => ({ type: "shutdown_host", reqId }));
   }
 
+  /** Ask the host to move its attached windows to a fresh client; `now` skips the idle wait. */
+  drainHost(options: { now?: boolean } = {}): Promise<{ windows: number; refused?: string }> {
+    return this.#request<{ windows: number; refused?: string }>((reqId) => ({
+      type: "drain_host",
+      reqId,
+      ...(options.now ? { now: true } : {}),
+    }));
+  }
+
   close(): void {
     this.#closed = true;
     if (!this.socket.destroyed) this.socket.end();
@@ -611,6 +705,25 @@ async function flushStdout(): Promise<void> {
  * Falls back transparently to in-process `runInteractivePiCli()` if the shared
  * host is disabled (`PI_FABRIC_SHARED_HOST=0`) or unreachable.
  */
+/**
+ * Reopens a session that a draining host handed back, using the installed
+ * `pi-fabric` so the window lands on the new build.
+ */
+export function runReexec(argv: string[], cwd: string): number {
+  const bin = process.env.PI_FABRIC_REEXEC_BIN || "pi-fabric";
+  // The session path in argv is absolute, so a vanished cwd is not fatal.
+  const spawnCwd = cwd && fs.existsSync(cwd) ? cwd : process.cwd();
+  const result = spawnSync(bin, argv, { cwd: spawnCwd, stdio: "inherit", env: process.env });
+  if (result.error) {
+    const quoted = argv.map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
+    process.stderr.write(
+      `pi-fabric: could not reopen the session on the new build (${result.error.message}). Resume with:\npi-fabric ${quoted}\n`,
+    );
+    return 1;
+  }
+  return result.status ?? 1;
+}
+
 export async function runSharedInteractiveClient(rawArgv: string[]): Promise<number> {
   const disabledByEnv =
     process.env[INTERACTIVE_HOST_ENV_SHARED] === "0" ||
@@ -677,8 +790,12 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
     let settled = false;
     let suspendKeepAlive: NodeJS.Timeout | undefined;
     let ignoreSigint: (() => void) | undefined;
+    let onSigcont: (() => void) | undefined;
 
-    const finish = (code: number, options?: { stderr?: string; resumeCommand?: string; detachedBanner?: string }) => {
+    const finish = (
+      code: number,
+      options?: { stderr?: string; resumeCommand?: string; detachedBanner?: string; reexec?: { argv: string[]; cwd: string } },
+    ) => {
       if (settled) return;
       settled = true;
       if (suspendKeepAlive) {
@@ -688,6 +805,10 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
       if (ignoreSigint) {
         process.off("SIGINT", ignoreSigint);
         ignoreSigint = undefined;
+      }
+      if (onSigcont) {
+        process.off("SIGCONT", onSigcont);
+        onSigcont = undefined;
       }
       process.stdin.off("data", onStdinData);
       process.stdout.off("resize", onResize);
@@ -705,6 +826,11 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
       }
       if (options?.detachedBanner) {
         process.stdout.write(options.detachedBanner);
+      }
+      if (options?.reexec) {
+        const { argv, cwd } = options.reexec;
+        void flushStdout().finally(() => resolve(runReexec(argv, cwd)));
+        return;
       }
       void flushStdout().finally(() => resolve(code));
     };
@@ -799,7 +925,8 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
           suspendKeepAlive = setInterval(() => {}, 2 ** 30);
           ignoreSigint = () => {};
           process.on("SIGINT", ignoreSigint);
-          process.once("SIGCONT", () => {
+          onSigcont = () => {
+            onSigcont = undefined;
             if (suspendKeepAlive) {
               clearInterval(suspendKeepAlive);
               suspendKeepAlive = undefined;
@@ -813,10 +940,15 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
               columns: process.stdout.columns || Number(process.env.COLUMNS) || 80,
               rows: process.stdout.rows || Number(process.env.LINES) || 24,
             });
-          });
+          };
+          process.once("SIGCONT", onSigcont);
           try {
             process.kill(0, "SIGTSTP");
           } catch {
+            if (onSigcont) {
+              process.off("SIGCONT", onSigcont);
+              onSigcont = undefined;
+            }
             if (suspendKeepAlive) {
               clearInterval(suspendKeepAlive);
               suspendKeepAlive = undefined;
@@ -853,6 +985,11 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
           finish(0, {
             detachedBanner: `\x1b[2mDetached interactive window ${msg.windowId} (session ${msg.sessionId}). Reattach with:\x1b[0m\npi-fabric --attach-ui ${msg.windowId}\n`,
           });
+          return;
+        }
+        if (msg.type === "reexec") {
+          process.stdout.write("\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h");
+          finish(0, { reexec: { argv: msg.argv, cwd: msg.cwd } });
           return;
         }
         if (msg.type === "exit") {

@@ -90,7 +90,8 @@ enum {
     TAG_H_DETACHED      = 0x87,
     TAG_H_EXIT          = 0x88,
     TAG_H_ERROR         = 0x89,
-    TAG_H_REDIRECT      = 0x8a
+    TAG_H_REDIRECT      = 0x8a,
+    TAG_H_REEXEC        = 0x8b
 };
 
 #define PATH_CAP        4096u
@@ -1527,6 +1528,90 @@ static bool read_u16_str_from_fd(int fd, char *dst, size_t cap, size_t *rem) {
     return true;
 }
 
+/*
+ * A draining host handed this window back: payload is u32 cwd, u16 argc,
+ * then u32-prefixed args. Restore the terminal and exec the installed
+ * pi-fabric (PI_FABRIC_REEXEC_BIN overrides) so the session reopens on the
+ * new build in this same pane. Strings are unpacked in place in
+ * g_attach_buf (the attach frame is no longer needed at this point).
+ */
+static void write_shell_quoted(int fd, const char *s) {
+    (void)write_all(fd, "'", 1u);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') (void)write_all(fd, "'\\''", 4u);
+        else (void)write_all(fd, p, 1u);
+    }
+    (void)write_all(fd, "'", 1u);
+}
+
+static int handle_reexec(int *sock_fd_ptr, uint32_t len) {
+    int sock_fd = *sock_fd_ptr;
+    set_local_raw_mode(false);
+    const char *reset = "\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h";
+    (void)write_all(STDOUT_FILENO, reset, strlen(reset));
+
+    uint8_t *buf = g_attach_buf;
+    if (len >= ATTACH_BUF_CAP) {
+        (void)discard_exact(sock_fd, len);
+        goto bad;
+    }
+    if (len > 0u && !read_exact(sock_fd, buf, len)) return 1;
+    close(sock_fd);
+    *sock_fd_ptr = -1;
+
+    if (len < 6u) goto bad;
+    uint32_t cwd_len = get_u32be(buf);
+    if (cwd_len > len - 4u) goto bad;
+    /* Shift each string onto its 4-byte prefix so its NUL never clobbers unread bytes. */
+    memmove(buf, buf + 4u, cwd_len);
+    buf[cwd_len] = '\0';
+    char *cwd = (char *)buf;
+    size_t off = 4u + cwd_len;
+    if (len - off < 2u) goto bad;
+    uint16_t count = get_u16be(buf + off);
+    off += 2u;
+    if ((size_t)count + 2u > EXEC_ARGV_MAX) goto bad;
+
+    const char *bin = getenv("PI_FABRIC_REEXEC_BIN");
+    if (!bin || !bin[0]) bin = "pi-fabric";
+    g_exec_argv[0] = (char *)bin;
+    for (uint16_t i = 0; i < count; i++) {
+        if (len - off < 4u) goto bad;
+        uint32_t alen = get_u32be(buf + off);
+        if (alen > len - off - 4u) goto bad;
+        memmove(buf + off, buf + off + 4u, alen);
+        buf[off + alen] = '\0';
+        g_exec_argv[i + 1u] = (char *)(buf + off);
+        off += 4u + alen;
+    }
+    g_exec_argv[count + 1u] = NULL;
+
+    if (cwd[0] && chdir(cwd) != 0) {
+        /* Keep going: the session path in argv is absolute. */
+    }
+    /* Ignored dispositions survive exec; give the new process default ones. */
+    signal(SIGINT, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+    execvp(bin, g_exec_argv);
+    {
+        const char *msg = "pi-fabric: could not reopen the session on the new build. Resume with:\npi-fabric";
+        (void)write_all(STDERR_FILENO, msg, strlen(msg));
+        for (uint16_t i = 0; i < count; i++) {
+            (void)write_all(STDERR_FILENO, " ", 1u);
+            write_shell_quoted(STDERR_FILENO, g_exec_argv[i + 1u]);
+        }
+        (void)write_all(STDERR_FILENO, "\n", 1u);
+    }
+    return 1;
+
+bad:
+    {
+        const char *err = "pi-fabric: malformed reexec frame from interactive host\n";
+        (void)write_all(STDERR_FILENO, err, strlen(err));
+    }
+    return 1;
+}
+
 static int run_session_loop(
     int *sock_fd_ptr,
     const char *dist_dir,
@@ -1674,6 +1759,9 @@ static int run_session_loop(
                 *sock_fd_ptr = sock_fd;
                 if (!send_attach_frame(sock_fd, argc, argv, window_id, resume_token)) return -2;
                 continue;
+            }
+            if (tag == TAG_H_REEXEC) {
+                return handle_reexec(sock_fd_ptr, len);
             }
             if (tag == TAG_H_DETACHED) {
                 size_t rem = len;

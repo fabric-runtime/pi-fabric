@@ -370,16 +370,9 @@ function sameDirectoryPath(left: string, right: string): boolean {
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-/** Format a copyable `pi-fabric --session <id>` resume command without relying on daemon `process.stdout.isTTY`. */
-export function formatHostedResumeCommand(
-  sessionManager: SessionManager,
-  agentDir: string,
-  defaultAgentDir: string,
-): string | undefined {
-  if (!sessionManager.isPersisted()) return undefined;
-  const sessionFile = sessionManager.getSessionFile();
-  if (!sessionFile || !fs.existsSync(sessionFile)) return undefined;
-  const args = ["pi-fabric"];
+/** `--agent-dir` / `--session-dir` flags that put a new process in the same stores as this window. */
+export function hostedStoreArgs(sessionManager: SessionManager, agentDir: string, defaultAgentDir: string): string[] {
+  const args: string[] = [];
   if (!sameDirectoryPath(agentDir, defaultAgentDir)) {
     args.push("--agent-dir", path.resolve(agentDir));
   }
@@ -389,10 +382,37 @@ export function formatHostedResumeCommand(
   if (customSessionDir) {
     args.push("--session-dir", customSessionDir);
   }
+  return args;
+}
+
+/**
+ * `pi-fabric` arguments that reopen this window's saved session, or undefined when it has no file.
+ * `byPath` always names the file, so the reopen never depends on the new process's cwd.
+ */
+export function hostedResumeArgs(
+  sessionManager: SessionManager,
+  agentDir: string,
+  defaultAgentDir: string,
+  options: { byPath?: boolean } = {},
+): string[] | undefined {
+  if (!sessionManager.isPersisted()) return undefined;
+  const sessionFile = sessionManager.getSessionFile();
+  if (!sessionFile || !fs.existsSync(sessionFile)) return undefined;
+  const args = hostedStoreArgs(sessionManager, agentDir, defaultAgentDir);
   // An ID only finds files in the session directory; a file opened from elsewhere is resumed by its path.
   const inSessionDir = sameDirectoryPath(path.dirname(sessionFile), sessionManager.getSessionDir());
-  args.push("--session", inSessionDir ? sessionManager.getSessionId() : sessionFile);
-  return args.map(shellQuoteArg).join(" ");
+  args.push("--session", inSessionDir && !options.byPath ? sessionManager.getSessionId() : sessionFile);
+  return args;
+}
+
+/** Format a copyable `pi-fabric --session <id>` resume command without relying on daemon `process.stdout.isTTY`. */
+export function formatHostedResumeCommand(
+  sessionManager: SessionManager,
+  agentDir: string,
+  defaultAgentDir: string,
+): string | undefined {
+  const args = hostedResumeArgs(sessionManager, agentDir, defaultAgentDir);
+  return args ? ["pi-fabric", ...args].map(shellQuoteArg).join(" ") : undefined;
 }
 
 export function resolveCliPathsFromCwd(cwd: string, values: string[] | undefined): string[] | undefined {
