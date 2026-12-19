@@ -97,18 +97,22 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
   let clientPromise: Promise<FabricDaemonClient> | undefined = options.client
     ? Promise.resolve(options.client)
     : undefined;
-  const ownsClient = !options.client;
+  let ownsClient = !options.client;
   const watches = new Map<string, ActiveWatch>();
   let closed = false;
 
   const getClient = async (): Promise<FabricDaemonClient> => {
     if (closed) throw new Error("Shared daemon runner is closed");
-    if (clientPromise) {
-      const existing = await clientPromise.catch(() => undefined);
+    const attempt = clientPromise;
+    if (attempt) {
+      const existing = await attempt.catch(() => undefined);
+      if (closed) throw new Error("Shared daemon runner is closed");
       if (existing && !existing.closed) return existing;
-      clientPromise = undefined;
+      // A concurrent waiter may already have replaced the failed or closed client.
+      if (clientPromise !== attempt && clientPromise) return clientPromise;
     }
     clientPromise = FabricDaemonClient.ensureConnected(options);
+    ownsClient = true;
     return clientPromise;
   };
 

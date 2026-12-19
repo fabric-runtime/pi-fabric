@@ -720,7 +720,6 @@ export class AgentManager {
   readonly #hasCustomWorkerPath: boolean;
   readonly #sharedDaemonOptions: import("../daemon/client.js").DaemonClientOptions | undefined;
   #sharedDaemonRunner: import("../daemon/hosted-runner.js").SharedDaemonHostedRunner | undefined;
-  #sharedDaemonRunnerPromise: Promise<import("../daemon/hosted-runner.js").SharedDaemonHostedRunner> | undefined;
   readonly #fabricExtensionPath: string;
   readonly #piBinary: string;
   readonly #claudeBinary: string;
@@ -1782,34 +1781,26 @@ export class AgentManager {
   /** prepare (locator persisted) → register → start; Fabric never re-submits. */
   async #ensureSharedDaemonRunner(): Promise<import("../daemon/hosted-runner.js").SharedDaemonHostedRunner> {
     if (this.#sharedDaemonRunner) return this.#sharedDaemonRunner;
-    // Concurrent first-use runs must share one runner: each runner owns a daemon client,
-    // and close() only closes the cached one.
-    this.#sharedDaemonRunnerPromise ??= (async () => {
-      const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
-      const [{ createSharedDaemonHostedRunner }, { getSharedDaemonRunnerFactory }] = await Promise.all([
-        import("../daemon/hosted-runner.js"),
-        import("../daemon/runner-factory.js"),
-      ]);
-      const factory = getSharedDaemonRunnerFactory() ?? createSharedDaemonHostedRunner;
-      this.#sharedDaemonRunner = factory({
-        maxShards: daemonCfg.maxShards,
-        idleExitMs: daemonCfg.idleExitMs,
-        contextRetentionMs: daemonCfg.contextRetentionMs,
-        documentRetentionMs: daemonCfg.documentRetentionMs,
-        fullCodeMode: this.#fullCodeMode,
-        piExtensionsEnabled: this.config.extensions,
-        maxTurnsPerChild: this.config.maxTurnsPerChild,
-        projectRoot: this.#projectRoot,
-        ...(this.#meshRoot ? { meshRoot: this.#meshRoot } : {}),
-        ...(this.#sharedDaemonOptions ?? {}),
-      });
-      return this.#sharedDaemonRunner;
-    })();
-    try {
-      return await this.#sharedDaemonRunnerPromise;
-    } finally {
-      this.#sharedDaemonRunnerPromise = undefined;
-    }
+    const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
+    const [{ createSharedDaemonHostedRunner }, { getSharedDaemonRunnerFactory }] = await Promise.all([
+      import("../daemon/hosted-runner.js"),
+      import("../daemon/runner-factory.js"),
+    ]);
+    const factory = getSharedDaemonRunnerFactory() ?? createSharedDaemonHostedRunner;
+    // Another first-use run may have initialized the runner during the imports.
+    this.#sharedDaemonRunner ??= factory({
+      maxShards: daemonCfg.maxShards,
+      idleExitMs: daemonCfg.idleExitMs,
+      contextRetentionMs: daemonCfg.contextRetentionMs,
+      documentRetentionMs: daemonCfg.documentRetentionMs,
+      fullCodeMode: this.#fullCodeMode,
+      piExtensionsEnabled: this.config.extensions,
+      maxTurnsPerChild: this.config.maxTurnsPerChild,
+      projectRoot: this.#projectRoot,
+      ...(this.#meshRoot ? { meshRoot: this.#meshRoot } : {}),
+      ...(this.#sharedDaemonOptions ?? {}),
+    });
+    return this.#sharedDaemonRunner;
   }
 
   async #startHosted(

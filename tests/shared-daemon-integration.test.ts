@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { AgentManager } from "../src/agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
@@ -11,6 +11,7 @@ import {
   shouldUseSharedDaemon,
   type SharedDaemonEligibilityInput,
 } from "../src/daemon/eligibility.js";
+import { createSharedDaemonHostedRunner } from "../src/daemon/hosted-runner.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 
 const tempDirs: string[] = [];
@@ -97,7 +98,7 @@ describe("Shared daemon eligibility matrix", () => {
 });
 
 describe("AgentManager integration with shared daemon hosted runner", () => {
-  it("runs one-shot agents and reuses persistent actor conversations across turns", async () => {
+  async function setupManager({ injectClient }: { injectClient: boolean }) {
     const root = makeTempDir("pf-mgr-");
     const agentDir = path.join(root, "agent");
     const runtimeDir = path.join(root, "run");
@@ -186,12 +187,17 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
           runtimeDir,
           stateDir,
           buildHash: "mgrtest01",
-          client: client!,
+          ...(injectClient ? { client: client! } : {}),
         },
       },
     );
     cleanups.push(() => manager.close());
 
+    return { manager, client: client! };
+  }
+
+  it("runs one-shot agents and reuses persistent actor conversations across turns", async () => {
+    const { manager, client } = await setupManager({ injectClient: true });
     // 1. One-shot pi-durable agent completes on the shared daemon with zero subprocesses.
     const oneShot = await manager.run({
       task: "hello agent",
@@ -383,71 +389,26 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
     expect(afterCount).toBe(beforeCount);
   });
 
+  it("shares one retry when concurrent callers observe a failed daemon connection", async () => {
+    const client = { listModels: async () => ({ models: [] }), close: vi.fn() };
+    const connect = vi.spyOn(FabricDaemonClient, "ensureConnected")
+      .mockRejectedValueOnce(new Error("startup timed out"))
+      .mockResolvedValue(client as unknown as FabricDaemonClient);
+    cleanups.push(() => connect.mockRestore());
+    const runner = createSharedDaemonHostedRunner();
+    const requests = Array.from({ length: 4 }, () => runner.models!({ cwd: process.cwd(), refresh: false }));
+    const results = await Promise.allSettled(requests);
+    runner.close();
+    await Promise.resolve();
+
+    expect(results.map((r) => r.status)).toEqual(["rejected", "fulfilled", "fulfilled", "fulfilled"]);
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(client.close).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps one shared daemon client across concurrent first-use runs", async () => {
-    const root = makeTempDir("pf-mgr-concurrent-");
-    const agentDir = path.join(root, "agent");
-    const runtimeDir = path.join(root, "run");
-    const stateDir = path.join(root, "state");
-    const workDir = path.join(root, "work");
-    const runsDir = path.join(root, "runs");
-    fs.mkdirSync(workDir, { recursive: true });
-    fs.mkdirSync(runsDir, { recursive: true });
-
-    const models = createModels();
-    const faux = fauxProvider({
-      provider: "offline",
-      models: [{ id: "test", reasoning: true }],
-      tokensPerSecond: 100_000,
-    });
-    models.setProvider(faux.provider);
-    faux.setResponses(
-      Array.from({ length: 20 }, () => (ctx: { messages: Array<{ role?: string; content?: unknown }> }) => {
-        const last = ctx.messages.at(-1);
-        const text = typeof last?.content === "string" ? last.content : "";
-        return fauxAssistantMessage(`concurrent-ok:${text}`);
-      }),
-    );
-    const server = await FabricDaemonServer.start({
-      agentDir,
-      runtimeDir,
-      stateDir,
-      buildHash: "conc0001",
-      maxShards: 2,
-      idleExitMs: 0,
-      inProcessShards: true,
-      models,
-      listModels: () => [
-        {
-          provider: "offline",
-          id: "test",
-          name: "Offline Test",
-          key: "offline/test",
-          reasoning: true,
-          contextWindow: 128_000,
-          maxTokens: 4_096,
-          input: ["text"],
-        },
-      ],
-      defaultModel: () => ({ provider: "offline", modelId: "test" }),
-    });
-    cleanups.push(() => server.close());
-
-    // No injected client: the runner connects lazily, reproducing concurrent first use.
-    const manager = new AgentManager(
-      workDir,
-      {
-        ...DEFAULT_FABRIC_CONFIG.agents,
-        runner: "pi-durable",
-        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "always" },
-      },
-      {
-        runRoot: runsDir,
-        fullCodeMode: false,
-        sharedDaemon: { agentDir, runtimeDir, stateDir, buildHash: "conc0001" },
-      },
-    );
-    cleanups.push(() => manager.close());
-
+    // Keep the probe independent so the manager opens and owns its connection.
+    const { manager, client: probe } = await setupManager({ injectClient: false });
     const results = await Promise.all(
       Array.from({ length: 4 }, (_, index) =>
         manager.run({ task: `concurrent ${index}`, name: `scout-${index}`, runner: "pi-durable" }),
@@ -457,17 +418,9 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
       expect(result.status).toBe("completed");
       expect(result.transport).toBe("hosted");
     }
+    expect((await probe.status()).connectedClients).toBe(2);
     await manager.close();
-
-    const probe = await FabricDaemonClient.connectExisting({
-      agentDir,
-      runtimeDir,
-      stateDir,
-      buildHash: "conc0001",
-    });
-    expect(probe).toBeDefined();
-    cleanups.push(() => probe!.close());
-    // Only the probe itself remains connected; leaked runners would add one client each.
-    expect((await probe!.status()).connectedClients).toBe(1);
+    // The daemon observes the socket closing asynchronously.
+    await expect.poll(async () => (await probe.status()).connectedClients).toBe(1);
   });
 });
