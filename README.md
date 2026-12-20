@@ -147,9 +147,11 @@ Pi loads advanced patterns after direct user invocation. Run `/skill:fabric-guid
 | A Jev foreman above coding work, per turn or at settlement | `/skill:fabric-foreman Watch this migration, request verification, and flag blockers.` |
 | A persistent watcher for one measurable goal | `/skill:fabric-supervisor Watch this migration until it is complete and tested.` |
 | A strict auditor for one feature design spec | `/skill:fabric-spec Implement docs/specs/checkout.md to the tee; nothing missing, nothing extra.` |
-| A quiet decision-point reviewer | `/skill:fabric-advisor Focus on migration correctness.` |
+| A quiet decision-point reviewer (default `--backend actor`) | `/skill:fabric-advisor Focus on migration correctness.` |
 | Independent reviewers, optionally one model per seat, and one decision | `/skill:fabric-council Review this design for correctness, security, and operability.` |
 | Multi-model compare-not-merge deliberation or act mode | `/skill:fabric-fusion Deliberate this design across models.` |
+| A Pi classifier reviewing settled turns and tool errors | `/skill:fabric-advisor --backend pi --model provider/id Focus on migration correctness.` |
+| A [Jev decision profile](docs/jev-decisions.md) reviewing the same events | `/skill:fabric-advisor --backend jev --profile review Focus on migration correctness.` |
 | One command that chooses advisor or supervisor | `/skill:fabric-ambient advisor Focus on migration correctness.` |
 | A durable team coordinating through versioned tasks | `/skill:fabric-swarm Coordinate this migration across owned task partitions.` |
 | A step graph that survives restarts, with human approval nodes | `/skill:fabric-graph Run fetch, test, and an approval gate before release as a resumable graph.` |

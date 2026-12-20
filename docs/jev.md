@@ -267,6 +267,10 @@ Stop a loop with `jev.stop({ id })`, provider reload/unload, or a code-owned ter
 
 ## Main-turn advisors and supervisors
 
+`/skill:fabric-advisor` defaults to the conversational actor. Select `--backend pi --model provider/id` for a native Pi classifier or `--backend jev` for the configured decision route (optional `--profile NAME`). Both decision modes require Jev programs. They share bounded assistant and tool-result evidence with the selected model and send fixed advice at tool errors or settlement without waking idle Main. Inspect and stop these observers with `jev.status({id})` and `jev.stop({id})`. They expire after at most 15 minutes or 20 reviews.
+
+For custom programs declare `native.classify` in `requires` and invoke it through `tools.call` with `{model: {provider, id}, context: {state, questions}}`. It uses the Pi registry and shares the program evaluation and token limits with `jev.decide` and `jev.evaluate`. Missing usage blocks further inference. No Jev credential is needed for Pi classification.
+
 For a ready-to-use coding-supervision policy, invoke `/skill:fabric-foreman <goal>`. It uses these same primitives with per-turn or settlement cadence, ten batched judgments, and bounded deterministic interventions. See [the Foreman capability comparison](foreman.md).
 
 `jev.spawn({program,input,observe})` can subscribe to the owning Main session. This is an **event-driven sidecar**, not another reasoning agent or a polling loop. It works with mesh disabled. It is not a mesh participant, a cross-session subscription, or restart-durable storage; do not pass its run ID to `agents.subscribe`.

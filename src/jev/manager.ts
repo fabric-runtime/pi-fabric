@@ -14,6 +14,14 @@ import { decisionUsage } from "./decisions.js";
 import { DECISION_MAX_BYTES } from "./decision-profiles.js";
 import type { DecisionResult } from "./decision-types.js";
 
+function classifierUsage(result: unknown) {
+  const usage = object(result) && object(result.usage) ? result.usage : {};
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
+  const input = count(usage.input);
+  const output = count(usage.output);
+  return { input, output, exhausted: input === null || output === null };
+}
+
 interface Run {
   usesDecisions: boolean;
   inferenceLimits: { evaluations: number; tokens: number };
@@ -222,7 +230,7 @@ export class JevProgramManager {
             }
             if (ref === "jev.advise" && args.id !== id) throw new Error("A Jev program can only advise through its own run");
             if (!Object.hasOwn(runLease.view!.bindings, ref)) throw new Error(`Capability not granted to Jev program: ${ref}`);
-            const inference = ref === "jev.evaluate" || ref === "jev.decide";
+            const inference = ref === "native.classify" || ref === "jev.evaluate" || ref === "jev.decide";
             if (inference) {
               if (evaluating) throw new Error("One Jev evaluation may be in flight per program; batch independent questions in one request");
               if (inferenceBlocked || info.evaluations >= maxEvaluations || reportedTokens >= maxTokens)
@@ -234,6 +242,7 @@ export class JevProgramManager {
             try {
               const value = await registry.invoke(ref, args, {
                 cwd: context.cwd, extensionContext: context.extensionContext, signal, capabilityView: runLease.view!,
+                ...(ref === "native.classify" ? { jevClassifier: true } : {}),
                 ...(context.effectPolicy ? { effectPolicy: context.effectPolicy } : {}),
                 parentToolCallId: `jev:${id}`, nestedToolCallId: `jev:${id}:${info.toolCalls}`,
                 update() {}, activity() {}, attachMedia() {}, attachPreview() {},
@@ -247,7 +256,7 @@ export class JevProgramManager {
                 audits, maxResultChars: ref === "jev.decide" ? DECISION_MAX_BYTES : ref === "jev.evaluate" ? 1_048_576 : config.executor.maxNestedResultChars,
               });
               if (inference) {
-                accountInference(ref === "jev.decide" ? decisionUsage(value as DecisionResult) : {
+                accountInference(ref === "native.classify" ? classifierUsage(value) : ref === "jev.decide" ? decisionUsage(value as DecisionResult) : {
                   input: (value as JevResponse).usage.input_tokens, output: (value as JevResponse).usage.output_tokens, exhausted: false,
                 });
                 accounted = true;

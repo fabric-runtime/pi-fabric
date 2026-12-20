@@ -129,7 +129,10 @@ export class NativeCodemodeProvider implements FabricProvider {
   async describe(name: string, context: FabricInvocationContext): Promise<FabricActionDescriptor | undefined> { return this.#allowed(name, context) ? descriptors.find(value => value.name === name) : undefined; }
   async invoke(name: string, args: Record<string, unknown>, context: FabricInvocationContext): Promise<unknown> {
     if (!this.#allowed(name, context)) throw new Error(`Native codemode scope denied: ${name}`);
-    const tx = this.transactions.get(context.parentToolCallId);
+    // A background classifier has no script store or script usage receipt.
+    const tx: Transaction | undefined = name === "classify" && context.jevClassifier
+      ? { context: context.extensionContext, session: "", leaf: null, values: {}, active: 0, waiters: [], usage: [] }
+      : this.transactions.get(context.parentToolCallId);
     if (!tx) throw new Error("Native codemode requires an active script invocation");
     context.signal?.throwIfAborted();
     if (name === "load") return structuredClone(tx.values);

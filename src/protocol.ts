@@ -1505,6 +1505,8 @@ export interface FabricInvocationContext {
   humanWait?: (<T>(wait: () => Promise<T>) => Promise<T>) | undefined;
   /** Host-selected result projection; never an action argument or an authority grant. */
   nativeToolResult?: boolean;
+  /** Host-only. Jev owns serialization and token accounting after the launching script exits. */
+  jevClassifier?: boolean;
   cwd: string;
   signal: AbortSignal | undefined;
   parentToolCallId: string;

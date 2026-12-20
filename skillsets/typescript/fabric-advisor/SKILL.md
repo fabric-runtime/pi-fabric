@@ -1,12 +1,14 @@
 ---
 name: fabric-advisor
-description: Starts a persistent Pi Fabric peer advisor that reviews the main agent at decision points and surfaces only concrete, material advice. Use for ambient correctness review without another extension.
+description: Starts a Pi Fabric advisor using a peer, Pi classifier or Jev decision profile that reviews the main agent at decision points and surfaces only concrete, material advice. Use for ambient correctness review without another extension.
 disable-model-invocation: true
 ---
 
 # Fabric Advisor
 
-Create the advisor with Fabric primitives; do not install an advisor extension. Treat skill arguments as an optional focus.
+Create the advisor with Fabric primitives; do not install an advisor extension. Parse `--backend actor|pi|jev` (default `actor`) and use remaining prose as the optional review focus. Reject unknown backends. Use only one backend. For `pi` or `jev`, follow the hard pointer `<skill-dir>/references/decision.md` instead of the actor setup below. Never silently switch backends.
+
+## Actor backend
 
 Hard pointer: read `<skill-dir>/../fabric-ambient/references/setup.md` completely before setup, then use its program with:
 
