@@ -1,5 +1,5 @@
 import { parentPort } from "node:worker_threads";
-import { crossCheckDecision } from "gdp-wired";
+import { crossCheckDecision, machineAssumptions } from "gdp-wired";
 import { compileJs } from "gdp-wired/machine";
 import { modules } from "../proofs/index.js";
 import { prove } from "../proofs/kernel.js";
@@ -40,6 +40,8 @@ function evaluate(task: ProofTask): ProofResult {
   }
   const rule = kernel.rule ?? kernel.fun?.rule;
   if (rule) {
+    const ledger = machineAssumptions(rule.machine, { from: "any" });
+    if (!ledger.noHiddenHypotheses) failures.push(`${kernel.id}: unproved assumptions: ${JSON.stringify(ledger.unprovedFnFacts)}`);
     const replay = rule.crossCheck(kernel.laws ?? [], kernel.stepLaws ?? []);
     if (replay.failure) failures.push(`${kernel.id}: builders disagree with the interpreter: ${replay.failure}`);
   }

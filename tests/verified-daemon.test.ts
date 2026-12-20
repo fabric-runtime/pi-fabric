@@ -298,7 +298,7 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     expect(stepDaemonUiPrompt("Pending", { type: "Cancel" })).toEqual({ phase: "Cancelled", action: "Abort" });
   });
 
-  it("emits idiomatic TLA+ specs for all three daemon statecharts with gdp-wired@0.65.0 toTla", () => {
+  it("emits idiomatic TLA+ specs for all three daemon statecharts with gdp-wired toTla", () => {
     const kernels = daemonKernels();
     const stepLawsOf = (id: string) => {
       const k = kernels.find((entry) => entry.id === id);
