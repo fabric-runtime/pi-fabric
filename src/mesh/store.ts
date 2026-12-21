@@ -458,6 +458,37 @@ export class MeshStore {
   }
 
   /**
+   * Host-only: appends an event read from another store, for a host that
+   * bridges two mesh roots. The copy keeps the event's `id`, `from`, `sender`
+   * and store-set markers (`origin`, `untrusted`, `grantId`, `scheduled`), so
+   * receivers apply the same trust checks here as in the source store. It gets
+   * this store's own `sequence` and `createdAt`.
+   *
+   * The caller vouches for the event: a `sender` is a claim by whoever wrote
+   * the source log, so copy only from a store as trusted as this one. An event
+   * without a `sender` stays without one and is never stamped as this process.
+   *
+   * Returns the event already held under that id when this store still retains
+   * it. An id whose event was compacted away is appended again, so a copier
+   * also keeps a cursor and advances it after each copy.
+   */
+  async copyEvent(event: MeshEvent): Promise<MeshEvent> {
+    this.#validateTopic(event.topic);
+    if (typeof event.id !== "string" || !event.id.trim()) throw new Error("Mesh event id is empty");
+    const { sequence: _sequence, createdAt: _createdAt, ...input } = jsonClone(event);
+    let writeStarted = false;
+    try {
+      return await this.#withLock(() => {
+        try { this.#releaseDueLocked(Date.now()); } catch { /* schedule mutations report it */ }
+        return this.#retainedEvent(input.id) ?? this.#appendLocked(input, () => { writeStarted = true; });
+      });
+    } catch (error) {
+      if (writeStarted) throw new MeshAppendUnconfirmedError(error);
+      throw error;
+    }
+  }
+
+  /**
    * Host-internal: runs `operation` under the mesh lock with an append
    * capability, for side stores (grants) that must commit with an event.
    */
@@ -469,6 +500,30 @@ export class MeshStore {
         return this.#appendLocked(input);
       });
     });
+  }
+
+  /** The retained event with `id`; parses only lines that mention it. */
+  #retainedEvent(id: string): MeshEvent | undefined {
+    this.#repairEventLog();
+    let log: Buffer;
+    try {
+      log = fs.readFileSync(this.#eventsPath);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return undefined;
+      throw error;
+    }
+    const needle = Buffer.from(JSON.stringify(id));
+    for (let at = log.indexOf(needle); at >= 0;) {
+      const start = log.lastIndexOf(0x0a, at) + 1;
+      const newline = log.indexOf(0x0a, at);
+      const end = newline < 0 ? log.length : newline;
+      try {
+        const event = JSON.parse(log.toString("utf8", start, end)) as MeshEvent;
+        if (event.id === id) return event;
+      } catch { /* a damaged line holds no event */ }
+      at = log.indexOf(needle, end);
+    }
+    return undefined;
   }
 
   #appendLocked(input: MeshAppendInput, onWrite?: () => void): MeshEvent {
