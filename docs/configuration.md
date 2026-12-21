@@ -28,7 +28,7 @@ The same controls are under `/fabric settings` → **Executor** → **Kernel** /
 
 `executor.runtime` affects **TypeScript only** (the **Runtime (TS)** setting); Python ignores it. It selects `"quickjs"` (the default isolated WASM runtime), `"node-process"` (a disposable native V8 process), or `"bun-process"` (a disposable native Bun/JavaScriptCore process). QuickJS accepts a maximum `executor.memoryLimitBytes` value of `4294967295` bytes, because its WASM32 `size_t` cannot represent 4 GiB. Fabric rejects larger values. It never wraps them. Node process limits can reach the detected physical memory, and Fabric passes them to V8 as `--max-old-space-size`. Bun process limits reach the same ceiling, but Bun ignores V8 heap flags, so the value is advisory, never an enforced cap.
 
-**QuickJS can exceed the configured memory limit.** Fabric passes `executor.memoryLimitBytes` to QuickJS. The bundled WASM build can reject one oversized allocation while undercounting the total bytes held by many smaller allocations. For example, a guest can retain sixteen 1 MiB buffers with an 8 MiB setting. Do not rely on this setting as a hard memory boundary.
+**QuickJS memory limit.** `executor.memoryLimitBytes` limits all the memory a QuickJS guest holds. Each guest runs in its own WASM instance, and the limit applies to the growth of that instance above its initial 16 MiB heap. A guest that goes over the limit stops with `QuickJS memory limit exceeded` and cannot catch the error. A guest can catch the error from one allocation larger than the limit. The heap grows in steps, so a guest can hold a few percent more than the setting before it stops. Fabric copies a large host result into the guest before it checks the limit.
 
 Treat `node-process` and `bun-process` as an explicit escape hatch for trusted code. It offers no security sandbox. The runtime keeps Fabric's IPC host bridge, approvals, audit records, timeout, and cancellation in place. Node's and Bun's `vm` APIs provide no security boundary. Enable it only for workloads and projects whose generated code you accept running with the local user account's authority. Each invocation starts a fresh child process, and Fabric forcibly terminates that process when it settles, times out, or is cancelled. For TypeScript, schema enforce mode forces `quickjs`. Large limits in native runtimes can exhaust system memory or destabilize the machine.
 
@@ -737,7 +737,7 @@ Fabric attributes each file through a `session_info` marker (`fabricagent-<name>
 
   ccusage's double-count guard rejects a named store that overlaps the default pi store, so the isolated-row form requires the separate directory.
 
-`agents.transport` accepts `process` (default), `auto`, `tmux`, `screen`, `localterm`, `herdr`, and `herdr-core`; per-call `transport` uses the same values. Herdr Core requires the existing parent terminal’s `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` plus a reachable generation-1 service. It never starts a server. `auto` tries Core before legacy Herdr and falls back when unavailable.
+`agents.transport` accepts `process` (default), `auto`, `tmux`, `screen`, `localterm`, `herdr`, `herdr-core`, and `orca`; per-call `transport` uses the same values. Herdr Core requires the existing parent terminal’s `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` plus a reachable generation-1 service. It never starts a server. `auto` tries Core before legacy Herdr and falls back when unavailable.
 
 See [agents, actors & mesh](agents.md) for the runner and transport details.
 

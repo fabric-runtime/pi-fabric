@@ -21,17 +21,82 @@ describe("QuickJsRuntime", () => {
     expect(result.terminationReason, result.error).toBe("completed");
     expect(result.value).toEqual(["HTTP 429", 429, 1500, null, null, null, null]);
   });
-  // Characterize the pinned WASM build. Revisit the warning when accounting changes.
-  it("can retain 16 MiB in separate buffers under an 8 MiB setting (#465)", async () => {
-    const result = await new QuickJsRuntime().execute(
-      `const keep = [];
-       for (let i = 0; i < 16; i++) keep.push(new ArrayBuffer(1024 * 1024));
-       return keep.reduce((total, buffer) => total + buffer.byteLength, 0);`,
-      async () => undefined,
-      { ...options, memoryLimitBytes: 8 * 1024 * 1024 },
-    );
-    expect(result.terminationReason, result.error).toBe("completed");
-    expect(result.value).toBe(16 * 1024 * 1024);
+  describe("cumulative memory limit (#465)", () => {
+    const MiB = 1024 * 1024;
+    const LIMIT_ERROR = /QuickJS memory limit exceeded \(executor\.memoryLimitBytes: \d+\)/;
+
+    it.each([
+      ["separate buffers", "const keep = []; for (let i = 0; i < 1024; i++) keep.push(new ArrayBuffer(1024 * 1024)); return keep.length;"],
+      ["arrays", "const keep = []; for (let i = 0; i < 1024; i++) keep.push(new Array(131072).fill(i)); return keep.length;"],
+      ["small records", "const keep = []; for (let i = 0; i < 5000000; i++) keep.push({ id: i, name: 'x' + i }); return keep.length;"],
+      ["strings", "const keep = []; for (let i = 0; i < 1024; i++) keep.push(String(i % 10).repeat(1024 * 1024)); return keep.length;"],
+    ])("stops a guest retaining many %s", async (_name, code) => {
+      const result = await new QuickJsRuntime().execute(code, async () => undefined, { ...options, timeoutMs: 30_000 });
+      expect(result.terminationReason).toBe("runtime_error");
+      expect(result.error).toMatch(LIMIT_ERROR);
+    });
+
+    it("lets a guest use the memory it was given", async () => {
+      const result = await new QuickJsRuntime().execute(
+        "const keep = []; for (let i = 0; i < 32; i++) keep.push(new ArrayBuffer(1024 * 1024)); return keep.length;",
+        async () => undefined,
+        options,
+      );
+      expect(result).toMatchObject({ terminationReason: "completed", value: 32 });
+    });
+
+    it("does not charge memory a guest has released", async () => {
+      const result = await new QuickJsRuntime().execute(
+        "let total = 0; for (let i = 0; i < 512; i++) total += new ArrayBuffer(1024 * 1024).byteLength; return total;",
+        async () => undefined,
+        options,
+      );
+      expect(result).toMatchObject({ terminationReason: "completed", value: 512 * MiB });
+    });
+
+    it("stops a guest that catches the failure and carries on", async () => {
+      const result = await new QuickJsRuntime().execute(
+        "const keep: unknown[] = []; for (;;) { try { keep.push(new ArrayBuffer(1024 * 1024)); } catch { keep.push({}); } }",
+        async () => undefined,
+        options,
+      );
+      expect(result.error).toMatch(LIMIT_ERROR);
+    });
+
+    it("lets a guest recover from one oversized allocation", async () => {
+      const result = await new QuickJsRuntime().execute(
+        "try { new ArrayBuffer(256 * 1024 * 1024); return 'allocated'; } catch { return 'recovered'; }",
+        async () => undefined,
+        options,
+      );
+      expect(result).toMatchObject({ terminationReason: "completed", value: "recovered" });
+    });
+
+    it("reports a host result that does not fit, and keeps the runtime usable", async () => {
+      const runtime = new QuickJsRuntime();
+      const large = await runtime.execute(
+        "return (await tools.call({ ref: 'fixture.large' })).length;",
+        async () => "x".repeat(48 * MiB),
+        { ...options, memoryLimitBytes: 8 * MiB },
+      );
+      expect(large.terminationReason).toBe("runtime_error");
+      expect(large.error).toMatch(LIMIT_ERROR);
+      expect(await runtime.execute("return 1;", async () => undefined, options)).toMatchObject({ value: 1 });
+      runtime.dispose();
+    });
+
+    it("gives concurrent and prewarmed guests separate limits", async () => {
+      const runtime = new QuickJsRuntime();
+      runtime.prewarm();
+      const greedy = "const keep = []; for (;;) { keep.push(new ArrayBuffer(1024 * 1024)); await tools.call({ ref: 'fixture.tick' }); }";
+      const modest = "const keep = []; for (let i = 0; i < 24; i++) { keep.push(new ArrayBuffer(1024 * 1024)); await tools.call({ ref: 'fixture.tick' }); } return keep.length;";
+      const [first, second, third] = await Promise.all([greedy, modest, modest].map((code) =>
+        runtime.execute(code, async () => undefined, options)));
+      expect(first!.error).toMatch(LIMIT_ERROR);
+      expect(second).toMatchObject({ terminationReason: "completed", value: 24 });
+      expect(third).toMatchObject({ terminationReason: "completed", value: 24 });
+      runtime.dispose();
+    });
   });
 
   it("rejects memory limits that overflow the WASM32 size_t", async () => {
