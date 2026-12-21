@@ -11,3 +11,4 @@ coverage/
 .veda/
 *.log
 .DS_Store
+native-proof/target/

@@ -427,3 +427,44 @@ gdp-wired changed these claims:
 These boundaries are deliberate. Executed kernels and mandatory result checks
 remove the parallel-model gap for the specified decisions. They do not turn
 unverified host observations or adapters into proven facts.
+
+## Native PFX2 exec limits
+
+The separate `native-proof` crate pins the Rust SDK at gdp-wired v0.72.2.
+Its stateless rule proves the exact accepted ranges for the frame length
+(16–65,536 bytes), argument count (1–256), and each environment list
+(0–64). The proof runner requires checked verdicts without assumptions and
+a counterexample for each swapped guard. CI reproduces the emitted source
+byte for byte. The native binary compiles only `native/src/exec_limits.rs`
+and has no prover dependency.
+
+The worker checks each count before allocating the corresponding buffer.
+The shell subset parser also checks the argument count per command. Wire
+decoding, selection of the right flag, other validation, and process handling
+remain outside the proof. Native tests exercise the emitted flags and parser.
+
+```sh
+cargo run --locked --manifest-path native-proof/Cargo.toml -- --generate
+cargo run --locked --manifest-path native-proof/Cargo.toml
+cargo test --locked --manifest-path native/Cargo.toml exec::tests
+```
+
+### Evaluating Rust proof search
+
+The optional benchmark uses the matching SDK source and release library.
+Run from the repository root on Linux after installing the Bun dependencies.
+On macOS the library suffix is `.dylib`.
+
+```sh
+cargo fetch --locked --manifest-path native-proof/Cargo.toml
+sdk=$(echo "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/gdp-wired-*/225622a)
+cargo build --locked --release --manifest-path "$sdk/rust/Cargo.toml" -p gdp-wired-ffi
+bun scripts/benchmark-native-proofs.mjs "$sdk" "$sdk/rust/target/release/libgdp_wired_ffi.so"
+```
+
+The probe compares the existing TypeScript path with Rust search plus
+TypeScript replay for registered step laws. It exits unsuccessfully if any
+proof fails to replay. Timings are single samples and exclude decisions,
+mutation checks and worker startup. The bridge bypasses DSL preflight and
+translation checks, so these timings cannot predict end-to-end speedup.
+The TypeScript proof gate remains authoritative.
