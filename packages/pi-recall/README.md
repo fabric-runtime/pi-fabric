@@ -1,9 +1,18 @@
-# pi-transcript-recall
+# pi-recall
 
 BM25-ranked recall over raw session JSONL + full-entry expand + multi-machine
-fs-sources + integrity/staleness refusal — the memory module of
-extracted from this repository as an
-engine-free pi package (Phase-1 of the pi-fresh plan). MIT.
+fs-sources + integrity/staleness refusal: the memory module of
+[pi-fabric](https://github.com/fabric-runtime/pi-fabric) as a standalone pi
+package. MIT.
+
+## Install
+
+    pi install npm:pi-recall     # the memory tools and the skill in pi
+    bun add -g pi-recall         # the pi-recall command; it runs on Bun
+
+pi-fabric already includes these memory tools. Install this package when you
+want them without Fabric. The original author also publishes a
+separate version as `@e4779/pi-recall`.
 
 Full capability signature (ranked search over the raw session tree +
 lossless full-entry expansion + portable source registries + stale-pointer
