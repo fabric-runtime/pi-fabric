@@ -15,6 +15,8 @@ import {
   createDurableInteractiveRuntime,
   extractInteractiveArgs,
   formatHostedResumeCommand,
+  hostedResumeArgs,
+  hostedStoreArgs,
   openInteractiveSessionManager,
   prepareInitialMessage,
   resolveCliPathsFromCwd,
@@ -41,6 +43,8 @@ import {
   type InteractiveHostStatusSnapshot,
   type InteractiveHostWindowSummary,
 } from "./protocol.js";
+import { isSessionBusy } from "../../core/session-busy.js";
+import { drainBlocker, resolveInstalledBuildHash, type WindowDrainSnapshot } from "./drain.js";
 import { SocketTerminal } from "./socket-terminal.js";
 import {
   hostedWindowArgv,
@@ -75,7 +79,14 @@ interface HostedInteractiveWindow {
   scope: WindowScope;
   runtime: AgentSessionRuntime;
   closeActiveDurable: () => Promise<void>;
-  shutdown: (options?: { fromSignal?: boolean; exitCode?: number; stderr?: string }) => Promise<void>;
+  /** `reexec` tells the client to reopen the session in a fresh `pi-fabric` instead of exiting. */
+  shutdown: (options?: { fromSignal?: boolean; exitCode?: number; stderr?: string; reexec?: boolean }) => Promise<void>;
+  drainSnapshot: () => WindowDrainSnapshot;
+  /**
+   * Opened while this host was already draining. Such a client resolved `pi-fabric` to this
+   * build (stale PATH, pinned runtime dir), so migrating it would bring it straight back.
+   */
+  drainExempt: boolean;
   requestRender: () => void;
   socket: net.Socket | undefined;
   detached: boolean;
@@ -99,7 +110,21 @@ export interface InteractiveHostServerOptions {
   modelRuntimeFactory?: (agentDir: string) => Promise<ModelRuntime>;
   /** Skip pre-warming default agentDir ModelRuntime on boot (useful in tests with custom agent dirs). */
   skipPrewarm?: boolean;
+  /** How often a draining host re-checks windows that were busy. Defaults to 2 seconds. */
+  drainPollMs?: number;
+  /**
+   * How often to check whether a newer build is installed, and drain when it is (0 disables).
+   * Defaults to 30 seconds, or `PI_FABRIC_UI_HOST_BUILD_WATCH_MS`.
+   */
+  buildWatchMs?: number;
+  /** Build hash a new terminal would run. Defaults to the `pi-fabric` on PATH. */
+  installedBuildHash?: () => string | undefined;
 }
+
+const BUILD_WATCH_ENV = "PI_FABRIC_UI_HOST_BUILD_WATCH_MS";
+const DEFAULT_DRAIN_POLL_MS = 2_000;
+const DEFAULT_BUILD_WATCH_MS = 30_000;
+const MIGRATING_SOCKET_TIMEOUT_MS = 5_000;
 
 function tokensEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -148,6 +173,15 @@ export class InteractiveHostServer {
   readonly #idleExitMs: number;
   readonly #hostWindowEnvNames: readonly string[];
   readonly #modelRuntimeFactory?: (agentDir: string) => Promise<ModelRuntime>;
+  readonly #drainPollMs: number;
+  readonly #buildWatchMs: number;
+  readonly #installedBuildHash: () => string | undefined;
+  #draining: { now: boolean } | undefined;
+  #drainTimer: NodeJS.Timeout | undefined;
+  #buildWatchTimer: NodeJS.Timeout | undefined;
+  readonly #migrations = new Set<Promise<void>>();
+  /** Sockets that were sent `reexec` and have not closed yet; the host waits for them before closing. */
+  readonly #migratingSockets = new Set<net.Socket>();
 
   #server: net.Server | undefined;
   #stopHeartbeat: (() => void) | undefined;
@@ -193,6 +227,10 @@ export class InteractiveHostServer {
     if (options.modelRuntimeFactory) {
       this.#modelRuntimeFactory = options.modelRuntimeFactory;
     }
+    this.#drainPollMs = Math.max(10, options.drainPollMs ?? DEFAULT_DRAIN_POLL_MS);
+    const envWatch = Number.parseInt(process.env[BUILD_WATCH_ENV] ?? "", 10);
+    this.#buildWatchMs = options.buildWatchMs ?? (Number.isFinite(envWatch) && envWatch >= 0 ? envWatch : DEFAULT_BUILD_WATCH_MS);
+    this.#installedBuildHash = options.installedBuildHash ?? (() => resolveInstalledBuildHash());
   }
 
   static async start(options: InteractiveHostServerOptions = {}): Promise<InteractiveHostServer> {
@@ -297,6 +335,108 @@ export class InteractiveHostServer {
     });
 
     this.#armIdleTimer();
+    this.#startBuildWatch();
+  }
+
+  #probeInstalledBuild(): string | undefined {
+    try {
+      return this.#installedBuildHash();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Drain once a different build is installed. A host that did not start as the installed build
+   * (a dev checkout, an explicit path) never drains on its own.
+   */
+  #startBuildWatch(): void {
+    if (this.#buildWatchMs <= 0) return;
+    if (this.#probeInstalledBuild() !== this.paths.buildHash) return;
+    runOutsideWindowScope(() => {
+      this.#buildWatchTimer = setInterval(() => {
+        const installed = this.#probeInstalledBuild();
+        if (installed === undefined || installed === this.paths.buildHash) return;
+        clearInterval(this.#buildWatchTimer);
+        this.#buildWatchTimer = undefined;
+        this.drain();
+      }, this.#buildWatchMs);
+      this.#buildWatchTimer.unref?.();
+    });
+  }
+
+  /**
+   * Move every attached window to a fresh `pi-fabric` process as soon as it is idle (or at once
+   * with `now`), then close when no window is left. Detached windows stay until they reattach.
+   */
+  drain(options: { now?: boolean } = {}): { windows: number; refused?: string } {
+    if (this.#closed) return { windows: 0 };
+    if (this.#probeInstalledBuild() === this.paths.buildHash) {
+      // A reopened window would land on this same host again.
+      return { windows: 0, refused: "this host is already the installed pi-fabric build" };
+    }
+    this.#draining = { now: (this.#draining?.now ?? false) || options.now === true };
+    const windows = this.#activeWindows.size;
+    if (!this.#drainTimer) {
+      runOutsideWindowScope(() => {
+        this.#drainTimer = setInterval(() => this.#drainTick(), this.#drainPollMs);
+        this.#drainTimer.unref?.();
+      });
+    }
+    this.#drainTick();
+    return { windows };
+  }
+
+  #drainTick(): void {
+    const draining = this.#draining;
+    if (!draining || this.#closed) return;
+    for (const win of [...this.#activeWindows.values()]) {
+      if (win.drainExempt) continue;
+      let blocker: string | undefined;
+      try {
+        blocker = drainBlocker(win.drainSnapshot(), draining.now);
+      } catch {
+        blocker = "snapshot failed";
+      }
+      if (blocker !== undefined) continue;
+      const migration = win.shutdown({ reexec: true });
+      this.#migrations.add(migration);
+      void migration.finally(() => {
+        this.#migrations.delete(migration);
+        this.#closeIfDrained();
+      });
+    }
+    this.#closeIfDrained();
+  }
+
+  #isDrained(): boolean {
+    return (
+      this.#activeWindows.size === 0 &&
+      this.#detachedWindows.size === 0 &&
+      this.#pendingAttaches === 0 &&
+      this.#migrations.size === 0 &&
+      this.#migratingSockets.size === 0
+    );
+  }
+
+  #closeIfDrained(): void {
+    if (!this.#draining || this.#closed || !this.#isDrained()) return;
+    void this.close();
+  }
+
+  /** Keep the host up until the client has read `reexec` and hung up, or a safety timeout passes. */
+  #trackMigratingSocket(socket: net.Socket): void {
+    this.#migratingSockets.add(socket);
+    let timer: NodeJS.Timeout | undefined;
+    runOutsideWindowScope(() => {
+      timer = setTimeout(() => socket.destroy(), MIGRATING_SOCKET_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    socket.once("close", () => {
+      clearTimeout(timer);
+      this.#migratingSockets.delete(socket);
+      this.#closeIfDrained();
+    });
   }
 
   #buildOwnerRecord(heartbeatAt: number): InteractiveHostOwnerRecord {
@@ -393,6 +533,7 @@ export class InteractiveHostServer {
       heapUsedBytes: mem.heapUsed,
       activeWindows: this.#activeWindows.size,
       detachedWindows: this.#detachedWindows.size,
+      draining: this.#draining !== undefined,
       sharedModelRuntimes: this.#sharedModelRuntimes.size,
       windows,
     };
@@ -521,6 +662,11 @@ export class InteractiveHostServer {
 
         if (msg.type === "status") {
           this.#send(socket, { type: "status_result", reqId: msg.reqId, status: this.status() });
+          continue;
+        }
+        if (msg.type === "drain_host") {
+          const result = this.drain({ now: msg.now === true });
+          this.#send(socket, { type: "drain_ok", reqId: msg.reqId, ...result });
           continue;
         }
         if (msg.type === "shutdown_host") {
@@ -975,13 +1121,23 @@ export class InteractiveHostServer {
     }
 
     // 3. Make getUserInput() abort cleanly on window close so run() exits and releases all references for GC.
+    //    run() first asks for input after init and every command-line prompt, so that call also ends startup.
+    let startupSettled = false;
     const origGetUserInput = mode.getUserInput.bind(mode);
-    mode.getUserInput = () => Promise.race([origGetUserInput(), windowClosedPromise]);
+    mode.getUserInput = () => {
+      startupSettled = true;
+      return Promise.race([origGetUserInput(), windowClosedPromise]);
+    };
 
     // 4. Per-window shutdown: stop TUI, dispose AgentSessionRuntime + DurableAgent + SQLite WAL/lease,
     //    and tell ONLY this proxy client to exit (never process.exit() the shared daemon!).
     let shutdownPromise: Promise<void> | undefined;
-    const shutdownWindow = (opts?: { fromSignal?: boolean; exitCode?: number; stderr?: string }): Promise<void> => {
+    const shutdownWindow = (opts?: {
+      fromSignal?: boolean;
+      exitCode?: number;
+      stderr?: string;
+      reexec?: boolean;
+    }): Promise<void> => {
       if (shutdownPromise) return shutdownPromise;
       // Shutdown can be triggered from outside the window (socket close, host close); extension
       // shutdown hooks still act for this window.
@@ -1004,6 +1160,16 @@ export class InteractiveHostServer {
 
         const exitCode = opts?.exitCode ?? 0;
         let resumeCommand: string | undefined;
+        let reexecArgv: string[] | undefined;
+        let reexecCwd = sessionCwd;
+        let releaseFailed = false;
+        const release = async (step: () => Promise<unknown>) => {
+          try {
+            await step();
+          } catch {
+            releaseFailed = true;
+          }
+        };
 
         try {
           if (opts?.fromSignal) {
@@ -1022,30 +1188,41 @@ export class InteractiveHostServer {
             } catch {
               // Ignore stop errors on closing terminal.
             }
-            await runtime.dispose().catch(() => undefined);
-            await closeActiveDurable().catch(() => undefined);
-            resumeCommand = formatHostedResumeCommand(
-              runtime.session.sessionManager,
-              effectiveAgentDir,
-              sdk.getAgentDir(),
-            );
+            await release(() => runtime.dispose());
+            await release(() => closeActiveDurable());
+            const sm = runtime.session.sessionManager;
+            // Reopen only once the old process let go of the session; otherwise hand back a resume command.
+            if (opts?.reexec && !releaseFailed) {
+              const resumeArgs = hostedResumeArgs(sm, effectiveAgentDir, sdk.getAgentDir(), { byPath: true });
+              const storeArgs = hostedStoreArgs(sm, effectiveAgentDir, sdk.getAgentDir());
+              reexecArgv = resumeArgs ?? (sm.isPersisted() ? storeArgs : [...storeArgs, "--no-session"]);
+              reexecCwd = sm.getCwd();
+            } else {
+              resumeCommand = formatHostedResumeCommand(sm, effectiveAgentDir, sdk.getAgentDir());
+            }
           }
         } finally {
           socketTerminal.flush();
           const targetSocket = win?.socket;
           if (targetSocket && !targetSocket.destroyed) {
-            this.#send(targetSocket, {
-              type: "exit",
-              code: exitCode,
-              ...(opts?.stderr ? { stderr: opts.stderr } : {}),
-              ...(resumeCommand ? { resumeCommand } : {}),
-            });
+            if (reexecArgv) {
+              this.#send(targetSocket, { type: "reexec", argv: reexecArgv, cwd: reexecCwd });
+              this.#trackMigratingSocket(targetSocket);
+            } else {
+              this.#send(targetSocket, {
+                type: "exit",
+                code: exitCode,
+                ...(opts?.stderr ? { stderr: opts.stderr } : {}),
+                ...(resumeCommand ? { resumeCommand } : {}),
+              });
+            }
             targetSocket.end();
           }
           if (win) win.socket = undefined;
           socketTerminal.detachClient();
           this.#scheduleOwnerRefresh(false);
           this.#armIdleTimer();
+          this.#closeIfDrained();
         }
       });
       return shutdownPromise;
@@ -1130,6 +1307,40 @@ export class InteractiveHostServer {
       runtime,
       closeActiveDurable,
       shutdown: shutdownWindow,
+      drainSnapshot: () => {
+        const session = runtime.session;
+        const sm = session.sessionManager;
+        // Private InteractiveMode state; if Pi renames these, the window counts as busy (fails closed).
+        const view = mode as unknown as {
+          extensionDialogs?: unknown;
+          extensionOverlays?: unknown;
+          pendingUserInputs?: unknown;
+          activeSelectorToken?: unknown;
+        };
+        const dialogs = view.extensionDialogs;
+        const overlays = view.extensionOverlays;
+        const typedAhead = view.pendingUserInputs;
+        const sessionFile = sm.getSessionFile();
+        return {
+          starting: !startupSettled,
+          persisted: sm.isPersisted() && sessionFile !== undefined && fs.existsSync(sessionFile),
+          hasMessages: session.messages.length > 0,
+          agentIdle: session.isIdle,
+          bashRunning: session.isBashRunning,
+          retrying: session.isRetrying,
+          pendingMessages:
+            session.pendingMessageCount +
+            (session.hasPendingBashMessages ? 1 : 0) +
+            (Array.isArray(typedAhead) ? typedAhead.length : 1),
+          editorText: mode.editor.getText(),
+          dialogOpen:
+            !Array.isArray(dialogs) || dialogs.length > 0 || !(overlays instanceof Map) || overlays.size > 0,
+          selectorOpen: !("activeSelectorToken" in view) || view.activeSelectorToken !== undefined,
+          externalEditorOpen: hostedWindow.pendingEditor !== undefined || hostedWindow.onResumed !== undefined,
+          fabricBusy: isSessionBusy(session.sessionId),
+        };
+      },
+      drainExempt: this.#draining !== undefined,
       requestRender: () => mode.ui.requestRender(true),
       socket,
       detached: false,
@@ -1174,6 +1385,10 @@ export class InteractiveHostServer {
       }
       this.#stopHeartbeat?.();
       this.#stopHeartbeat = undefined;
+      if (this.#drainTimer) clearInterval(this.#drainTimer);
+      this.#drainTimer = undefined;
+      if (this.#buildWatchTimer) clearInterval(this.#buildWatchTimer);
+      this.#buildWatchTimer = undefined;
 
       const allWindows = [...this.#activeWindows.values(), ...this.#detachedWindows.values()];
       await Promise.allSettled(allWindows.map((win) => win.shutdown({ fromSignal: true })));

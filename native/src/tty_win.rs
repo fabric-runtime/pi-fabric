@@ -639,6 +639,14 @@ pub fn run_session(
                     }
                 }
             }
+            crate::tty::TAG_H_REEXEC => {
+                done.store(true, Ordering::SeqCst);
+                stdin_active.store(false, Ordering::SeqCst);
+                let _ = stdout.write_all(b"\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h");
+                let _ = stdout.flush();
+                raw_guard.set(false);
+                break Some(crate::tty::reexec(&mut reader, len));
+            }
             TAG_H_DETACHED => {
                 let mut rem = len;
                 let win_id = read_u16_str_bounded(&mut reader, 127, &mut rem).unwrap_or_default();

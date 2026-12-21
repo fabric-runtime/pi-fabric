@@ -50,6 +50,53 @@ pub const TAG_H_EXIT: u8 = 0x88;
 pub const TAG_H_ERROR: u8 = 0x89;
 pub const TAG_H_REDIRECT: u8 = 0x8a;
 
+pub const TAG_H_REEXEC: u8 = 0x8b;
+
+fn decode_reexec(mut frame: &[u8]) -> Option<(String, Vec<String>)> {
+    fn string(frame: &mut &[u8]) -> Option<String> {
+        let n = u32::from_be_bytes(*frame.split_off(..4)?.first_chunk::<4>()?) as usize;
+        let bytes = frame.split_off(..n)?;
+        if bytes.contains(&0) {
+            return None;
+        }
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+    let cwd = string(&mut frame)?;
+    let count = u16::from_be_bytes(*frame.split_off(..2)?.first_chunk::<2>()?);
+    let args = (0..count).map(|_| string(&mut frame)).collect::<Option<Vec<_>>>()?;
+    frame.is_empty().then_some((cwd, args))
+}
+
+pub fn reexec<R: Read>(reader: &mut R, len: usize) -> i32 {
+    let mut payload = vec![0; len.min(ATTACH_BUF_CAP)];
+    let Some((cwd, args)) = (len == payload.len() && reader.read_exact(&mut payload).is_ok())
+        .then(|| decode_reexec(&payload)).flatten()
+    else {
+        eprintln!("pi-fabric: malformed reexec frame from interactive host");
+        return 1;
+    };
+    let bin = std::env::var_os("PI_FABRIC_REEXEC_BIN")
+        .filter(|s| !s.is_empty()).unwrap_or_else(|| "pi-fabric".into());
+    let mut cmd = Command::new(bin);
+    cmd.args(&args).env_remove("PI_FABRIC_DIST_DIR");
+    if Path::new(&cwd).is_dir() {
+        cmd.current_dir(cwd);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let _ = cmd.exec();
+    }
+    #[cfg(windows)]
+    if let Ok(status) = cmd.status() {
+        return status.code().unwrap_or(1);
+    }
+    let quoted = args.iter().map(|a| format!("'{}'", a.replace("'", "'\\''")))
+        .collect::<Vec<_>>().join(" ");
+    eprintln!("pi-fabric: could not reopen the session on the new build. Resume with:\npi-fabric {quoted}");
+    1
+}
+
 pub struct HostOwnerInfo {
     pub version: i32,
     pub pid: u32,
