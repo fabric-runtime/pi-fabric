@@ -52,8 +52,8 @@ jobs:
       - name: Prove native exec limits and reproduce Rust guards
         if: runner.os == 'Linux'
         run: cargo run --locked --manifest-path native-proof/Cargo.toml
-      - name: Test native exec guards
-        run: cargo test --locked --manifest-path native/Cargo.toml exec::tests
+      - name: Test native crate
+        run: cargo test --locked --manifest-path native/Cargo.toml
       - name: Type check
         run: bun run typecheck
       # Some integration tests execute the published worker entrypoints in dist.

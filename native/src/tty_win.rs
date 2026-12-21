@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE,
-    STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    STATUS_PENDING, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -107,6 +107,17 @@ impl HostStream {
         self.io_timeout = timeout;
     }
 
+    /// Cancel a pending operation and wait until the kernel is done with `ov` and
+    /// its buffer. Polls the status, since the event may be what failed.
+    fn cancel_overlapped(&self, ov: &OVERLAPPED) {
+        unsafe {
+            CancelIoEx(self.inner.handle as HANDLE, ov);
+            while std::ptr::read_volatile(&ov.Internal) == STATUS_PENDING as usize {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     fn wait_overlapped(&self, ov: &mut OVERLAPPED) -> io::Result<usize> {
         let wait_ms = self
             .io_timeout
@@ -114,16 +125,13 @@ impl HostStream {
             .unwrap_or(INFINITE);
         let wait_rc = unsafe { WaitForSingleObject(ov.hEvent, wait_ms) };
         if wait_rc == WAIT_TIMEOUT {
-            unsafe {
-                CancelIoEx(self.inner.handle as HANDLE, ov);
-                let mut ignored = 0u32;
-                // Wait for cancellation to complete before releasing stack OVERLAPPED & buffer.
-                GetOverlappedResult(self.inner.handle as HANDLE, ov, &mut ignored, 1);
-            }
+            self.cancel_overlapped(ov);
             return Err(io::Error::new(io::ErrorKind::TimedOut, "named pipe I/O timed out"));
         }
         if wait_rc != WAIT_OBJECT_0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            self.cancel_overlapped(ov);
+            return Err(err);
         }
         let mut transferred = 0u32;
         let got = unsafe {
@@ -745,4 +753,64 @@ pub fn run_session(
     stdin_active.store(false, Ordering::Relaxed);
     raw_guard.set(false);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
+
+    /// A connected client stream and the server end that keeps it open.
+    fn connected(name: &str) -> (HostStream, PipeInner) {
+        let path = format!(r"\\.\pipe\pi-fabric-test-{}-{name}", std::process::id());
+        let wide = to_wide(&path);
+        let server = unsafe {
+            CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_DUPLEX, 0, 1, 512, 512, 0, std::ptr::null())
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        (HostStream::connect(&path).unwrap(), PipeInner { handle: server as isize })
+    }
+
+    #[test]
+    fn timed_out_read_leaves_the_stream_usable() {
+        let (mut client, server) = connected("timeout");
+        client.set_io_timeout(Some(Duration::from_millis(50)));
+        let mut buf = [0u8; 4];
+        assert_eq!(client.read(&mut buf).unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let mut written = 0u32;
+        let ok = unsafe {
+            WriteFile(server.handle as HANDLE, b"ping".as_ptr(), 4, &mut written, std::ptr::null_mut())
+        };
+        assert!(ok != 0 && written == 4);
+        assert_eq!(client.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[test]
+    fn failed_wait_finishes_the_pending_read_before_returning() {
+        let (client, _server) = connected("failed-wait");
+        let mut buf = [0u8; 4];
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let evt = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        ov.hEvent = evt;
+        let mut got = 0u32;
+        let ok = unsafe {
+            ReadFile(client.inner.handle as HANDLE, buf.as_mut_ptr(), 4, &mut got, &mut ov)
+        };
+        assert!(ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING);
+
+        // The kernel holds its own reference to the event; only our wait fails.
+        ov.hEvent = std::ptr::null_mut();
+        let result = client.wait_overlapped(&mut ov);
+        let pending = unsafe { std::ptr::read_volatile(&ov.Internal) } == STATUS_PENDING as usize;
+        if pending {
+            // Do not let the test itself free memory the kernel still owns.
+            client.cancel_overlapped(&ov);
+        }
+        unsafe { CloseHandle(evt) };
+        assert!(result.is_err());
+        assert!(!pending, "wait_overlapped returned with the read still pending");
+    }
 }
