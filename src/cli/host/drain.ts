@@ -55,10 +55,16 @@ export function drainBlocker(s: WindowDrainSnapshot, now: boolean): string | und
   return !s.persisted && s.hasMessages ? "unsaved conversation" : undefined;
 }
 
-function findOnPath(name: string, pathValue: string | undefined): string | undefined {
+export function findInstalledLauncher(pathValue: string | undefined): string | undefined {
   for (const dir of (pathValue ?? "").split(path.delimiter)) {
     if (!dir) continue;
-    const candidate = path.join(dir, name);
+    if (process.platform === "win32") {
+      const exe = path.join(dir, "pi-fabric.exe");
+      if (fs.existsSync(exe)) return exe;
+      const entry = path.join(dir, "node_modules", "pi-fabric", "dist", "cli", "index.js");
+      if (fs.existsSync(path.join(dir, "pi-fabric.cmd")) && fs.existsSync(entry)) return entry;
+    }
+    const candidate = path.join(dir, "pi-fabric");
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       if (fs.statSync(candidate).isFile()) return candidate;
@@ -90,7 +96,7 @@ function findPackageRoot(file: string): string | undefined {
  * resolved through symlinks to its package. Undefined when none is installed.
  */
 export function resolveInstalledBuildHash(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const bin = findOnPath("pi-fabric", env.PATH);
+  const bin = findInstalledLauncher(env.PATH);
   if (!bin) return undefined;
   let real: string;
   try {

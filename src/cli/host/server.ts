@@ -1197,7 +1197,12 @@ export class InteractiveHostServer {
                 exitCode = 1;
                 stderr = "pi-fabric: session file unavailable after shutdown. Cannot reopen this conversation.";
               } else {
-                reexecArgv = resumeArgs ?? (sm.isPersisted() ? storeArgs : [...storeArgs, "--no-session"]);
+                // Pi filters out selection flags, secrets and initial messages from resumeFlags.
+                reexecArgv = [
+                  ...parsed.resumeFlags,
+                  ...(parsed.offline ? ["--offline"] : []),
+                  ...(resumeArgs ?? (sm.isPersisted() ? storeArgs : [...storeArgs, "--no-session"])),
+                ];
               }
               reexecCwd = sm.getCwd();
             } else {

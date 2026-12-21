@@ -466,7 +466,7 @@ pub fn run_session(
     let stdin_in_read_t = Arc::clone(&stdin_in_read);
     let stdin_done = Arc::clone(&done);
     let stdin_is_console = is_stdio_tty();
-    let _stdin_thread = thread::Builder::new()
+    let stdin_thread = thread::Builder::new()
         .stack_size(64 * 1024)
         .spawn(move || {
             let in_h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
@@ -642,6 +642,22 @@ pub fn run_session(
             crate::tty::TAG_H_REEXEC => {
                 done.store(true, Ordering::SeqCst);
                 stdin_active.store(false, Ordering::SeqCst);
+                // A console read may already be blocked when the host retires this window.
+                // Cancel it before another process starts reading from the same console.
+                if let Ok(worker) = &stdin_thread {
+                    use std::os::windows::io::AsRawHandle;
+                    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    while !worker.is_finished() && Instant::now() < deadline {
+                        unsafe { CancelSynchronousIo(worker.as_raw_handle() as HANDLE); }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    if !worker.is_finished() {
+                        raw_guard.set(false);
+                        eprintln!("pi-fabric: could not release console input; reopen the session manually");
+                        break Some(1);
+                    }
+                }
                 let _ = stdout.write_all(b"\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h");
                 let _ = stdout.flush();
                 raw_guard.set(false);

@@ -29,6 +29,7 @@ import {
   type InteractiveHostStatusSnapshot,
   type InteractiveHostTerminalEnv,
 } from "./protocol.js";
+import { findInstalledLauncher } from "./drain.js";
 import { collectWindowIdentity } from "./window-scope.js";
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 20_000;
@@ -710,9 +711,26 @@ async function flushStdout(): Promise<void> {
  * `pi-fabric` so the window lands on the new build.
  */
 export function runReexec(argv: string[], cwd: string): number {
-  const bin = process.env.PI_FABRIC_REEXEC_BIN || "pi-fabric";
+  let bin = process.env.PI_FABRIC_REEXEC_BIN || "pi-fabric";
+  if (process.platform === "win32" && !process.env.PI_FABRIC_REEXEC_BIN) {
+    const launcher = findInstalledLauncher(process.env.PATH);
+    if (launcher?.endsWith(".js")) {
+      bin = process.execPath;
+      argv = [launcher, ...argv];
+    } else if (launcher?.endsWith(".exe")) bin = launcher;
+  }
   // The session path in argv is absolute, so a vanished cwd is not fatal.
-  const spawnCwd = cwd && fs.existsSync(cwd) ? cwd : process.cwd();
+  let spawnCwd: string | undefined;
+  for (const candidate of [cwd, undefined]) {
+    try {
+      const dir = candidate ?? process.cwd();
+      if (!dir || !fs.statSync(dir).isDirectory()) continue;
+      spawnCwd = dir;
+      break;
+    } catch {
+      // The session directory and the original working directory can both disappear.
+    }
+  }
   const result = spawnSync(bin, argv, { cwd: spawnCwd, stdio: "inherit", env: process.env });
   if (result.error) {
     const quoted = argv.map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");

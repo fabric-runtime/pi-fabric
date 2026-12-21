@@ -77,7 +77,25 @@ pub fn reexec<R: Read>(reader: &mut R, len: usize) -> i32 {
     };
     let bin = std::env::var_os("PI_FABRIC_REEXEC_BIN")
         .filter(|s| !s.is_empty()).unwrap_or_else(|| "pi-fabric".into());
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
+    #[cfg(windows)]
+    if bin == "pi-fabric" {
+        // npm installs a .cmd shim. Launch the JS entry directly without cmd.exe.
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            if !dir.is_absolute() { continue; }
+            let exe = dir.join("pi-fabric.exe");
+            if exe.is_file() {
+                cmd = Command::new(exe);
+                break;
+            }
+            let entry = dir.join("node_modules/pi-fabric/dist/cli/index.js");
+            if dir.join("pi-fabric.cmd").is_file() && entry.is_file() {
+                cmd = Command::new(resolve_node_bin());
+                cmd.arg(entry);
+                break;
+            }
+        }
+    }
     cmd.args(&args).env_remove("PI_FABRIC_DIST_DIR");
     if Path::new(&cwd).is_dir() {
         cmd.current_dir(cwd);

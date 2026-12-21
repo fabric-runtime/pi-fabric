@@ -326,7 +326,7 @@ describe("InteractiveHostServer drain", () => {
     expect(server.drain()).toEqual({ windows: 1 });
     const reexec = await win.waitFor("reexec");
     expect(reexec.cwd).toBe(cwd);
-    expect(reexec.argv).toEqual(["--agent-dir", path.resolve(agentDir), "--session", sessionFile]);
+    expect(reexec.argv).toEqual([...baseFlags, "--agent-dir", path.resolve(agentDir), "--session", sessionFile]);
     expect(win.seen.some((m) => m.type === "exit")).toBe(false);
     expect(server.status().activeWindows).toBe(0);
 
@@ -423,7 +423,7 @@ describe("InteractiveHostServer drain", () => {
       installedBuildHash: () => undefined,
     });
     cleanup.push(() => next.close());
-    const reopened = await attach(next, reexec.cwd, [...baseFlags, ...reexec.argv]);
+    const reopened = await attach(next, reexec.cwd, reexec.argv);
     await reopened.waitForOutput("host reply");
     expect(reopened.output()).not.toContain("Durable journal");
     expect(next.status().windows[0]?.sessionFile).toBe(reexec.argv.at(-1));

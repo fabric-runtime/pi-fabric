@@ -1768,8 +1768,16 @@ export class FabricRuntimeState {
   }
 
   async shutdown(): Promise<void> {
-    this.#stopBusyProbe?.();
-    this.#stopBusyProbe = undefined;
+    const stop = this.#stopBusyProbe;
+    try {
+      await this.#shutdownRuntime();
+    } finally {
+      stop?.();
+      if (this.#stopBusyProbe === stop) this.#stopBusyProbe = undefined;
+    }
+  }
+
+  async #shutdownRuntime(): Promise<void> {
     this.#execution?.dispose();
     disposeSharedNativeExecPool();
     this.#labelUseStop?.();

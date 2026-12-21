@@ -69,7 +69,7 @@ const setup = async (options: {
     [
       "import { spawnSync } from 'node:child_process';",
       "const [cmd, ...args] = process.argv.slice(2);",
-      "const index = args.findIndex((arg) => arg.endsWith('/worker.js'));",
+      "const index = args.findIndex((arg) => arg.replaceAll('\\\\', '/').endsWith('/worker.js'));",
       "if (index >= 0) args[index] = " + JSON.stringify(path.resolve("src/worker.ts")) + ";",
       "const res = spawnSync(index >= 0 ? 'bun' : cmd, args, { stdio: 'inherit' });",
       "process.exit(res.status ?? 1);",
@@ -226,12 +226,11 @@ describe("daemon external child questions", () => {
     expect(answers(log)).toEqual([expect.objectContaining({ type: "extension_ui_response", id: "ui-1", value: "B" })]);
   }, 60_000);
 
-  it("answers through the parent conversation's registered question renderer when a TUI is attached", async () => {
+  it.each(["factory", "session_start"])("answers through a renderer registered at %s", async (when) => {
     const rendered: FabricQuestionRenderInputV1[] = [];
     const registrations: Array<{ ok: boolean }> = [];
-    // Registers per session at session_start, as a question-renderer extension does.
     const rendererExt = (pi: any) => {
-      pi.on("session_start", () => {
+      const register = () => {
         pi.events.emit(FABRIC_QUESTION_RENDERER_REGISTER_EVENT, {
           version: 1,
           name: "test-renderer",
@@ -242,7 +241,9 @@ describe("daemon external child questions", () => {
           },
           respond: (result: { ok: boolean }) => registrations.push(result),
         });
-      });
+      };
+      if (when === "factory") register();
+      else pi.on("session_start", register);
     };
     const { client, parent, log } = await setup({
       questionRenderers: true,

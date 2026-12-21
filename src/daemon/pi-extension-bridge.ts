@@ -1099,6 +1099,12 @@ export async function createPiExtensionBridge(
     const probeBus = createMiniEventBus(() => {
       subscribedAnyEvent = true;
     });
+    // Registration-only extensions may emit at factory time without subscribing.
+    const emit = probeBus.emit;
+    probeBus.emit = (channel, data) => {
+      if (channel === FABRIC_QUESTION_RENDERER_REGISTER_EVENT) subscribedAnyEvent = true;
+      emit(channel, data);
+    };
     probeBuses.push(probeBus);
     const { api, instance } = createScopedExtensionApi({
       sourcePath: item.sourcePath,
@@ -1405,6 +1411,7 @@ export async function createPiExtensionBridge(
       editor: async (title: string, prefill?: string): Promise<string | undefined> => {
         const res = await runBlockingPrompt({
           kind: "editor",
+          ...(signal ? { signal } : {}),
           title: String(title),
           ...(prefill !== undefined ? { prefill: String(prefill) } : {}),
         });
@@ -2971,11 +2978,19 @@ export async function createPiExtensionBridge(
       const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
       const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot);
       const renderers = state.questionRenderers.active(routeOptions.questionRenderers);
-      return routeChildQuestion(request, {
-        context: makeExtensionContext(state, meta),
-        ...(store ? { store } : {}),
-        ...(renderers ? { renderers } : {}),
-      });
+      // Pi's editor API has no dialog signal. Retire its prompt even when a timeout
+      // or an external decision finishes the question before the editor returns.
+      const lifetime = new AbortController();
+      const signal = AbortSignal.any([request.signal, lifetime.signal]);
+      try {
+        return await routeChildQuestion(request, {
+          context: makeExtensionContext(state, meta, signal),
+          ...(store ? { store } : {}),
+          ...(renderers ? { renderers } : {}),
+        });
+      } finally {
+        lifetime.abort();
+      }
     },
     evictConversation,
     close: async () => {

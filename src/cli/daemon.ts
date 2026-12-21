@@ -233,7 +233,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         if (r.error) process.stdout.write(`${label}: failed: ${r.error}\n`);
         else if (r.unsupported)
           process.stdout.write(
-            `${label}: predates drain support; close its windows or run \`pi-fabric daemon stop\`\n`,
+            `${label}: predates drain support; close and reopen its windows manually\n`,
           );
         else if (r.refused) process.stdout.write(`${label}: refused: ${r.refused}\n`);
         else

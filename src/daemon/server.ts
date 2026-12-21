@@ -829,6 +829,7 @@ export class FabricDaemonServer {
           const response = await shard.routeChildQuestion(conversationId, routed, {
             questionRenderers: fabricConfig.ui.questionRenderers === true,
           });
+          if (routed.signal.aborted) return { cancelled: true };
           if (response !== undefined) return response;
         } catch (error) {
           // The shard may have died after publishing the decision. Never ask twice.
