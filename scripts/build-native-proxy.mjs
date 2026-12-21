@@ -1,27 +1,46 @@
 #!/usr/bin/env node
 /**
- * Build the zero-heap C11 POSIX native TTY proxy (`native/pi-fabric-tty.c`)
- * into `<outdir>/bin/pi-fabric-tty-<os>-<arch>` using `zig cc` (all 4 POSIX
- * targets from a single toolchain) with host `cc`/`clang` fallback, plus write
- * `<outdir>/cli/pi-fabric` (zero-Node POSIX `exec` launcher) and
- * `<outdir>/cli/host/build-hash.txt`.
+ * Build the unified Rust multi-call native binary (`native/` -> `pi-fabric-native`)
+ * providing both the `PFU2` interactive TTY proxy and the `PFX2` multiplexed
+ * exec forwarder into `<outdir>/bin/pi-fabric-native-<os>-<arch>[.exe]`.
  *
- * Uses content-addressed caching under `.native-cache/pi-fabric-tty/` so
+ * Toolchain priority (zero Zig required):
+ *   1. Cross-compilation (all 6 targets: darwin/linux/win32 x arm64/x64):
+ *      `cargo-portable` (combining with Forge `forge` / `rforge` when available
+ *      for faster, smaller zero-LLVM builds, and `cargo portable build` for
+ *      targets requiring cross-SDK stubs such as Windows ARM64 MSVC).
+ *   2. Local dev host-only fallback:
+ *      `forge build --release` (preferred) or `cargo build --release`.
+ *
+ * Uses content-addressed caching under `.native-cache/pi-fabric-native/` so
  * incremental `bun run build` invocations take milliseconds.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const nativeDir = join(root, "native");
 const { values: options } = parseArgs({
   options: {
     outdir: { type: "string", default: "dist" },
     "require-all-targets": { type: "boolean", default: false },
     "host-only": { type: "boolean", default: false },
+    audit: { type: "boolean", default: false },
   },
 });
 
@@ -29,30 +48,14 @@ const outdir = resolve(root, options.outdir);
 const binOutDir = join(outdir, "bin");
 mkdirSync(binOutDir, { recursive: true });
 
-const NATIVE_BINARIES = [
-  { name: "pi-fabric-tty", label: "native TTY proxy", srcFile: join(root, "native", "pi-fabric-tty.c") },
-  { name: "pi-fabric-exec", label: "native exec forwarder", srcFile: join(root, "native", "pi-fabric-exec.c") },
-];
-
 const ALL_TARGETS = [
-  { id: "darwin-arm64", zigTarget: "aarch64-macos", extraFlags: [] },
-  { id: "darwin-x64", zigTarget: "x86_64-macos", extraFlags: [] },
-  { id: "linux-x64", zigTarget: "x86_64-linux-musl", extraFlags: ["-static"] },
-  { id: "linux-arm64", zigTarget: "aarch64-linux-musl", extraFlags: ["-static"] },
-];
-
-const COMMON_CFLAGS = [
-  "-std=c11",
-  "-Os",
-  "-s",
-  "-Wall",
-  "-Wextra",
-  "-Werror",
-  "-Wpedantic",
-  "-Wconversion",
-  "-Wshadow",
-  "-Wformat=2",
-  "-fstack-protector-strong",
+  { id: "darwin-arm64", triple: "aarch64-apple-darwin", ext: "", forgeSupported: true, rustflags: "" },
+  { id: "darwin-x64", triple: "x86_64-apple-darwin", ext: "", forgeSupported: true, rustflags: "" },
+  { id: "linux-x64", triple: "x86_64-unknown-linux-musl", ext: "", forgeSupported: true, rustflags: "" },
+  { id: "linux-arm64", triple: "aarch64-unknown-linux-musl", ext: "", forgeSupported: true, rustflags: "" },
+  // +crt-static links libunwind statically so the Windows PE imports only built-in OS/UCRT DLLs.
+  { id: "win32-x64", triple: "x86_64-pc-windows-gnullvm", ext: ".exe", forgeSupported: false, rustflags: "-C target-feature=+crt-static" },
+  { id: "win32-arm64", triple: "aarch64-pc-windows-gnullvm", ext: ".exe", forgeSupported: false, rustflags: "-C target-feature=+crt-static" },
 ];
 
 function resolveExecutable(name) {
@@ -63,10 +66,10 @@ function resolveExecutable(name) {
     for (const ext of exts) {
       const candidate = join(dir, `${name}${ext}`);
       try {
-        accessSync(candidate, constants.X_OK);
+        accessSync(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
         if (statSync(candidate).isFile()) return candidate;
       } catch {
-        // Skip missing or sandbox-restricted PATH entries (e.g. EPERM on macOS).
+        // Skip missing or sandbox-restricted PATH entries.
       }
     }
   }
@@ -80,10 +83,58 @@ function commandVersion(cmdPath, args = ["--version"]) {
   return (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0] || "ok";
 }
 
-function hostTargetId() {
-  const osTag = process.platform === "darwin" ? "darwin" : process.platform === "linux" ? "linux" : undefined;
+function hostTarget() {
+  const osTag =
+    process.platform === "darwin"
+      ? "darwin"
+      : process.platform === "linux"
+        ? "linux"
+        : process.platform === "win32"
+          ? "win32"
+          : undefined;
   const archTag = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : undefined;
-  return osTag && archTag ? `${osTag}-${archTag}` : undefined;
+  if (!osTag || !archTag) return undefined;
+  return ALL_TARGETS.find((t) => t.id === `${osTag}-${archTag}`);
+}
+
+/** Verify that a `forge` binary on PATH is Prism Forge (Rust backend), not Foundry's `forge`. */
+function resolvePrismForge() {
+  for (const name of ["rforge", "forge"]) {
+    const bin = resolveExecutable(name);
+    if (!bin) continue;
+    const res = spawnSync(bin, ["--forge-version"], { encoding: "utf8" });
+    if (!res.error && res.status === 0 && /forge/i.test(res.stdout || res.stderr || "")) {
+      const ver = (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0] || "forge";
+      return { bin, version: ver };
+    }
+  }
+  return undefined;
+}
+
+function hashNativeSources() {
+  const hash = createHash("sha256");
+  const walk = (dir) => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name === "target" || entry.name === ".git") continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (
+        entry.name === "Cargo.toml" ||
+        entry.name === "Cargo.lock" ||
+        entry.name === "rust-toolchain.toml" ||
+        entry.name.endsWith(".rs")
+      ) {
+        hash.update(full.slice(nativeDir.length));
+        hash.update("\0");
+        hash.update(readFileSync(full));
+        hash.update("\0");
+      }
+    }
+  };
+  walk(nativeDir);
+  return hash.digest("hex").slice(0, 16);
 }
 
 function writeBuildHashStamp() {
@@ -108,7 +159,7 @@ function writePosixLauncher() {
   const launcherPath = join(cliDir, "pi-fabric");
   const launcher = `#!/bin/sh
 # Zero-Node POSIX exec launcher for pi-fabric.
-# Resolves symlinks (npm/bun global bin) and execs the native C11 TTY proxy
+# Resolves symlinks (npm/bun global bin) and execs the unified Rust native binary
 # in place (same PID, zero parent shell/Node process) on macOS & Linux.
 SOURCE="$0"
 while [ -L "$SOURCE" ]; do
@@ -136,7 +187,7 @@ case "$ARCH" in
 esac
 
 if [ -n "$OS_TAG" ] && [ -n "$ARCH_TAG" ]; then
-  NATIVE_BIN="$DIST_DIR/bin/pi-fabric-tty-$OS_TAG-$ARCH_TAG"
+  NATIVE_BIN="$DIST_DIR/bin/pi-fabric-native-$OS_TAG-$ARCH_TAG"
   if [ -x "$NATIVE_BIN" ]; then
     PI_FABRIC_DIST_DIR="$DIST_DIR" exec "$NATIVE_BIN" "$@"
   fi
@@ -148,89 +199,189 @@ exec "\${PI_FABRIC_NODE:-node}" "$CLI_DIR/index.js" "$@"
   chmodSync(launcherPath, 0o755);
 }
 
+/** Parse `cargo portable env --target <triple>` KEY=VALUE lines into an env map. */
+function cargoPortableEnv(cargoExec, triple) {
+  const res = spawnSync(cargoExec, ["portable", "env", "--target", triple], {
+    cwd: nativeDir,
+    encoding: "utf8",
+  });
+  if (res.error || res.status !== 0) return undefined;
+  const env = { ...process.env };
+  for (const line of (res.stdout || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const stripped = trimmed.startsWith("export ") ? trimmed.slice(7) : trimmed;
+    const eq = stripped.indexOf("=");
+    if (eq <= 0) continue;
+    const key = stripped.slice(0, eq).trim();
+    let val = stripped.slice(eq + 1).trim();
+    if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith("\"") && val.endsWith("\""))) {
+      val = val.slice(1, -1);
+    }
+    env[key] = val;
+  }
+  return env;
+}
+
 const buildHash = writeBuildHashStamp();
 writePosixLauncher();
 
-const zigBin = resolveExecutable("zig");
-const zigVersion = commandVersion(zigBin, ["version"]);
+if (!existsSync(join(nativeDir, "Cargo.toml"))) {
+  throw new Error(`Missing Rust native crate manifest: ${join(nativeDir, "Cargo.toml")}`);
+}
+
+const sourceSha = hashNativeSources();
+const prismForge = resolvePrismForge();
+const cargoBin = resolveExecutable("cargo");
+const cargoPortableBin = resolveExecutable("cargo-portable");
+const cargoPortableVersion =
+  cargoBin && cargoPortableBin ? commandVersion(cargoBin, ["portable", "--version"]) : undefined;
+const rustcVersion = commandVersion(resolveExecutable("rustc"), ["--version"]);
 const requireAll = options["require-all-targets"] || process.env.PI_FABRIC_REQUIRE_NATIVE_ALL === "1";
 const hostOnly = options["host-only"] || process.env.PI_FABRIC_NATIVE_HOST_ONLY === "1";
+const runAudit = options.audit || process.env.PI_FABRIC_AUDIT_NATIVE === "1" || requireAll;
+const useBuildStd = process.env.PI_FABRIC_RUST_MIN_SIZE === "1";
+const cargoTargetDir = process.env.PI_FABRIC_CARGO_TARGET_DIR || join(root, ".native-cache", "cargo-target");
 
-function buildBinary({ name, label, srcFile }) {
-  if (!existsSync(srcFile)) {
-    throw new Error(`Missing ${label} source: ${srcFile}`);
-  }
-  const sourceBytes = readFileSync(srcFile);
-  const sourceSha = createHash("sha256").update(sourceBytes).digest("hex").slice(0, 16);
+const buildStdFlags = useBuildStd
+  ? ["-Z", "build-std=std,panic_abort", "-Z", "build-std-features=panic_immediate_abort"]
+  : [];
 
-  if (zigBin && zigVersion && !hostOnly) {
-    const cacheKey = createHash("sha256").update(`zig:${zigVersion}:${sourceSha}:${COMMON_CFLAGS.join(" ")}`).digest("hex").slice(0, 16);
-    const cacheDir = join(root, ".native-cache", name, cacheKey);
-    mkdirSync(cacheDir, { recursive: true });
-    const zigCacheEnv = {
-      ...process.env,
-      ZIG_GLOBAL_CACHE_DIR: process.env.ZIG_GLOBAL_CACHE_DIR || join(root, ".native-cache", "zig-global"),
-      ZIG_LOCAL_CACHE_DIR: process.env.ZIG_LOCAL_CACHE_DIR || join(root, ".native-cache", "zig-local"),
-    };
-
-    const built = [];
-    for (const target of ALL_TARGETS) {
-      const fileName = `${name}-${target.id}`;
-      const cachedBin = join(cacheDir, fileName);
-      const outBin = join(binOutDir, fileName);
-      if (!existsSync(cachedBin)) {
-        const args = ["cc", "-target", target.zigTarget, ...COMMON_CFLAGS, ...target.extraFlags, srcFile, "-o", cachedBin];
-        const res = spawnSync(zigBin, args, { cwd: root, env: zigCacheEnv, encoding: "utf8" });
-        if (res.error || res.status !== 0) {
-          throw new Error(
-            `zig cc failed for ${fileName} (${res.status ?? res.error?.message}):\n${res.stderr || res.stdout || ""}`,
-          );
-        }
-        chmodSync(cachedBin, 0o755);
-      }
-      copyFileSync(cachedBin, outBin);
-      chmodSync(outBin, 0o755);
-      built.push(`${target.id} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`);
-    }
-    console.log(`${label} ready (zig ${zigVersion}, hash ${buildHash}): ${built.join(", ")}`);
-    return;
-  }
-
-  if (requireAll) {
-    throw new Error(`\`zig\` is required to cross-compile all POSIX ${label} targets (--require-all-targets)`);
-  }
-  const hostId = hostTargetId();
-  const clangBin = resolveExecutable("clang");
-  const ccBin = resolveExecutable("cc");
-  const hostCc = hostId ? (commandVersion(clangBin) ? clangBin : commandVersion(ccBin) ? ccBin : undefined) : undefined;
-  if (hostId && hostCc) {
-    const ccVersion = commandVersion(hostCc) || hostCc;
-    const cacheKey = createHash("sha256").update(`${hostCc}:${ccVersion}:${sourceSha}`).digest("hex").slice(0, 16);
-    const cacheDir = join(root, ".native-cache", name, cacheKey);
-    mkdirSync(cacheDir, { recursive: true });
-    const fileName = `${name}-${hostId}`;
-    const cachedBin = join(cacheDir, fileName);
-    const outBin = join(binOutDir, fileName);
-    if (!existsSync(cachedBin)) {
-      const flags = COMMON_CFLAGS.filter((f) => f !== "-s");
-      const res = spawnSync(hostCc, [...flags, srcFile, "-o", cachedBin], { cwd: root, encoding: "utf8" });
-      if (res.error || res.status !== 0) {
-        throw new Error(`${hostCc} failed for ${fileName}:\n${res.stderr || res.stdout || ""}`);
-      }
-      const stripBin = resolveExecutable("strip");
-      if (stripBin) spawnSync(stripBin, [cachedBin], { stdio: "ignore" });
-      chmodSync(cachedBin, 0o755);
-    }
-    copyFileSync(cachedBin, outBin);
-    chmodSync(outBin, 0o755);
-    console.log(
-      `${label} ready (${hostCc} host-only, hash ${buildHash}): ${hostId} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`,
-    );
-  } else {
-    console.log(`${label} skipped (no POSIX compiler on ${process.platform}/${process.arch}; using Node fallback, hash ${buildHash})`);
+function copyWithExecBit(src, dst, isExe) {
+  copyFileSync(src, dst);
+  if (!isExe && process.platform !== "win32") {
+    chmodSync(dst, 0o755);
   }
 }
 
-for (const binary of NATIVE_BINARIES) {
-  buildBinary(binary);
+if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
+  const compilerTag = prismForge
+    ? `forge:${prismForge.version}+portable:${cargoPortableVersion}`
+    : `cargo:${rustcVersion || "rustc"}+portable:${cargoPortableVersion}`;
+  const cacheKey = createHash("sha256")
+    .update(`${compilerTag}:${sourceSha}:buildstd=${useBuildStd}`)
+    .digest("hex")
+    .slice(0, 16);
+  const cacheDir = join(root, ".native-cache", "pi-fabric-native", cacheKey);
+  mkdirSync(cacheDir, { recursive: true });
+
+  const built = [];
+  for (const target of ALL_TARGETS) {
+    const fileName = `pi-fabric-native-${target.id}${target.ext}`;
+    const cachedBin = join(cacheDir, fileName);
+    const outBin = join(binOutDir, fileName);
+
+    if (!existsSync(cachedBin)) {
+      const targetArtifact = join(cargoTargetDir, target.triple, "release", `pi-fabric-native${target.ext}`);
+      let compiled = false;
+
+      // Prefer Prism Forge + cargo-portable cross-SDK env when supported for this target.
+      if (prismForge && target.forgeSupported && !useBuildStd) {
+        const portableEnv = cargoPortableEnv(cargoBin, target.triple);
+        if (portableEnv) {
+          const forgeEnv = {
+            ...portableEnv,
+            CARGO_TARGET_DIR: cargoTargetDir,
+            ...(target.experimentalWindows ? { FORGE_EXPERIMENTAL_WINDOWS: "1" } : {}),
+          };
+          const forgeRes = spawnSync(
+            prismForge.bin,
+            ["build", "--release", "--target", target.triple],
+            { cwd: nativeDir, env: forgeEnv, encoding: "utf8" },
+          );
+          if (!forgeRes.error && forgeRes.status === 0 && existsSync(targetArtifact)) {
+            compiled = true;
+          }
+        }
+      }
+
+      if (!compiled) {
+        const args = ["portable", "build", "--release", "--target", target.triple, ...buildStdFlags];
+        const env = { ...process.env, CARGO_TARGET_DIR: cargoTargetDir };
+        if (target.rustflags) {
+          env.RUSTFLAGS = env.RUSTFLAGS ? `${env.RUSTFLAGS} ${target.rustflags}` : target.rustflags;
+        }
+        const res = spawnSync(cargoBin, args, {
+          cwd: nativeDir,
+          env,
+          encoding: "utf8",
+        });
+        if (res.error || res.status !== 0 || !existsSync(targetArtifact)) {
+          throw new Error(
+            `cargo portable build failed for ${fileName} (${res.status ?? res.error?.message}):\n${res.stderr || res.stdout || ""}`,
+          );
+        }
+      }
+
+      if (runAudit) {
+        const auditRes = spawnSync(cargoBin, ["portable", "audit", targetArtifact, "--target", target.triple], {
+          cwd: nativeDir,
+          encoding: "utf8",
+        });
+        if (auditRes.error || auditRes.status !== 0) {
+          throw new Error(
+            `cargo portable audit failed for ${fileName}:\n${auditRes.stderr || auditRes.stdout || ""}`,
+          );
+        }
+      }
+
+      copyWithExecBit(targetArtifact, cachedBin, Boolean(target.ext));
+    }
+
+    copyWithExecBit(cachedBin, outBin, Boolean(target.ext));
+    built.push(`${target.id} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`);
+  }
+
+  console.log(
+    `native binary ready (${prismForge ? `${prismForge.version} + ` : ""}${cargoPortableVersion}, hash ${buildHash}): ${built.join(", ")}`,
+  );
+} else if (requireAll) {
+  throw new Error(
+    "`cargo-portable` is required to cross-compile all 6 native targets (--require-all-targets)",
+  );
+} else {
+  const host = hostTarget();
+  const builder = prismForge
+    ? { bin: prismForge.bin, label: prismForge.version, envExtra: process.platform === "win32" ? { FORGE_EXPERIMENTAL_WINDOWS: "1" } : {} }
+    : cargoBin
+      ? { bin: cargoBin, label: rustcVersion || "cargo", envExtra: {} }
+      : undefined;
+
+  if (host && builder) {
+    const cacheKey = createHash("sha256")
+      .update(`${builder.label}:${sourceSha}:host=${host.id}:buildstd=${useBuildStd}`)
+      .digest("hex")
+      .slice(0, 16);
+    const cacheDir = join(root, ".native-cache", "pi-fabric-native", cacheKey);
+    mkdirSync(cacheDir, { recursive: true });
+
+    const fileName = `pi-fabric-native-${host.id}${host.ext}`;
+    const cachedBin = join(cacheDir, fileName);
+    const outBin = join(binOutDir, fileName);
+
+    if (!existsSync(cachedBin)) {
+      const args = ["build", "--release", ...buildStdFlags];
+      const res = spawnSync(builder.bin, args, {
+        cwd: nativeDir,
+        env: { ...process.env, ...builder.envExtra, CARGO_TARGET_DIR: cargoTargetDir },
+        encoding: "utf8",
+      });
+      const artifact = join(cargoTargetDir, "release", `pi-fabric-native${host.ext}`);
+      if (res.error || res.status !== 0 || !existsSync(artifact)) {
+        throw new Error(
+          `${builder.bin} build failed for ${fileName} (${res.status ?? res.error?.message}):\n${res.stderr || res.stdout || ""}`,
+        );
+      }
+      copyWithExecBit(artifact, cachedBin, Boolean(host.ext));
+    }
+
+    copyWithExecBit(cachedBin, outBin, Boolean(host.ext));
+    console.log(
+      `native binary ready (${builder.label} host-only, hash ${buildHash}): ${host.id} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`,
+    );
+  } else {
+    console.log(
+      `native binary skipped (no forge/cargo toolchain on ${process.platform}/${process.arch}; using Node fallback, hash ${buildHash})`,
+    );
+  }
 }

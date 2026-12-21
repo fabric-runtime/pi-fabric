@@ -136,9 +136,10 @@ function readProcMemory(pid) {
 }
 
 function resolveNativeBinary() {
-  const osTag = process.platform === "darwin" ? "darwin" : "linux";
+  const osTag = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "win32" : "linux";
   const archTag = process.arch === "arm64" ? "arm64" : "x64";
-  const binPath = path.join(repoRoot, "dist", "bin", `pi-fabric-tty-${osTag}-${archTag}`);
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const binPath = path.join(repoRoot, "dist", "bin", `pi-fabric-native-${osTag}-${archTag}${ext}`);
   if (!fs.existsSync(binPath)) {
     throw new Error(`Missing native proxy binary: ${binPath} (run 'bun run build' first)`);
   }
