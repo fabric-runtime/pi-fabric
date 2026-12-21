@@ -99,6 +99,7 @@ const createManager = (
     workerPath,
     runRoot,
     fullCodeMode: false,
+    ...noDockerMounts,
     ...options,
   });
   managers.push(manager);
@@ -288,7 +289,7 @@ describe("one-shot agent cwd", () => {
       expect(git(parent, "worktree", "list", "--porcelain")).toBe(parentWorktreesBefore);
       expect(worktreeBranches(target)).toContain(result.branch!);
     } finally {
-      if (result) await manager.cleanup(result.id, true, noDockerMounts);
+      if (result) await manager.cleanup(result.id, true);
     }
   });
 
@@ -308,7 +309,7 @@ describe("one-shot agent cwd", () => {
       expect(result.worktree).toBeDefined();
       expect(result.cwd).toBe(fs.realpathSync(result.worktree!));
     } finally {
-      if (result) await manager.cleanup(result.id, true, noDockerMounts);
+      if (result) await manager.cleanup(result.id, true);
     }
   });
 
