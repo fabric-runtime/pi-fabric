@@ -11,8 +11,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        os: [instabox-large, windows-latest]
+    # Forks and pull requests from them use GitHub's runner, never the owner's
+    # Instabox workspace.
+    runs-on: ${{ matrix.os == 'instabox-large' && (github.repository != 'fabric-runtime/pi-fabric' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || matrix.os }}
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v7

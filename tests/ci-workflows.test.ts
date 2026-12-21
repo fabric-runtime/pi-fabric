@@ -19,7 +19,7 @@ describe("CI Node runtime prerequisites", () => {
   it("runs Python diagnostics with an explicit modern interpreter on both platforms", () => {
     const workflow = parse(fs.readFileSync(new URL(".github/workflows/test.yml", root), "utf8"));
     const { steps, strategy } = workflow.jobs.check;
-    expect(strategy.matrix.os).toEqual(["ubuntu-latest", "windows-latest"]);
+    expect(strategy.matrix.os).toEqual(["instabox-large", "windows-latest"]);
     const setup = steps.findIndex((step: Step) => step.uses?.startsWith("actions/setup-python@"));
     const diagnostics = steps.findIndex((step: Step) => step.run?.startsWith("bunx vitest run ") && step.run.split(/\s+/).includes("tests/kernel-errors.test.ts"));
     expect(setup).toBeGreaterThanOrEqual(0);

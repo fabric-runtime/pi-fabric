@@ -15,6 +15,9 @@ name: Publish
 #
 # Bun installs and packs exactly as `bun publish` does; npm uploads the
 # tarballs because only the npm CLI speaks trusted publishing.
+#
+# The build job cross-compiles and packs on Instabox. The publish job stays on a
+# GitHub-hosted runner, which npm requires for OIDC, and alone may mint the token.
 
 on:
   push:
@@ -29,16 +32,18 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: publish
   cancel-in-progress: false
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  build:
+    if: github.repository == 'fabric-runtime/pi-fabric'
+    runs-on: instabox-large
     timeout-minutes: 45
+    outputs:
+      mode: ${{ steps.release.outputs.mode }}
     steps:
       - uses: actions/checkout@v5
 
@@ -47,23 +52,6 @@ jobs:
           node-version-file: package.json
 
       - uses: oven-sh/setup-bun@v2
-
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
-
-      - uses: messense/setup-cargo-portable@main
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
-          prepare: "true"
-
-      - name: Install Prism Forge (zero-LLVM Rust backend)
-        run: |
-          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
-            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
-          else
-            echo "::warning::Prism Forge install skipped; using cargo-portable directly"
-          fi
 
       - name: Find versions npm does not have
         id: release
@@ -93,6 +81,26 @@ jobs:
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
+      - uses: dtolnay/rust-toolchain@1.100.1
+        if: steps.release.outputs.mode != 'skip'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+
+      - uses: messense/setup-cargo-portable@main
+        if: steps.release.outputs.mode != 'skip'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+          prepare: "true"
+
+      - name: Install Prism Forge (zero-LLVM Rust backend)
+        if: steps.release.outputs.mode != 'skip'
+        run: |
+          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
+            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Prism Forge install skipped; using cargo-portable directly"
+          fi
+
       - name: Install dependencies
         if: steps.release.outputs.mode != 'skip'
         run: bun install --frozen-lockfile
@@ -109,10 +117,37 @@ jobs:
           bun run --if-present prepublishOnly
           bun pm pack --destination "$RUNNER_TEMP/pack"
 
-      - name: Publish
+      - name: Upload tarballs
         if: steps.release.outputs.mode != 'skip'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-fabric-pack
+          path: ${{ runner.temp }}/pack/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.mode != 'skip' && github.repository == 'fabric-runtime/pi-fabric'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pi-fabric-pack
+          path: ${{ runner.temp }}/pack
+
+      - name: Publish
         env:
-          MODE: ${{ steps.release.outputs.mode }}
+          MODE: ${{ needs.build.outputs.mode }}
         run: |
           # Trusted publishing needs npm 11.5.1 or newer.
           npm install --global npm@latest

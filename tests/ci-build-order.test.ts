@@ -35,6 +35,6 @@ describe("CI build prerequisites", () => {
 
   it("lets both platforms finish when one fails", () => {
     expect(workflow.jobs.check.strategy["fail-fast"]).toBe(false);
-    expect(workflow.jobs.check.strategy.matrix.os).toEqual(["ubuntu-latest", "windows-latest"]);
+    expect(workflow.jobs.check.strategy.matrix.os).toEqual(["instabox-large", "windows-latest"]);
   });
 });
