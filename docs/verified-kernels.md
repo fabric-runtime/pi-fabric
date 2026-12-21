@@ -430,7 +430,7 @@ unverified host observations or adapters into proven facts.
 
 ## Native PFX2 exec limits
 
-The separate `native-proof` crate pins the Rust SDK at gdp-wired v0.72.2.
+The separate `native-proof` crate pins the Rust SDK at gdp-wired v0.73.0.
 Its stateless rule proves the exact accepted ranges for the frame length
 (16–65,536 bytes), argument count (1–256), and each environment list
 (0–64). The proof runner requires checked verdicts without assumptions and
@@ -457,7 +457,7 @@ On macOS the library suffix is `.dylib`.
 
 ```sh
 cargo fetch --locked --manifest-path native-proof/Cargo.toml
-sdk=$(echo "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/gdp-wired-*/225622a)
+sdk=$(echo "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/gdp-wired-*/bd565a5)
 cargo build --locked --release --manifest-path "$sdk/rust/Cargo.toml" -p gdp-wired-ffi
 bun scripts/benchmark-native-proofs.mjs "$sdk" "$sdk/rust/target/release/libgdp_wired_ffi.so"
 ```
