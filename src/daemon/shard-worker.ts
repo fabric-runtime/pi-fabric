@@ -1,4 +1,5 @@
 import { DaemonShard } from "./shard.js";
+import type { AgentChildQuestionRequest } from "../agents/types.js";
 import type {
   DaemonAnswerApprovalParams,
   DaemonBashExecParams,
@@ -80,6 +81,7 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
     },
   });
 
+  const childQuestions = new Map<string, AbortController>();
   const dispatch = async (method: string, params: unknown): Promise<unknown> => {
     switch (method) {
       case "status":
@@ -160,7 +162,36 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       case "conversation.syncUiState":
         await shard.syncUiClientState(params as DaemonSyncUiClientStateParams);
         return { ok: true };
+      case "conversation.childQuestion": {
+        const p = params as {
+          questionId: string;
+          conversationId: string;
+          request: Omit<AgentChildQuestionRequest, "signal" | "onDecision">;
+          questionRenderers?: boolean;
+        };
+        const controller = new AbortController();
+        childQuestions.set(p.questionId, controller);
+        try {
+          const response = await shard.routeChildQuestion(
+            p.conversationId,
+            {
+              ...p.request,
+              signal: controller.signal,
+              onDecision: (decisionId) =>
+                send({ type: "event", event: { kind: "child_question_decision", questionId: p.questionId, decisionId } }),
+            },
+            { questionRenderers: p.questionRenderers === true },
+          );
+          return response ?? null;
+        } finally {
+          childQuestions.delete(p.questionId);
+        }
+      }
+      case "conversation.childQuestionCancel":
+        childQuestions.get((params as { questionId: string }).questionId)?.abort();
+        return { ok: true };
       case "close":
+        for (const controller of childQuestions.values()) controller.abort();
         await shard.close();
         setImmediate(() => process.exit(0));
         return { ok: true };

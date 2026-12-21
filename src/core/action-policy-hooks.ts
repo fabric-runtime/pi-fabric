@@ -1,4 +1,8 @@
 import type { ResolvedFabricAction } from "./action-registry.js";
+import { ACTION_POLICY_HOOK_NAME_PATTERN } from "./question-renderers.js";
+
+// Keep both extension registries in one shared startup chunk.
+export { FabricQuestionRenderers, registerQuestionRendererFromEvent } from "./question-renderers.js";
 
 // Extension policy hooks at the fabric_exec approve stage (issue #312).
 //
@@ -53,8 +57,7 @@ export interface FabricActionPolicyVerdict {
 export const DEFAULT_ACTION_POLICY_HOOK_TIMEOUT_MS = 5_000;
 const MAX_REASON_CHARS = 500;
 
-// Same alphabet as a decisions `source`, so a name is safe in an error message.
-export const ACTION_POLICY_HOOK_NAME_PATTERN = /^[A-Za-z0-9@][A-Za-z0-9@._/-]{0,63}$/;
+export { ACTION_POLICY_HOOK_NAME_PATTERN };
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
