@@ -13,6 +13,10 @@ against `src/`, so green tests alone are not enough: without a build the
 change is invisible in the TUI and unpublished. Rebuild so the user can
 verify immediately.
 
+Local builds on macOS and Linux x86-64 require Prism Forge and fail fast
+without it. `PI_FABRIC_RUST_BUILDER=cargo` opts out and `CI=true` makes Forge
+optional; the policy lives in `scripts/rust-builder.mjs`.
+
 ## Startup: budget the transitive graph, not just the entrypoint
 
 A warm jiti filesystem cache avoids transpilation, **not V8 compilation** in a

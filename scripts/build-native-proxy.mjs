@@ -9,8 +9,12 @@
  *      `cargo-portable` (combining with Forge `forge` / `rforge` when available
  *      for faster, smaller zero-LLVM builds, and `cargo portable build` for
  *      targets requiring cross-SDK stubs such as Windows ARM64 MSVC).
- *   2. Local dev host-only fallback:
+ *   2. Host-only builds when `cargo-portable` is absent:
  *      `forge build --release` (preferred) or `cargo build --release`.
+ *
+ * Local builds on macOS and Linux x86-64 require Forge and compile the host
+ * target with FORGE_NO_LLVM_FALLBACK=1. PI_FABRIC_RUST_BUILDER=cargo opts out;
+ * CI=true keeps Forge optional. See scripts/rust-builder.mjs.
  *
  * Uses content-addressed caching under `.native-cache/pi-fabric-native/` so
  * incremental `bun run build` invocations take milliseconds.
@@ -29,9 +33,11 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { forgeBinDir, missingForgeMessage, rustBuilderPolicy } from "./rust-builder.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const nativeDir = join(root, "native");
@@ -43,6 +49,17 @@ const { values: options } = parseArgs({
     audit: { type: "boolean", default: false },
   },
 });
+
+// Settle the builder before writing anything, so a missing Forge fails fast.
+const builderPolicy = rustBuilderPolicy({ env: process.env, platform: process.platform, arch: process.arch });
+const prismForge = builderPolicy === "cargo" ? undefined : resolvePrismForge();
+const forgeRequired = builderPolicy === "forge-required";
+if (forgeRequired && !prismForge) {
+  console.error(missingForgeMessage({ platform: process.platform, arch: process.arch }));
+  process.exit(1);
+}
+const strictForgeEnv = forgeRequired ? { FORGE_NO_LLVM_FALLBACK: "1" } : {};
+const strictTag = forgeRequired ? ":no-llvm-fallback" : "";
 
 const outdir = resolve(root, options.outdir);
 const binOutDir = join(outdir, "bin");
@@ -58,10 +75,9 @@ const ALL_TARGETS = [
   { id: "win32-arm64", triple: "aarch64-pc-windows-gnullvm", ext: ".exe", forgeSupported: false, rustflags: "-C target-feature=+crt-static" },
 ];
 
-function resolveExecutable(name) {
-  const pathEnv = process.env.PATH || "";
+function resolveExecutable(name, dirs = (process.env.PATH || "").split(delimiter)) {
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
-  for (const dir of pathEnv.split(delimiter)) {
+  for (const dir of dirs) {
     if (!dir) continue;
     for (const ext of exts) {
       const candidate = join(dir, `${name}${ext}`);
@@ -97,10 +113,18 @@ function hostTarget() {
   return ALL_TARGETS.find((t) => t.id === `${osTag}-${archTag}`);
 }
 
-/** Verify that a `forge` binary on PATH is Prism Forge (Rust backend), not Foundry's `forge`. */
+/**
+ * Find Prism Forge on PATH, then in its install directory, which non-interactive
+ * shells often leave off PATH. The version flag rules out Foundry's `forge`.
+ */
 function resolvePrismForge() {
-  for (const name of ["rforge", "forge"]) {
-    const bin = resolveExecutable(name);
+  const names = ["rforge", "forge"];
+  const installDir = [forgeBinDir({ env: process.env, home: homedir() })];
+  const candidates = [
+    ...names.map((name) => resolveExecutable(name)),
+    ...names.map((name) => resolveExecutable(name, installDir)),
+  ];
+  for (const bin of candidates) {
     if (!bin) continue;
     const res = spawnSync(bin, ["--forge-version"], { encoding: "utf8" });
     if (!res.error && res.status === 0 && /forge/i.test(res.stdout || res.stderr || "")) {
@@ -231,7 +255,6 @@ if (!existsSync(join(nativeDir, "Cargo.toml"))) {
 }
 
 const sourceSha = hashNativeSources();
-const prismForge = resolvePrismForge();
 const cargoBin = resolveExecutable("cargo");
 const cargoPortableBin = resolveExecutable("cargo-portable");
 const cargoPortableVersion =
@@ -256,7 +279,7 @@ function copyWithExecBit(src, dst, isExe) {
 
 if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
   const compilerTag = prismForge
-    ? `forge:${prismForge.version}+portable:${cargoPortableVersion}`
+    ? `forge:${prismForge.version}${strictTag}+portable:${cargoPortableVersion}`
     : `cargo:${rustcVersion || "rustc"}+portable:${cargoPortableVersion}`;
   const cacheKey = createHash("sha256")
     .update(`${compilerTag}:${sourceSha}:buildstd=${useBuildStd}`)
@@ -265,6 +288,7 @@ if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
   const cacheDir = join(root, ".native-cache", "pi-fabric-native", cacheKey);
   mkdirSync(cacheDir, { recursive: true });
 
+  const hostId = hostTarget()?.id;
   const built = [];
   for (const target of ALL_TARGETS) {
     const fileName = `pi-fabric-native-${target.id}${target.ext}`;
@@ -281,6 +305,7 @@ if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
         if (portableEnv) {
           const forgeEnv = {
             ...portableEnv,
+            ...strictForgeEnv,
             CARGO_TARGET_DIR: cargoTargetDir,
             ...(target.experimentalWindows ? { FORGE_EXPERIMENTAL_WINDOWS: "1" } : {}),
           };
@@ -291,7 +316,13 @@ if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
           );
           if (!forgeRes.error && forgeRes.status === 0 && existsSync(targetArtifact)) {
             compiled = true;
+          } else if (forgeRequired) {
+            const reason = `${forgeRes.status ?? forgeRes.error?.message}):\n${forgeRes.stderr || forgeRes.stdout || ""}`;
+            if (target.id === hostId) throw new Error(`forge build failed for ${fileName} (${reason}`);
+            console.warn(`forge build failed for ${fileName}; using cargo-portable (${reason}`);
           }
+        } else if (forgeRequired && target.id === hostId) {
+          throw new Error(`\`cargo portable env --target ${target.triple}\` failed, so forge cannot build ${fileName}`);
         }
       }
 
@@ -342,7 +373,11 @@ if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
 } else {
   const host = hostTarget();
   const builder = prismForge
-    ? { bin: prismForge.bin, label: prismForge.version, envExtra: process.platform === "win32" ? { FORGE_EXPERIMENTAL_WINDOWS: "1" } : {} }
+    ? {
+        bin: prismForge.bin,
+        label: `${prismForge.version}${strictTag}`,
+        envExtra: { ...strictForgeEnv, ...(process.platform === "win32" ? { FORGE_EXPERIMENTAL_WINDOWS: "1" } : {}) },
+      }
     : cargoBin
       ? { bin: cargoBin, label: rustcVersion || "cargo", envExtra: {} }
       : undefined;
