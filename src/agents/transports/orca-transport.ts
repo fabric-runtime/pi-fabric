@@ -13,6 +13,12 @@ const ORCA_TIMEOUT_MS = 15_000;
 /** Codes the Orca CLI reports for a terminal that no longer exists. */
 const MISSING_TERMINAL_CODES = new Set(["terminal_handle_stale", "terminal_gone", "terminal_not_found"]);
 
+/**
+ * Variables that carry the run's budget, scope and paths to its children. An
+ * Orca terminal starts from the Orca server's environment, not this process's.
+ */
+const INHERITED_VARIABLE = /^PI_(?:FABRIC|CODING_AGENT)_[A-Z0-9_]+$/;
+
 interface OrcaResponse {
   ok?: boolean;
   result?: { terminal?: { handle?: unknown; connected?: unknown } };
@@ -73,6 +79,8 @@ export class OrcaTransport implements AgentTransportAdapter {
       await fs.writeFile(script, [
         `rm -rf -- ${shellQuote(directory)}`,
         `cd -- ${shellQuote(request.cwd)} || exit 1`,
+        ...Object.entries(this.environment).flatMap(([name, value]) =>
+          value !== undefined && INHERITED_VARIABLE.test(name) ? [`export ${name}=${shellQuote(value)}`] : []),
         `exec ${await launchCommand(request)}`,
         "",
       ].join("\n"), { mode: 0o600 });

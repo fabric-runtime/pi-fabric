@@ -77,10 +77,10 @@ describe.skipIf(process.platform === "win32")("Orca transport lifecycle", () => 
     fs.mkdirSync(cwd);
     const output = path.join(temporary(), "out.json");
     const workerPath = path.join(temporary(), "worker.mjs");
-    fs.writeFileSync(workerPath, `import fs from "node:fs"; fs.writeFileSync(process.argv[2], JSON.stringify({ argv: process.argv.slice(3), cwd: process.cwd() }));`);
+    fs.writeFileSync(workerPath, `import fs from "node:fs"; fs.writeFileSync(process.argv[2], JSON.stringify({ argv: process.argv.slice(3), cwd: process.cwd(), budget: process.env.PI_FABRIC_BUDGET_FILE, other: process.env.UNRELATED ?? null }));`);
     const workerArguments = [output, "--task", "quotes ' \" $(); &\nnew line", "x".repeat(8_192)];
     orca.set(terminal({ handle: "term_child" }));
-    const handle = await new OrcaTransport(orca.environment).launch({ id: "id", name: "Review $(touch bad)", cwd, workerPath, workerArguments });
+    const handle = await new OrcaTransport({ ...orca.environment, PI_FABRIC_BUDGET_FILE: "/ledger '$(x)'.json", UNRELATED: "no" }).launch({ id: "id", name: "Review $(touch bad)", cwd, workerPath, workerArguments });
     expect(handle).toMatchObject({ kind: "orca", sessionId: "term_child", attachCommand: `'${orca.command}' terminal switch --terminal term_child` });
     const [create] = orca.calls();
     expect(create!.cwd).toBe(fs.realpathSync(cwd));
@@ -90,7 +90,9 @@ describe.skipIf(process.platform === "win32")("Orca transport lifecycle", () => 
     const directory = path.dirname(/^exec sh '(.+)'$/.exec(typed)![1]!);
     expect(fs.statSync(directory).mode & 0o777).toBe(0o700);
     execFileSync("sh", ["-c", typed], { cwd: os.tmpdir() });
-    expect(JSON.parse(fs.readFileSync(output, "utf8"))).toEqual({ argv: workerArguments.slice(1), cwd: fs.realpathSync(cwd) });
+    expect(JSON.parse(fs.readFileSync(output, "utf8"))).toEqual({
+      argv: workerArguments.slice(1), cwd: fs.realpathSync(cwd), budget: "/ledger '$(x)'.json", other: null,
+    });
     expect(fs.existsSync(directory)).toBe(false);
   });
 

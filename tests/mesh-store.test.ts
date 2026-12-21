@@ -1094,6 +1094,20 @@ describe("MeshStore read seek", () => {
       expect(target.read({ topic: "topic-a" })).toHaveLength(2);
     });
 
+    it("flushes a retained event before confirming a retried copy", async () => {
+      const target = createStore({ durability: "fsync" });
+      const event = await createStore().publish({ topic: "topic-a", from: identity });
+      let fail = true;
+      const trace = traceDurableIo((file) => {
+        if (fail && file.endsWith("events.jsonl")) { fail = false; throw new Error("flush failed"); }
+      });
+      await expect(target.copyEvent(event)).rejects.toThrow("flush failed");
+      trace.length = 0;
+      expect((await target.copyEvent(event)).id).toBe(event.id);
+      expect(trace.some((io) => io.op === "fsync" && io.path.endsWith("events.jsonl"))).toBe(true);
+      expect(target.read({ topic: "topic-a" })).toHaveLength(1);
+    });
+
     it("rejects events without an id or a valid topic", async () => {
       const target = createStore();
       const event = await createStore().publish({ topic: "topic-a", from: identity });

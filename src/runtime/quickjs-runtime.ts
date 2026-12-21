@@ -60,8 +60,9 @@ let bundledModule: Promise<WebAssembly.Module | undefined> | undefined;
 const loadBundledVariant = async (): Promise<{ module: QuickJsModule; compiled: WebAssembly.Module | undefined }> => {
   const original = WebAssembly.instantiate;
   const seen: WebAssembly.Module[] = [];
-  const observe = (async (source: BufferSource, imports?: WebAssembly.Imports) => {
-    const result = await original(source, imports) as WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance;
+  // Other callers may arrive meanwhile, so pass every argument through.
+  const observe = (async (...args: Parameters<typeof WebAssembly.instantiate>) => {
+    const result = await original(...args) as WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance;
     if ("module" in result) seen.push(result.module);
     return result;
   }) as typeof WebAssembly.instantiate;

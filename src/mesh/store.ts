@@ -480,7 +480,11 @@ export class MeshStore {
     try {
       return await this.#withLock(() => {
         try { this.#releaseDueLocked(Date.now()); } catch { /* schedule mutations report it */ }
-        return this.#retainedEvent(input.id) ?? this.#appendLocked(input, () => { writeStarted = true; });
+        const retained = this.#retainedEvent(input.id);
+        if (!retained) return this.#appendLocked(input, () => { writeStarted = true; });
+        // The attempt that wrote it may have failed to flush it.
+        this.#appendEventLine("");
+        return retained;
       });
     } catch (error) {
       if (writeStarted) throw new MeshAppendUnconfirmedError(error);
