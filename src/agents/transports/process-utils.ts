@@ -137,6 +137,26 @@ const missingRuntimeError = (execPath: string, requireNode: boolean, requireBun 
 };
 
 // Transports launch the worker (a .js module) as `<runtime> worker.js args`.
+export function runtimeLoaderDiagnostic(stderr: string | undefined): string | undefined {
+  if (!stderr || !/^(?:dyld(?:\[\d+\])?: (?:Library not loaded|Symbol not found)|[^\n]*error while loading shared libraries:)/i.test(stderr)) return undefined;
+  return stderr.slice(0, 512).replace(/[\x00-\x1f\x7f]/g, " ");
+}
+
+// Preserve the running Node's argv while its keg is current. After a Homebrew
+// upgrade follow the same formula's opt link, never the project PATH.
+export function stableNodePath(execPath: string): string {
+  const keg = /^(\/.*)\/Cellar\/(node(?:@\d+)?)\/[^/]+\/bin\/node$/.exec(execPath);
+  if (!keg) return execPath;
+  const candidate = `${keg[1]}/opt/${keg[2]}/bin/node`;
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    if (fs.statSync(candidate).isFile() && fs.realpathSync.native(candidate) !== execPath) return candidate;
+  } catch {
+    // Missing or inaccessible opt link: preserve the original runtime.
+  }
+  return execPath;
+}
+
 // Under the new Bun-compiled pi binary, process.execPath is the pi executable,
 // not node/bun, so it cannot run an arbitrary script. Resolve a real runtime
 // before spawning: reuse process.execPath when it IS node/bun, else fall back
@@ -146,7 +166,7 @@ const resolveScriptRuntimeUncached = async (options: ScriptRuntimeOptions = {}):
   const env = options.env ?? process.env;
   const requireNode = options.requireNode === true;
   const requireBun = options.requireBun === true;
-  if (isGenericRuntime(execPath, requireNode, requireBun)) return execPath;
+  if (isGenericRuntime(execPath, requireNode, requireBun)) return stableNodePath(execPath);
   const override = runtimeOverride(env);
   if (override) return override;
   for (const candidate of requireNode ? ["node"] : requireBun ? ["bun"] : ["node", "bun"]) {
@@ -166,6 +186,8 @@ export const resolveScriptRuntime = async (options?: ScriptRuntimeOptions): Prom
   ) {
     return resolveScriptRuntimeUncached(options);
   }
+  // Only cache fallback discovery. A long-lived Node can outlive a keg relink.
+  if (isGenericRuntime(process.execPath, false)) return stableNodePath(process.execPath);
   if (cachedDefaultRuntime) return cachedDefaultRuntime;
   cachedDefaultRuntime = await resolveScriptRuntimeUncached();
   return cachedDefaultRuntime;
@@ -180,7 +202,7 @@ export const resolveScriptRuntimeSync = (options: ScriptRuntimeOptions = {}): st
   const env = options.env ?? process.env;
   const requireNode = options.requireNode === true;
   const requireBun = options.requireBun === true;
-  if (isGenericRuntime(execPath, requireNode, requireBun)) return execPath;
+  if (isGenericRuntime(execPath, requireNode, requireBun)) return stableNodePath(execPath);
   const override = runtimeOverride(env);
   if (override) return override;
   throw missingRuntimeError(execPath, requireNode, requireBun);

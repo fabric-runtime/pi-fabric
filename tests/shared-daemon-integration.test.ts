@@ -98,7 +98,7 @@ describe("Shared daemon eligibility matrix", () => {
 });
 
 describe("AgentManager integration with shared daemon hosted runner", () => {
-  async function setupManager({ injectClient }: { injectClient: boolean }) {
+  async function setupManager({ injectClient, forkShard = false }: { injectClient: boolean; forkShard?: boolean }) {
     const root = makeTempDir("pf-mgr-");
     const agentDir = path.join(root, "agent");
     const runtimeDir = path.join(root, "run");
@@ -145,21 +145,23 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
       buildHash: "mgrtest01",
       maxShards: 2,
       idleExitMs: 0,
-      inProcessShards: true,
-      models,
-      listModels: () => [
-        {
-          provider: "offline",
-          id: "test",
-          name: "Offline Test",
-          key: "offline/test",
-          reasoning: true,
-          contextWindow: 128_000,
-          maxTokens: 4_096,
-          input: ["text"],
-        },
-      ],
-      defaultModel: () => ({ provider: "offline", modelId: "test" }),
+      ...(forkShard ? { shardSoftLimit: 1 } : {
+        inProcessShards: true,
+        models,
+        listModels: () => [
+          {
+            provider: "offline",
+            id: "test",
+            name: "Offline Test",
+            key: "offline/test",
+            reasoning: true,
+            contextWindow: 128_000,
+            maxTokens: 4_096,
+            input: ["text"],
+          },
+        ],
+        defaultModel: () => ({ provider: "offline", modelId: "test" }),
+      }),
     });
     cleanups.push(() => server.close());
 
@@ -387,6 +389,30 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
     expect(customRun.transport).toBe("process");
     const afterCount = (await client!.listConversations({ kind: "agent" })).conversations.length;
     expect(afterCount).toBe(beforeCount);
+  });
+
+  it.skipIf(process.platform === "win32")("reports a shard loader failure as non-retryable before submission", async () => {
+    const { manager, client } = await setupManager({ injectClient: true, forkShard: true });
+    const root = makeTempDir("pf-keg-");
+    await client.createConversation({ cwd: root });
+    const executable = path.join(root, "opt/node/bin/node");
+    fs.mkdirSync(path.dirname(executable), { recursive: true });
+    fs.writeFileSync(executable, "#!/bin/sh\necho 'dyld[123]: Library not loaded: libmissing.dylib' >&2\nexit 1\n", { mode: 0o755 });
+    const original = process.execPath;
+    try {
+      const stale = path.join(root, "Cellar/node/22.0.0/bin/node");
+      fs.mkdirSync(path.dirname(stale), { recursive: true });
+      fs.writeFileSync(stale, "#!/bin/sh\necho stale >&2\nexit 1\n", { mode: 0o755 });
+      process.execPath = stale;
+      const result = await manager.run({ task: "never submitted", runner: "pi-durable", model: "offline/test" });
+      expect(result.error).toContain("libmissing.dylib");
+      expect(result.retryable).toBe(false);
+      expect(result.error).toContain("worker daemon");
+      expect(result.error).not.toContain("pi-fabric daemon stop");
+      expect(result.error).not.toMatch(/[\r\n]/);
+    } finally {
+      process.execPath = original;
+    }
   });
 
   it("shares one retry when concurrent callers observe a failed daemon connection", async () => {

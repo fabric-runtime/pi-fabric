@@ -650,6 +650,20 @@ describe("AgentManager", () => {
     expect(Number(fs.readFileSync(path.join(manager.runDirectory(result.id)!, "startup-attempts"), "utf8"))).toBeGreaterThan(1);
   }, 30_000);
 
+  it("does not retry a process that exits with a runtime loader error", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-manager-"));
+    roots.push(root);
+    const manager = new AgentManager(process.cwd(), DEFAULT_FABRIC_CONFIG.agents, {
+      workerPath: path.resolve("tests/fixtures/fake-worker-transport-death.mjs"),
+      runRoot: root,
+    });
+    managers.push(manager);
+    const result = await manager.run({ task: "Loader failure", transport: "process" });
+    expect(fs.readFileSync(path.join(manager.runDirectory(result.id)!, "startup-attempts"), "utf8")).toBe("1");
+    expect(result.retryable).toBe(false);
+    expect(result.error).toContain("libmissing.dylib");
+  }, 30_000);
+
   it("retries a child whose transport exits before producing a result", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-manager-"));
     roots.push(root);
