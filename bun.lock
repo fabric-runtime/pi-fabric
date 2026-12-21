@@ -31,13 +31,13 @@
         "@types/cross-spawn": "^6.0.6",
         "@types/node": "^26.1.2",
         "esbuild": "^0.25.12",
-        "gdp-wired": "0.72.1",
+        "gdp-wired": "0.72.2",
         "knip": "^6.29.0",
         "typebox": "1.3.27",
         "vitest": "^4.1.10",
       },
       "optionalDependencies": {
-        "jev-fabric": "0.10.3",
+        "jev-fabric": "0.10.4",
       },
       "peerDependencies": {
         "@earendil-works/chord": ">=1.4.0",
@@ -581,7 +581,7 @@
 
     "gcp-metadata": ["gcp-metadata@8.1.2", "", { "dependencies": { "gaxios": "7.3.0", "google-logging-utils": "1.1.3", "json-bigint": "1.0.0" } }, "sha512-zV/5HKTfCeKWnxG0Dmrw51hEWFGfcF2xiXqcA3+J90WDuP0SvoiSO5ORvcBsifmx/FoIjgQN3oNOGaQ5PhLFkg=="],
 
-    "gdp-wired": ["gdp-wired@0.72.1", "", { "peerDependencies": { "@gdp-ts/core": ">=0.1.0", "typescript": ">=5.0.0" }, "optionalPeers": ["@gdp-ts/core", "typescript"], "bin": { "gdp-wired": "dist/core/cli.js", "gdp-wired-check": "dist/interchange/cli.js", "gdp-wired-polyregular": "dist/research/polyregular/source-cli.js", "gdp-wired-agent-consult": "dist/core/agent-consult/cli.js" } }, "sha512-v5h0Lt1QR6cGwQANoNWZbPAMMmML6NZUEzFFxNYbwQlSQx16T9KZw6KWuFg1kuH6GDJJhrxxiAWciyknpF8y3w=="],
+    "gdp-wired": ["gdp-wired@0.72.2", "", { "peerDependencies": { "@gdp-ts/core": ">=0.1.0", "typescript": ">=5.0.0" }, "optionalPeers": ["@gdp-ts/core", "typescript"], "bin": { "gdp-wired": "dist/core/cli.js", "gdp-wired-check": "dist/interchange/cli.js", "gdp-wired-polyregular": "dist/research/polyregular/source-cli.js", "gdp-wired-agent-consult": "dist/core/agent-consult/cli.js" } }, "sha512-FhJv1CJNQ8AERkeXMtGv+I4l97cHWtu74IYDMdbnGfqapmhdemGGE4U4ZSdT7SJbeRrq7pq+yw8hNERESc4GVw=="],
 
     "get-east-asian-width": ["get-east-asian-width@1.6.0", "", {}, "sha512-QRbvDIbx6YklUe6RxeTeleMR0yv3cYH6PsPZHcnVn7xv7zO1BHN8r0XETu8n6Ye3Q+ahtSarc3WgtNWmehIBfA=="],
 
@@ -639,13 +639,13 @@
 
     "isexe": ["isexe@2.0.0", "", {}, "sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw=="],
 
-    "jev-fabric": ["jev-fabric@0.10.3", "", { "optionalDependencies": { "jev-fabric-darwin": "0.10.3", "jev-fabric-linux-arm64": "0.10.3", "jev-fabric-linux-x64": "0.10.3" }, "bin": { "jev-fabric": "bin/jev-fabric.js" } }, "sha512-maxJA0LxWIwSQPPVIax65KPvKR0z1Kl+LBlGJ5L/vxcWm2ggMDyybvBcYai7WzKOk+WxDoPK7qV50rqtWKRjXA=="],
+    "jev-fabric": ["jev-fabric@0.10.4", "", { "optionalDependencies": { "jev-fabric-darwin": "0.10.4", "jev-fabric-linux-arm64": "0.10.4", "jev-fabric-linux-x64": "0.10.4" }, "bin": { "jev-fabric": "bin/jev-fabric.js" } }, "sha512-jBLKFDCA7GQU4+yPVFaz7AflQwbb6DzsRoH9kMQOUetmDX+yWL1mS37oDmR4nLjq8HijAgVTdWavYNgxOU7sWw=="],
 
-    "jev-fabric-darwin": ["jev-fabric-darwin@0.10.3", "", { "os": "darwin", "cpu": [ "x64", "arm64", ] }, "sha512-vDdjZsDwUzZOmZ629OH+bouQr5DfsZbJtMsF3LUqpvp28kgsFep7tjBzqo1XY5SOv3pSQY9qlJ5qnJx9fbA+qw=="],
+    "jev-fabric-darwin": ["jev-fabric-darwin@0.10.4", "", { "os": "darwin", "cpu": [ "x64", "arm64", ] }, "sha512-ARk84FMx1BYpJN8mA6LJ+kkPynnt0VKs+mjZMs4Pfbv6JP3tGSKBtgoZ0SwCfCFZ15bQNUgmHgXi/CY2rxfS0Q=="],
 
-    "jev-fabric-linux-arm64": ["jev-fabric-linux-arm64@0.10.3", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-yI/306Of7juDmKc+bVWiXyoWYNDCogZ3L5BwpAtMWNgRQ0xvrmzHD8hkNVx3URMYtY2vLUi3AAbckpSAXi9oSA=="],
+    "jev-fabric-linux-arm64": ["jev-fabric-linux-arm64@0.10.4", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-eFctwk4awk8brW25yNgbkVhgcFg2yOdYxmbbDr4sZ2/w4uYjufAPXyq+suXI2WJACZNYod/xZAp92LGW6u9dug=="],
 
-    "jev-fabric-linux-x64": ["jev-fabric-linux-x64@0.10.3", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-jbmjwg+nTpgcvp3sfL/3Bhp7unFRcUXpg8UseelVWQwg+3L68+EikBSt7VOJcExnHxuuaIQMkRkMD9muBvhJMQ=="],
+    "jev-fabric-linux-x64": ["jev-fabric-linux-x64@0.10.4", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-5LzXmFZfCo3qLbFzU2d+QpF9VaxdHAyVjbijYbCzHVrDIbb7poIPqEvxo2KcyCWJnzRVwRezZeNhW7C0Dy5YuQ=="],
 
     "jiti": ["jiti@2.7.0", "", { "bin": { "jiti": "lib/jiti-cli.mjs" } }, "sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ=="],
 
