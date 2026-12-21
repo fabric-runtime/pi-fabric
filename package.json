@@ -1,6 +1,6 @@
 {
   "name": "pi-fabric",
-  "version": "0.152.1",
+  "version": "0.152.2",
   "description": "A programmable tool and agent runtime for Pi",
   "type": "module",
   "main": "./dist/index.js",
@@ -206,7 +206,7 @@
     "source-map-js": "1.2.2"
   },
   "optionalDependencies": {
-    "jev-fabric": "0.10.4"
+    "jev-fabric": "0.11.1"
   },
   "peerDependenciesMeta": {
     "@earendil-works/chord": {

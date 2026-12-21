@@ -37,7 +37,7 @@
         "vitest": "^4.1.10",
       },
       "optionalDependencies": {
-        "jev-fabric": "0.10.4",
+        "jev-fabric": "0.11.1",
       },
       "peerDependencies": {
         "@earendil-works/chord": ">=1.4.0",
@@ -212,6 +212,10 @@
     "@lezer/python": ["@lezer/python@1.1.19", "", { "dependencies": { "@lezer/common": "^1.2.0", "@lezer/highlight": "^1.0.0", "@lezer/lr": "^1.0.0" } }, "sha512-MhQIURHRytsNzP/YXnqpYKW6la6voAH3kyplTOOiCdjyFY6cWWGFVmYVdHIPrElqSDf4iCDktQCockB9FxuhzQ=="],
 
     "@modelcontextprotocol/sdk": ["@modelcontextprotocol/sdk@1.31.0", "", { "dependencies": { "@hono/node-server": "^1.19.9 || ^2.0.5", "ajv": "^8.17.1", "ajv-formats": "^3.0.1", "content-type": "^1.0.5", "cors": "^2.8.5", "cross-spawn": "^7.0.5", "eventsource": "^3.0.2", "eventsource-parser": "^3.0.0", "express": "^5.2.1", "express-rate-limit": "^8.2.1", "hono": "^4.11.4", "jose": "^6.1.3", "json-schema-typed": "^8.0.2", "pkce-challenge": "^5.0.0", "raw-body": "^3.0.0", "zod": "^3.25 || ^4.0", "zod-to-json-schema": "^3.25.1" }, "peerDependencies": { "@cfworker/json-schema": "^4.1.1" }, "optionalPeers": ["@cfworker/json-schema"] }, "sha512-UvTMgnNlnIBO/22ob2RcVGDlcvOslQs8T59+FTGdA0L27a39fdGF/EDETNtDVK4DZGpwomlsYpRdA8UXcVL/pw=="],
+
+    "@monotykamary/jev-fabric-win32-arm64": ["@monotykamary/jev-fabric-win32-arm64@0.11.1", "", { "os": "win32", "cpu": "arm64" }, "sha512-Koa+4Aj1gydjeVAKPvg2P9KecFVZbvEUsPIcPZ5ziBySppE2LsYGhNjP5Pcc6J643fah12MeLHTF6VIrFgMvpw=="],
+
+    "@monotykamary/jev-fabric-win32-x64": ["@monotykamary/jev-fabric-win32-x64@0.11.1", "", { "os": "win32", "cpu": "x64" }, "sha512-pltB6uPmlLuQw20DdOg4oPYU4kj/eoeg/GzABwmKmMwzjTaieUaPPFHFrBNVG2NykUdMkrqLGg1Xdmr5lEuvLA=="],
 
     "@napi-rs/wasm-runtime": ["@napi-rs/wasm-runtime@1.1.6", "", { "dependencies": { "@tybys/wasm-util": "0.10.3" }, "peerDependencies": { "@emnapi/core": "^1.7.1", "@emnapi/runtime": "^1.7.1" } }, "sha512-ZLv/JdUfkvOy9eCnnBaGfiO+XimbjebAeO+MRQqD/B+FR1tnRN0tpKSJHRbE8sFfS6aqsXZ67TQjfwfsxULVbg=="],
 
@@ -639,13 +643,13 @@
 
     "isexe": ["isexe@2.0.0", "", {}, "sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw=="],
 
-    "jev-fabric": ["jev-fabric@0.10.4", "", { "optionalDependencies": { "jev-fabric-darwin": "0.10.4", "jev-fabric-linux-arm64": "0.10.4", "jev-fabric-linux-x64": "0.10.4" }, "bin": { "jev-fabric": "bin/jev-fabric.js" } }, "sha512-jBLKFDCA7GQU4+yPVFaz7AflQwbb6DzsRoH9kMQOUetmDX+yWL1mS37oDmR4nLjq8HijAgVTdWavYNgxOU7sWw=="],
+    "jev-fabric": ["jev-fabric@0.11.1", "", { "optionalDependencies": { "@monotykamary/jev-fabric-win32-arm64": "0.11.1", "@monotykamary/jev-fabric-win32-x64": "0.11.1", "jev-fabric-darwin": "0.11.1", "jev-fabric-linux-arm64": "0.11.1", "jev-fabric-linux-x64": "0.11.1" }, "bin": { "jev-fabric": "bin/jev-fabric.js" } }, "sha512-o6zOd+LiS3tE6FLK5WFqGE1cKra0X0RIXtXVppdsLmWJ/68Z9faT/JFZ5Ce5yoDsaHgs06PHexoBXfjAfMlX9Q=="],
 
-    "jev-fabric-darwin": ["jev-fabric-darwin@0.10.4", "", { "os": "darwin", "cpu": [ "x64", "arm64", ] }, "sha512-ARk84FMx1BYpJN8mA6LJ+kkPynnt0VKs+mjZMs4Pfbv6JP3tGSKBtgoZ0SwCfCFZ15bQNUgmHgXi/CY2rxfS0Q=="],
+    "jev-fabric-darwin": ["jev-fabric-darwin@0.11.1", "", { "os": "darwin", "cpu": [ "x64", "arm64", ] }, "sha512-ISJf/yRAImePlpsNHAor6m1hiSr5Izk+HiNHCqGWFJUFzvv1F+L1QkB16sOpwreENnxdS/SFQy5RS4gnmmsSDw=="],
 
-    "jev-fabric-linux-arm64": ["jev-fabric-linux-arm64@0.10.4", "", { "os": "linux", "cpu": "arm64", "libc": "glibc" }, "sha512-eFctwk4awk8brW25yNgbkVhgcFg2yOdYxmbbDr4sZ2/w4uYjufAPXyq+suXI2WJACZNYod/xZAp92LGW6u9dug=="],
+    "jev-fabric-linux-arm64": ["jev-fabric-linux-arm64@0.11.1", "", { "os": "linux", "cpu": "arm64" }, "sha512-wG5N6x4OJZOlVsd5cocc1j6yXGoYS9lfbCwtxv9esKFbznZtj1WRop2oAX0v7DfWC0zIn3b41jvgtOSBUfrTcw=="],
 
-    "jev-fabric-linux-x64": ["jev-fabric-linux-x64@0.10.4", "", { "os": "linux", "cpu": "x64", "libc": "glibc" }, "sha512-5LzXmFZfCo3qLbFzU2d+QpF9VaxdHAyVjbijYbCzHVrDIbb7poIPqEvxo2KcyCWJnzRVwRezZeNhW7C0Dy5YuQ=="],
+    "jev-fabric-linux-x64": ["jev-fabric-linux-x64@0.11.1", "", { "os": "linux", "cpu": "x64" }, "sha512-f6NEO7hjskSU+ZX2keDIS6GpjcRPYbEM/P5QDnrwHxwFf/NywukPDR6m9cVAKnVKId+5rbNeG4BUhWpix4GLjA=="],
 
     "jiti": ["jiti@2.7.0", "", { "bin": { "jiti": "lib/jiti-cli.mjs" } }, "sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ=="],
 
