@@ -48,9 +48,22 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
-      - uses: mlugg/setup-zig@v2
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          version: 0.17.1
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+
+      - uses: messense/setup-cargo-portable@main
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+          prepare: "true"
+
+      - name: Install Prism Forge (zero-LLVM Rust backend)
+        run: |
+          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
+            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Prism Forge install skipped; using cargo-portable directly"
+          fi
 
       - name: Find versions npm does not have
         id: release

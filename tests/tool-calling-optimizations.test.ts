@@ -558,28 +558,31 @@ describe("Direct-tool speculation integration", () => {
   });
 });
 
-describe("C11 posix_spawn native exec forwarder", () => {
+describe("Rust PFX2 cross-platform native exec forwarder", () => {
   const binPath = resolveNativeExecBinary();
 
-  it.skipIf(!binPath || process.platform === "win32")(
-    "runs commands, streams >300 KiB, propagates env delta, enforces timeout/abort, and falls back",
+  it.skipIf(!binPath)(
+    "runs commands cross-platform, multiplexes concurrently, handles shell subset, bounds output, and falls back",
     async () => {
       const cwd = makeTempDir("fabric-exec-fwd-");
+      const subDir = path.join(cwd, "sub");
+      fs.mkdirSync(subDir, { recursive: true });
+      const nodeBin = process.execPath;
       const pool = new NativeExecForwarderPool({ binPath: binPath! });
       try {
-        // 1. Normal execution + PID + env delta
+        // 1. Normal direct execution + PID + env delta (works identically on POSIX & Windows)
         const chunks: Buffer[] = [];
         let gotPid = 0;
         const ok = await pool.exec({
           cwd,
-          argv: ["env"],
-          env: { ...process.env, PI_FABRIC_EXEC_PROBE: "hello-pfx1" },
+          argv: [nodeBin, "-e", "process.stdout.write('probe=' + process.env.PI_FABRIC_EXEC_PROBE)"],
+          env: { ...process.env, PI_FABRIC_EXEC_PROBE: "hello-pfx2" },
           onPid: (pid) => { gotPid = pid; },
           onData: (c) => chunks.push(c),
         });
         expect(ok).toEqual({ status: "done", exitCode: 0 });
         expect(gotPid).toBeGreaterThan(0);
-        expect(Buffer.concat(chunks).toString("utf8")).toContain("PI_FABRIC_EXEC_PROBE=hello-pfx1");
+        expect(Buffer.concat(chunks).toString("utf8")).toBe("probe=hello-pfx2");
 
         // 2. Streaming >300 KiB without truncation
         const bigFile = path.join(cwd, "big.txt");
@@ -588,43 +591,69 @@ describe("C11 posix_spawn native exec forwarder", () => {
         const bigChunks: Buffer[] = [];
         const bigRes = await pool.exec({
           cwd,
-          argv: ["cat", "big.txt"],
+          argv: [nodeBin, "-e", "const fs=require('fs'); process.stdout.write(fs.readFileSync('big.txt'));"],
           onData: (c) => bigChunks.push(c),
         });
         expect(bigRes).toEqual({ status: "done", exitCode: 0 });
         expect(Buffer.concat(bigChunks).toString("utf8")).toBe(expectedBig);
 
-        // 3. Timeout kills child process group
+        // 3. In-worker output bounding drops excess bytes without flooding V8
+        const boundedChunks: Buffer[] = [];
+        const boundedRes = await pool.exec({
+          cwd,
+          argv: [nodeBin, "-e", "process.stdout.write('A'.repeat(20000));"],
+          maxOutputBytes: 4096,
+          onData: (c) => boundedChunks.push(c),
+        });
+        expect(boundedRes).toEqual({ status: "done", exitCode: 0, droppedBytes: 20_000 - 4096 });
+        expect(Buffer.concat(boundedChunks).length).toBe(4096);
+
+        // 4. Timeout kills child process tree (process group on POSIX, Job Object on Windows)
         const timed = await pool.exec({
           cwd,
-          argv: ["sleep", "10"],
-          timeoutMs: 80,
+          argv: [nodeBin, "-e", "setTimeout(() => {}, 10000);"],
+          timeoutMs: 120,
           onData: () => {},
         });
         expect(timed).toEqual({ status: "timed_out" });
 
-        // 4. AbortSignal cancels child immediately and leaves worker reusable
+        // 5. Multiplexed concurrency on a single worker: aborting one job does not disrupt sibling jobs
         const ac = new AbortController();
-        setTimeout(() => ac.abort(), 50);
-        const aborted = await pool.exec({
-          cwd,
-          argv: ["sleep", "10"],
-          signal: ac.signal,
-          onData: () => {},
-        });
+        setTimeout(() => ac.abort(), 80);
+        const fastChunks: Buffer[] = [];
+        const [aborted, fast] = await Promise.all([
+          pool.exec({
+            cwd,
+            argv: [nodeBin, "-e", "setTimeout(() => {}, 10000);"],
+            signal: ac.signal,
+            onData: () => {},
+          }),
+          pool.exec({
+            cwd,
+            argv: [nodeBin, "-e", "setTimeout(() => process.stdout.write('parallel-ok'), 30);"],
+            onData: (c) => fastChunks.push(c),
+          }),
+        ]);
         expect(aborted).toEqual({ status: "aborted" });
+        expect(fast).toEqual({ status: "done", exitCode: 0 });
+        expect(Buffer.concat(fastChunks).toString("utf8")).toBe("parallel-ok");
 
-        // Worker still healthy after timeout & abort
-        const afterChunks: Buffer[] = [];
-        const after = await pool.exec({
+        // 6. Expanded shell-subset: quoted args, VAR=val, `cd sub &&`, pipeline `|`, `2>&1`
+        const nodeQuoted = `"${nodeBin.replace(/\\/g, "/")}"`;
+        const subsetChunks: Buffer[] = [];
+        const subsetRes = await pool.exec({
           cwd,
-          argv: ["uname"],
-          onData: (c) => afterChunks.push(c),
+          argv: [
+            `cd sub && FOO=bar ${nodeQuoted} -e "process.stdout.write(process.cwd() + '|' + process.env.FOO)" | ${nodeQuoted} -e "const fs=require('fs'); process.stdout.write(fs.readFileSync(0,'utf8').toUpperCase())" 2>&1`,
+          ],
+          shellSubset: true,
+          onData: (c) => subsetChunks.push(c),
         });
-        expect(after).toEqual({ status: "done", exitCode: 0 });
-        expect(Buffer.concat(afterChunks).toString("utf8").trim().length).toBeGreaterThan(0);
+        expect(subsetRes).toEqual({ status: "done", exitCode: 0 });
+        const subsetText = Buffer.concat(subsetChunks).toString("utf8");
+        expect(subsetText).toContain("SUB|BAR");
 
-        // 5. Missing executable returns fallback
+        // 7. Missing executable returns fallback
         const missing = await pool.exec({
           cwd,
           argv: ["definitely-nonexistent-binary-pi-fabric-99999"],
@@ -632,7 +661,7 @@ describe("C11 posix_spawn native exec forwarder", () => {
         });
         expect(missing).toEqual({ status: "fallback" });
 
-        // 6. BashOperations wrapper transparently delegates shell syntax to fallback
+        // 8. BashOperations wrapper transparently delegates unsupported shell syntax/builtins to fallback
         const jobs = new FabricShellJobStore();
         const job = jobs.begin("bash", "echo hi | cat", { cwd });
         const fallbackExec = vi.fn(async () => ({ exitCode: 0 }));
@@ -645,6 +674,7 @@ describe("C11 posix_spawn native exec forwarder", () => {
         pool.dispose();
       }
     },
+    30_000,
   );
 });
 

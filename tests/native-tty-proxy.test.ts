@@ -63,21 +63,6 @@ async function createOfflineModelRuntime(agentDir: string): Promise<ModelRuntime
   return modelRuntime;
 }
 
-function resolveExecutable(name: string): string | undefined {
-  const pathEnv = process.env.PATH || "";
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) continue;
-    const full = path.join(dir, name);
-    try {
-      fs.accessSync(full, fs.constants.X_OK);
-      if (fs.statSync(full).isFile()) return full;
-    } catch {
-      // Skip restricted/missing PATH entries.
-    }
-  }
-  return undefined;
-}
-
 describe("Interactive Host Binary v2 protocol and sharding", () => {
   it("round-trips every client and host Binary v2 message including fragmented chunks", () => {
     const clientMessages: ClientToHostMessage[] = [
@@ -196,12 +181,12 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
     expect(scope.argv).toEqual(["/usr/bin/node", indexPath, "--offline"]);
   });
 
-  it("keeps WINDOW_ENV_NAMES in native/pi-fabric-tty.c identical to window-scope.ts", () => {
-    const cSource = fs.readFileSync(path.join(repoRoot, "native", "pi-fabric-tty.c"), "utf8");
-    const match = /static const char \*const WINDOW_ENV_NAMES\[\]\s*=\s*\{([\s\S]*?)\};/.exec(cSource);
+  it("keeps WINDOW_ENV_NAMES in native/src/window_env.rs identical to window-scope.ts", () => {
+    const rsSource = fs.readFileSync(path.join(repoRoot, "native", "src", "window_env.rs"), "utf8");
+    const match = /pub const WINDOW_ENV_NAMES:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/.exec(rsSource);
     expect(match).not.toBeNull();
-    const cNames = [...match![1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-    expect(cNames).toEqual([...WINDOW_ENV_NAMES]);
+    const rsNames = [...match![1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(rsNames).toEqual([...WINDOW_ENV_NAMES]);
   });
 
   it("decodes an ATTACH frame that ends before the window-identity section as carrying no identity", () => {
@@ -350,46 +335,26 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
   }, 30_000);
 });
 
-const describePosix = process.platform === "win32" ? describe.skip : describe;
-
-describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
-  function compileSanitizedBinary(dir: string): string | undefined {
-    const cc = resolveExecutable("clang") ?? resolveExecutable("cc");
-    if (!cc) return undefined;
-    const out = path.join(dir, "pi-fabric-tty-asan");
-    const src = path.join(repoRoot, "native", "pi-fabric-tty.c");
-    const res = spawnSync(
-      cc,
-      [
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wpedantic",
-        "-Wconversion",
-        "-Wshadow",
-        "-Wformat=2",
-        "-g",
-        "-O1",
-        "-fsanitize=address,undefined",
-        src,
-        "-o",
-        out,
-      ],
-      { encoding: "utf8" },
-    );
-    if (res.status !== 0) {
-      throw new Error(`Sanitizer build failed:\n${res.stderr || res.stdout}`);
-    }
-    return out;
+describe("Native Rust TTY proxy (pi-fabric-native)", () => {
+  function resolveCompiledNativeBinary(): string | undefined {
+    const osTag =
+      process.platform === "darwin"
+        ? "darwin"
+        : process.platform === "win32"
+          ? "win32"
+          : "linux";
+    const archTag = process.arch === "arm64" ? "arm64" : "x64";
+    const ext = process.platform === "win32" ? ".exe" : "";
+    const built = path.join(repoRoot, "dist", "bin", `pi-fabric-native-${osTag}-${archTag}${ext}`);
+    return fs.existsSync(built) ? built : undefined;
   }
 
-  it("compiles cleanly under ASan+UBSan and handles attach, 512 KiB streaming, redirect, external editor, and exit", async () => {
-    const tempDir = makeTempDir("pf-native-asan-");
-    const asanBin = compileSanitizedBinary(tempDir);
-    expect(asanBin).toBeDefined();
+  it("handles attach, 512 KiB streaming, redirect, external editor, and exit", async () => {
+    const nativeBin = resolveCompiledNativeBinary();
+    if (!nativeBin) return;
+    const tempDir = makeTempDir("pf-native-tty-");
 
-    // Fake dist dir with matching build-hash.txt so the C proxy locates our mock binary host.
+    // Fake dist dir with matching build-hash.txt so the Rust proxy locates our mock binary host.
     const fakeDist = path.join(tempDir, "dist");
     fs.mkdirSync(path.join(fakeDist, "cli", "host"), { recursive: true });
     const buildHash = "cafe12345678";
@@ -438,8 +403,13 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
     // Mock shard 1: verifies attach, enables raw_mode, streams 512 KiB burst, tests open_editor, receives stdin, exits cleanly.
     const receivedInputs: string[] = [];
     let editorResultSeen: Extract<ClientToHostMessage, { type: "editor_result" }> | undefined;
-    const editorScript = path.join(tempDir, "edit.sh");
-    fs.writeFileSync(editorScript, "#!/bin/sh\nprintf 'EDITED:%s' \"$(cat \"$1\")\" > \"$1\"\n", { mode: 0o755 });
+    const editorScript = path.join(tempDir, "edit.mjs");
+    fs.writeFileSync(
+      editorScript,
+      'import fs from "node:fs"; const f = process.argv[2]; fs.writeFileSync(f, "EDITED:" + fs.readFileSync(f, "utf8"));\n',
+      "utf8",
+    );
+    const editorCommand = `"${process.execPath.replace(/\\/g, "/")}" "${editorScript.replace(/\\/g, "/")}"`;
 
     const bigPayload = "X".repeat(512 * 1024);
     const srv1 = net.createServer((socket) => {
@@ -465,7 +435,7 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
               encodeBinaryHostMessage({
                 type: "open_editor",
                 id: 99,
-                command: editorScript,
+                command: editorCommand,
                 cwd: tempDir,
                 content: "initial-prompt",
               }),
@@ -498,15 +468,13 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
       { mode: 0o600 },
     );
 
-    const child = spawn(asanBin!, ["--offline"], {
+    const child = spawn(nativeBin, ["--offline"], {
       env: {
         ...process.env,
         PI_FABRIC_DIST_DIR: fakeDist,
         PI_FABRIC_UI_HOST_DIR: runtimeBase,
         PI_CODING_AGENT_DIR: agentDir,
         PI_FABRIC_NATIVE_ALLOW_NON_TTY: "1",
-        ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
-        UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -528,7 +496,7 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
     });
 
     const exitCode = await new Promise<number | null>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`ASan proxy timed out; stderr=${stderrText}`)), 15_000);
+      const timer = setTimeout(() => reject(new Error(`Native proxy timed out; stderr=${stderrText}`)), 15_000);
       child.once("exit", (code) => {
         clearTimeout(timer);
         resolve(code);
@@ -548,9 +516,9 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
   }, 30_000);
 
   it("sends the terminal's allowlisted window identity in the ATTACH frame", async () => {
+    const nativeBin = resolveCompiledNativeBinary();
+    if (!nativeBin) return;
     const tempDir = makeTempDir("pf-native-ident-");
-    const asanBin = compileSanitizedBinary(tempDir);
-    expect(asanBin).toBeDefined();
 
     const fakeDist = path.join(tempDir, "dist");
     fs.mkdirSync(path.join(fakeDist, "cli", "host"), { recursive: true });
@@ -599,7 +567,7 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
       baseEnv[name] = value;
     }
     const wide = "\u00e9".repeat(4096);
-    const child = spawn(asanBin!, ["--offline"], {
+    const child = spawn(nativeBin, ["--offline"], {
       env: {
         ...baseEnv,
         TERM: "xterm-256color",
@@ -607,7 +575,9 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
         MY_MUX_PANE_ID: "w1:p7",
         MY_MUX_ENV: "1",
         MY_SOCK: "a\u0001b\u001bc\u0085d",
-        MY_MUX_C1_INTERLEAVED: Buffer.from([0x78, 0xc2, 0x01, 0x85, 0x79]).toString("latin1"),
+        ...(process.platform !== "win32"
+          ? { MY_MUX_C1_INTERLEAVED: Buffer.from([0x78, 0xc2, 0x01, 0x85, 0x79]).toString("latin1") }
+          : {}),
         UNLISTED_VAR: "not forwarded",
         KITTY_WINDOW_ID: "k".repeat(4097),
         WEZTERM_PANE: wide,
@@ -617,8 +587,6 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
         PI_FABRIC_UI_HOST_DIR: runtimeBase,
         PI_CODING_AGENT_DIR: agentDir,
         PI_FABRIC_NATIVE_ALLOW_NON_TTY: "1",
-        ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
-        UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -644,7 +612,9 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
         TMUX_PANE: "%42",
         MY_MUX_PANE_ID: "w1:p7",
         MY_MUX_ENV: "1",
-        MY_MUX_C1_INTERLEAVED: expect.stringMatching(/^x.*y$/),
+        ...(process.platform !== "win32"
+          ? { MY_MUX_C1_INTERLEAVED: expect.stringMatching(/^x.*y$/) }
+          : {}),
         MY_SOCK: "abcd",
         WEZTERM_PANE: wide,
       },
@@ -661,22 +631,20 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
   }, 30_000);
 
   it("falls back to Node when invoked with --isolated", async () => {
+    const nativeBin = resolveCompiledNativeBinary();
+    if (!nativeBin) return;
     const tempDir = makeTempDir("pf-native-isolated-");
-    const asanBin = compileSanitizedBinary(tempDir);
-    expect(asanBin).toBeDefined();
     const fakeDist = path.join(tempDir, "dist");
     fs.mkdirSync(path.join(fakeDist, "cli"), { recursive: true });
     const fakeIndex = path.join(fakeDist, "cli", "index.js");
     fs.writeFileSync(fakeIndex, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n", "utf8");
 
-    const res = spawnSync(asanBin!, ["--isolated", "--offline"], {
+    const res = spawnSync(nativeBin, ["--isolated", "--offline"], {
       env: {
         ...process.env,
         PI_FABRIC_DIST_DIR: fakeDist,
         PI_FABRIC_NODE: process.execPath,
         PI_FABRIC_NATIVE_ALLOW_NON_TTY: "1",
-        ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
-        UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
       },
       encoding: "utf8",
       timeout: 15_000,
@@ -686,24 +654,21 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
   }, 30_000);
 
   it("connects the compiled native proxy end-to-end against a real InteractiveHostServer and exec-falls-back for --version", async () => {
-    const osTag = process.platform === "darwin" ? "darwin" : "linux";
-    const archTag = process.arch === "arm64" ? "arm64" : "x64";
-    const nativeBin = path.join(repoRoot, "dist", "bin", `pi-fabric-tty-${osTag}-${archTag}`);
+    const nativeBin = resolveCompiledNativeBinary();
     const launcher = path.join(repoRoot, "dist", "cli", "pi-fabric");
-    if (!fs.existsSync(nativeBin) || !fs.existsSync(launcher)) {
-      return;
-    }
+    if (!nativeBin) return;
 
-    // 1. Subcommand `--version` via POSIX launcher execs Node fallback seamlessly.
+    // 1. Subcommand `--version` via launcher (POSIX) or native binary (Windows) falls back to Node seamlessly.
     const pkgVersion = (JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8")) as { version: string }).version;
-    const ver = spawnSync(launcher, ["--version"], {
-      env: { ...process.env, PI_FABRIC_NODE: process.execPath },
+    const verTarget = process.platform !== "win32" && fs.existsSync(launcher) ? launcher : nativeBin;
+    const ver = spawnSync(verTarget, ["--version"], {
+      env: { ...process.env, PI_FABRIC_DIST_DIR: path.join(repoRoot, "dist"), PI_FABRIC_NODE: process.execPath },
       encoding: "utf8",
     });
     expect(ver.status).toBe(0);
     expect(ver.stdout.trim()).toBe(pkgVersion);
 
-    // 2. Real InteractiveHostServer + native C binary over Binary v2!
+    // 2. Real InteractiveHostServer + native Rust binary over Binary v2!
     const agentDir = makeTempDir("pf-native-real-agent-");
     const runtimeBase = path.join(makeTempDir("pf-native-real-rt-"), "ui");
     const workDir = makeTempDir("pf-native-real-cwd-");

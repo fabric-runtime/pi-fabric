@@ -208,3 +208,69 @@ export const parseDirectExecCommand = (
   if (argv.length > 120) return undefined;
   return { bin, args: argv.slice(1) };
 };
+
+// Cheap pre-filter for the native Rust forwarder's fast shell-subset engine
+// (quotes, VAR=val, `cd dir &&`, &&/||/;, pipelines `|`, 2>&1, >/dev/null).
+// The Rust tokenizer is strictly fail-closed and returns SPAWN_FALLBACK on any
+// unsupported construct (globs, $VAR, $(...), file redirects, shell loops/builtins).
+const SHELL_SUBSET_REJECT_RE = /[\n\r\0`$<>()[\]{}*?~#]/;
+
+/**
+ * Return a trimmed shell command eligible for the native forwarder's fast
+ * shell-subset engine, or undefined if it clearly requires a full OS shell.
+ */
+export const parseNativeShellSubsetCommand = (
+  command: unknown,
+): string | undefined => {
+  if (typeof command !== "string") return undefined;
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.length > 16_384) return undefined;
+  // Allow only the explicit null/merge redirects handled natively; reject other `<`/`>`.
+  const strippedRedirects = trimmed
+    .replaceAll("2>&1", " ")
+    .replaceAll("&>/dev/null", " ")
+    .replaceAll("1>/dev/null", " ")
+    .replaceAll("2>/dev/null", " ")
+    .replaceAll(">/dev/null", " ");
+  // Only check unquoted segments for shell-only metacharacters (globs, `$`, `<`, `>`, etc.).
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < strippedRedirects.length; i++) {
+    const ch = strippedRedirects[i]!;
+    if (ch === "\0" || ch === "\n" || ch === "\r") return undefined;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inDouble = false;
+      } else if (ch === "$" || ch === "`") {
+        return undefined;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === "\"") {
+      inDouble = true;
+      continue;
+    }
+    if (SHELL_SUBSET_REJECT_RE.test(ch)) return undefined;
+  }
+  if (inSingle || inDouble || escaped) return undefined;
+  return trimmed;
+};
