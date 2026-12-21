@@ -364,7 +364,8 @@ const actorRequest = (
     args.transport === "screen" ||
     args.transport === "localterm" ||
     args.transport === "herdr" ||
-    args.transport === "herdr-core"
+    args.transport === "herdr-core" ||
+    args.transport === "orca"
       ? { transport: args.transport }
       : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),

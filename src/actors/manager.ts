@@ -2038,7 +2038,8 @@ export class ActorManager {
         record.transport === "screen" ||
         record.transport === "localterm" ||
         record.transport === "herdr" ||
-        record.transport === "herdr-core"
+        record.transport === "herdr-core" ||
+        record.transport === "orca"
           ? { transport: record.transport }
           : {}),
         ...(typeof record.timeoutMs === "number" ? { timeoutMs: record.timeoutMs } : {}),

@@ -30,8 +30,6 @@ export type {
 
 type QuickJsModule = Awaited<ReturnType<typeof newQuickJSWASMModuleFromVariant>>;
 
-let quickJsModulePromise: Promise<QuickJsModule> | undefined;
-
 // Direct runtime callers (native scripts and journal replay) may not have a
 // compiler AST. Parse only when a literal or an escape can spell π.
 const referencedPiKeys = (code: string): readonly string[] => mayReferencePayloads(code)
@@ -44,20 +42,118 @@ const referencedPiKeys = (code: string): readonly string[] => mayReferencePayloa
     ))
   : [];
 
-const precompiledModules = new WeakMap<WebAssembly.Module, Promise<QuickJsModule>>();
-// The bundled variant compiles its inlined wasm bytes; hosts that forbid that
-// (Cloudflare Workers) pass a precompiled WebAssembly.Module of the same build.
-const quickJsModule = (wasmModule?: WebAssembly.Module): Promise<QuickJsModule> => {
-  if (wasmModule === undefined) {
-    quickJsModulePromise ??= newQuickJSWASMModuleFromVariant(releaseSyncVariant);
-    return quickJsModulePromise;
+const WASM_PAGE_BYTES = 65_536;
+/** The emscripten allocator grows by at least this factor when it may. */
+const MINIMUM_HEAP_GROWTH = 1.05;
+/** Growth allowed past the limit while the guest is being stopped. */
+const STOP_HEADROOM_BYTES = 16 * 1024 * 1024;
+
+let bundledModule: Promise<WebAssembly.Module | undefined> | undefined;
+
+/**
+ * Loads the bundled variant and keeps its compiled module, so later instances
+ * share the optimized code. The variant inlines its bytes and exposes neither
+ * them nor the module, so this observes its one `WebAssembly.instantiate` call.
+ * If other wasm loads at the same moment the match is ambiguous and nothing is
+ * kept: every instance then compiles again, slower and otherwise the same.
+ */
+const loadBundledVariant = async (): Promise<{ module: QuickJsModule; compiled: WebAssembly.Module | undefined }> => {
+  const original = WebAssembly.instantiate;
+  const seen: WebAssembly.Module[] = [];
+  // Other callers may arrive meanwhile, so pass every argument through.
+  const observe = (async (...args: Parameters<typeof WebAssembly.instantiate>) => {
+    const result = await original(...args) as WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance;
+    if ("module" in result) seen.push(result.module);
+    return result;
+  }) as typeof WebAssembly.instantiate;
+  try { WebAssembly.instantiate = observe; } catch { /* a locked-down host keeps its own */ }
+  try {
+    const module = await newQuickJSWASMModuleFromVariant(releaseSyncVariant);
+    return { module, compiled: seen.length === 1 ? seen[0] : undefined };
+  } finally {
+    if (WebAssembly.instantiate === observe) WebAssembly.instantiate = original;
   }
-  let loaded = precompiledModules.get(wasmModule);
-  if (loaded === undefined) {
-    loaded = newQuickJSWASMModuleFromVariant(newVariant(releaseSyncVariant, { wasmModule }));
-    precompiledModules.set(wasmModule, loaded);
+};
+
+const loadQuickJsModule = async (wasmModule: WebAssembly.Module | undefined): Promise<QuickJsModule> => {
+  if (wasmModule === undefined && bundledModule === undefined) {
+    const loading = loadBundledVariant();
+    bundledModule = loading.then(({ compiled }) => compiled, () => undefined);
+    return (await loading).module;
   }
-  return loaded;
+  if (wasmModule !== undefined) {
+    return newQuickJSWASMModuleFromVariant(newVariant(releaseSyncVariant, { wasmModule }));
+  }
+  const compiled = await bundledModule;
+  if (compiled !== undefined) {
+    try {
+      return await newQuickJSWASMModuleFromVariant(newVariant(releaseSyncVariant, { wasmModule: compiled }));
+    } catch {
+      bundledModule = Promise.resolve(undefined);
+    }
+  }
+  return newQuickJSWASMModuleFromVariant(releaseSyncVariant);
+};
+
+interface QuickJsInstance {
+  readonly module: QuickJsModule;
+  /** Sets the guest's budget above the heap this instance started with. */
+  limitGrowth(bytes: number): void;
+  /** Whether the heap has outgrown the budget; the guest must then stop. */
+  readonly exceeded: () => boolean;
+  /** Runs guest code, during which the heap cannot outgrow the headroom. */
+  runGuest<T>(run: () => T): T;
+}
+
+/**
+ * One wasm instance per guest context. The bundled build's
+ * `malloc_usable_size` returns 0, so QuickJS's own limit misses the bytes held
+ * by separate allocations (#465). Every allocation still comes from the wasm
+ * heap, so its size bounds them all; a heap shared between guests could not be
+ * attributed to one of them, and never shrinks.
+ *
+ * Going over the budget marks the instance, and the interrupt handler stops
+ * the guest. Growth is not simply refused at the budget: quickjs-emscripten
+ * does not check its own small allocations, and writes through a null pointer
+ * when one fails. Only a request larger than the headroom fails outright, and
+ * only while the guest runs, so copying a large host result in never fails
+ * halfway.
+ *
+ * The bundled variant compiles its inlined wasm bytes; hosts that forbid that
+ * (Cloudflare Workers) pass a precompiled WebAssembly.Module of the same build.
+ */
+const createQuickJsInstance = async (wasmModule?: WebAssembly.Module): Promise<QuickJsInstance> => {
+  const module = await loadQuickJsModule(wasmModule);
+  const memory = module.getWasmMemory();
+  const initialBytes = memory.buffer.byteLength;
+  let budgetBytes = Number.POSITIVE_INFINITY;
+  let guestRunning = false;
+  const grow = memory.grow.bind(memory);
+  memory.grow = (pages) => {
+    const current = memory.buffer.byteLength;
+    const next = current + pages * WASM_PAGE_BYTES;
+    if (next > budgetBytes) {
+      // The allocator first asks for more than it needs and retries with less
+      // when growing throws, so refuse the padded sizes before spending headroom.
+      const padded = next > current * MINIMUM_HEAP_GROWTH + WASM_PAGE_BYTES;
+      if (guestRunning && (padded || next > budgetBytes + STOP_HEADROOM_BYTES)) {
+        throw new RangeError("QuickJS memory limit reached");
+      }
+    }
+    return grow(pages);
+  };
+  return {
+    module,
+    // Growth comes in steps of at least 5%, so a guest inside its limit may
+    // already own a heap that much larger.
+    limitGrowth(bytes) { budgetBytes = (initialBytes + bytes) * MINIMUM_HEAP_GROWTH; },
+    exceeded: () => memory.buffer.byteLength > budgetBytes,
+    runGuest(run) {
+      const nested = guestRunning;
+      guestRunning = true;
+      try { return run(); } finally { guestRunning = nested; }
+    },
+  };
 };
 
 /** One macrotask turn; setImmediate is Node/Bun only, Workers have setTimeout. */
@@ -979,6 +1075,7 @@ const canUseOpaqueReadHandles = (code: string): boolean => {
 
 interface StandbyQuickJsSlot {
   setupKey: string;
+  instance: QuickJsInstance;
   context: any;
   jsonObject: any;
   jsonParse: any;
@@ -990,6 +1087,7 @@ interface StandbyQuickJsSlot {
 export class QuickJsRuntime {
   readonly #wasmModule: WebAssembly.Module | undefined;
   #standby: StandbyQuickJsSlot | undefined;
+  #standbyBuild: { setupKey: string; done: Promise<void> } | undefined;
   #replenishTimer: ReturnType<typeof setTimeout> | undefined;
   #disposed = false;
 
@@ -1013,16 +1111,23 @@ export class QuickJsRuntime {
       setupOptions.nativeToolsEnabled,
       setupOptions.providerGlobals,
     );
-    if (this.#standby?.setupKey === setupKey) return;
-    void quickJsModule(this.#wasmModule).then((module) => {
-      if (this.#disposed || this.#standby?.setupKey === setupKey) return;
+    this.#startStandby(setupKey);
+  }
+
+  /** Builds the standby slot on its own instance; the newest request wins. */
+  #startStandby(setupKey: string): void {
+    if (this.#standby?.setupKey === setupKey || this.#standbyBuild?.setupKey === setupKey) return;
+    const build = { setupKey, done: Promise.resolve() };
+    this.#standbyBuild = build;
+    build.done = createQuickJsInstance(this.#wasmModule).then((instance) => {
+      if (this.#disposed || this.#standbyBuild !== build) return;
       this.#disposeStandby();
-      try {
-        this.#standby = this.#buildStandbySlot(module, setupKey);
-      } catch {
-        // Pre-warm is opportunistic; normal execute builds a fresh context.
-      }
-    }, () => undefined);
+      this.#standby = this.#buildStandbySlot(instance, setupKey);
+    }).catch(() => {
+      // Pre-warm is opportunistic; normal execute builds a fresh context.
+    }).finally(() => {
+      if (this.#standbyBuild === build) this.#standbyBuild = undefined;
+    });
   }
 
   dispose(): void {
@@ -1030,6 +1135,7 @@ export class QuickJsRuntime {
       clearTimeout(this.#replenishTimer);
       this.#replenishTimer = undefined;
     }
+    this.#standbyBuild = undefined;
     this.#disposeStandby();
   }
 
@@ -1041,8 +1147,8 @@ export class QuickJsRuntime {
     }
   }
 
-  #buildStandbySlot(module: QuickJsModule, setupKey: string): StandbyQuickJsSlot {
-    const context = module.newContext();
+  #buildStandbySlot(instance: QuickJsInstance, setupKey: string): StandbyQuickJsSlot {
+    const context = instance.module.newContext();
     const jsonObject = context.getProp(context.global, "JSON");
     const jsonParse = context.getProp(jsonObject, "parse");
     let hostHandler: ((refHandle: any, argsHandle: any) => any) | undefined;
@@ -1083,6 +1189,7 @@ export class QuickJsRuntime {
     }
     return {
       setupKey,
+      instance,
       context,
       jsonObject,
       jsonParse,
@@ -1098,17 +1205,11 @@ export class QuickJsRuntime {
     };
   }
 
-  #scheduleStandbyReplenish(module: QuickJsModule, setupKey: string): void {
+  #scheduleStandbyReplenish(setupKey: string): void {
     if (this.#disposed || this.#standby?.setupKey === setupKey || this.#replenishTimer !== undefined) return;
     const timer = setTimeout(() => {
       this.#replenishTimer = undefined;
-      if (this.#disposed || this.#standby?.setupKey === setupKey) return;
-      this.#disposeStandby();
-      try {
-        this.#standby = this.#buildStandbySlot(module, setupKey);
-      } catch {
-        // Opportunistic warm-up failure never surfaces.
-      }
+      if (!this.#disposed) this.#startStandby(setupKey);
     }, 0);
     if (typeof (timer as { unref?: () => void }).unref === "function") {
       (timer as { unref: () => void }).unref();
@@ -1174,7 +1275,6 @@ export class QuickJsRuntime {
         error: "QuickJS memory limit must be an integer between 1 byte and 4294967295 bytes (WASM32 maximum)",
       };
     }
-    const module = await quickJsModule(this.#wasmModule);
     const setupKey = guestSetupSource(
       options.piToolCanonicalFields,
       options.nativeStoreEnabled,
@@ -1184,11 +1284,14 @@ export class QuickJsRuntime {
     );
     const eligibleStandby = !this.#disposed && options.memoryLimitBytes >= 4 * 1024 * 1024;
     let standbySlot: StandbyQuickJsSlot | undefined;
+    // A slot already being built is ready sooner than a second one would be.
+    if (eligibleStandby && this.#standbyBuild?.setupKey === setupKey) await this.#standbyBuild.done;
     if (eligibleStandby && this.#standby?.setupKey === setupKey) {
       standbySlot = this.#standby;
       this.#standby = undefined;
     }
-    const context = standbySlot ? standbySlot.context : module.newContext();
+    const instance = standbySlot?.instance ?? await createQuickJsInstance(this.#wasmModule);
+    const context = standbySlot ? standbySlot.context : instance.module.newContext();
     const runtime = context.runtime;
     const jsonObject = standbySlot ? standbySlot.jsonObject : context.getProp(context.global, "JSON");
     const jsonParse = standbySlot ? standbySlot.jsonParse : context.getProp(jsonObject, "parse");
@@ -1245,12 +1348,15 @@ export class QuickJsRuntime {
     let cpuDeadlineAt = Infinity;
     const pumpJobs = () => {
       cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
-      return runtime.executePendingJobs();
+      const jobs = instance.runGuest(() => runtime.executePendingJobs());
+      if (instance.exceeded()) stopForMemory();
+      return jobs;
     };
     runtime.setMemoryLimit(options.memoryLimitBytes);
+    instance.limitGrowth(options.memoryLimitBytes);
     runtime.setMaxStackSize(QUICKJS_MAX_STACK_SIZE_BYTES);
     runtime.setInterruptHandler(() => {
-      if (options.signal?.aborted === true) return true;
+      if (options.signal?.aborted === true || instance.exceeded()) return true;
       if (interruptedByCpu || Date.now() > cpuDeadlineAt) {
         interruptedByCpu = true;
         return true;
@@ -1301,6 +1407,14 @@ export class QuickJsRuntime {
       interruptedByCpu
         ? `Guest exceeded ${options.maxCpuSliceMs}ms uninterrupted CPU; await host work or program.sleep() in loops`
         : `Execution timed out after ${effectiveTimeoutMs}ms`;
+    const memoryMessage = `QuickJS memory limit exceeded (executor.memoryLimitBytes: ${options.memoryLimitBytes})`;
+    const guestFailure = (message: string): string => instance.exceeded() ? memoryMessage : message;
+    // An interrupted job settles nothing, so end the wait as the deadline does.
+    const stopForMemory = (): void => {
+      if (closing || cancelled || timedOut) return;
+      abortHostCalls(memoryMessage);
+      rejectDeadline?.(new Error(memoryMessage));
+    };
     const expireDeadline = (): void => {
       if (closing || cancelled || timedOut) return;
       timedOut = true;
@@ -1676,7 +1790,7 @@ export class QuickJsRuntime {
             ? "Execution cancelled"
             : deadlineExceeded
               ? timeoutMessage()
-              : formatValue(context.dump(setupResult.error));
+              : guestFailure(formatValue(context.dump(setupResult.error)));
           setupResult.error.dispose();
           abortHostCalls(error);
           return {
@@ -1719,7 +1833,7 @@ export class QuickJsRuntime {
       const guestLineCount = guestBundle.code.split("\n").length;
       const wrappedCode = `${guestBundle.code}\nPromise.race([globalThis.__fabricRun(__piFabricMain), globalThis.__fabricExecutionGate])`;
       cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
-      const evaluation = context.evalCode(wrappedCode, "pi-fabric-guest.js");
+      const evaluation = instance.runGuest(() => context.evalCode(wrappedCode, "pi-fabric-guest.js"));
       pumpJobs();
       if (evaluation.error) {
         const deadlineExceeded = interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
@@ -1728,7 +1842,7 @@ export class QuickJsRuntime {
           ? "Execution cancelled"
           : deadlineExceeded
             ? timeoutMessage()
-            : remapGuestErrorText(formatValue(context.dump(evaluation.error)), guestStackMap, guestLineCount);
+            : guestFailure(remapGuestErrorText(formatValue(context.dump(evaluation.error)), guestStackMap, guestLineCount));
         evaluation.error.dispose();
         abortHostCalls(error);
         return {
@@ -1799,7 +1913,7 @@ export class QuickJsRuntime {
           ? "Execution cancelled"
           : deadlineExceeded
             ? timeoutMessage()
-            : remapGuestErrorText(formatValue(context.dump(resolution.error)), guestStackMap, guestLineCount);
+            : guestFailure(remapGuestErrorText(formatValue(context.dump(resolution.error)), guestStackMap, guestLineCount));
         resolution.error.dispose();
         const emittedHandle = context.getProp(context.global, "__fabricEmitted");
         const emitted = context.dump(emittedHandle) as unknown[];
@@ -1836,9 +1950,7 @@ export class QuickJsRuntime {
           ? "Execution cancelled"
           : deadlineExceeded
             ? timeoutMessage()
-            : error instanceof Error
-              ? error.message
-              : String(error),
+            : guestFailure(error instanceof Error ? error.message : String(error)),
       };
     } finally {
       if (timeout) clearTimeout(timeout);
@@ -1883,7 +1995,12 @@ export class QuickJsRuntime {
       if (activePromiseHandle?.alive !== false) activePromiseHandle?.dispose();
       if (executionGate?.alive !== false) executionGate?.dispose();
       pumpJobs();
-      if (standbySlot) {
+      // Interrupting a job leaks its frame, and QuickJS aborts when it frees a
+      // runtime with leaks. Nothing else uses this instance, so a guest stopped
+      // for memory is dropped with its whole heap.
+      if (instance.exceeded()) {
+        standbySlot = undefined;
+      } else if (standbySlot) {
         standbySlot.dispose();
       } else {
         jsonParse.dispose();
@@ -1891,7 +2008,7 @@ export class QuickJsRuntime {
         disposeQuickJsContext(context);
       }
       if (eligibleStandby && !this.#disposed) {
-        this.#scheduleStandbyReplenish(module, setupKey);
+        this.#scheduleStandbyReplenish(setupKey);
       }
     }
   }

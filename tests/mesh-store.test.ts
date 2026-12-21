@@ -1056,4 +1056,64 @@ describe("MeshStore read seek", () => {
     const page2 = store.tail(page1.nextOffset, 10, { afterSequence: 4 });
     expect(page2.events.map((event) => event.sequence)).toEqual([5, 6]);
   });
+
+  describe("copyEvent (#483)", () => {
+    const sender = { authority: "scope", principalId: "alice", digest: "source-digest" } as const;
+
+    it("keeps an event's identity, sender and store-set markers", async () => {
+      const source = createStore();
+      const target = createStore();
+      await target.publish({ topic: "local", from: identity, text: "already here" });
+      const event = await source.transact((append) => append({
+        topic: "topic-a", kind: "note", from: identity, to: "bob", text: "hello", data: { n: 1 }, sender,
+        origin: "external", untrusted: true, grantId: "grant-1", scheduled: { dueAt: 5, key: "k" }, triggerTurn: false,
+      }));
+      const copy = await target.copyEvent(event);
+      const { sequence, createdAt, ...identityFields } = event;
+      expect(copy).toMatchObject(identityFields);
+      expect(copy.sequence).toBe(2);
+      expect(sequence).toBe(1);
+      expect(copy.createdAt).toBeGreaterThanOrEqual(createdAt);
+      expect(target.read({ topic: "topic-a" })).toEqual([copy]);
+    });
+
+    it("never stamps an unstamped event as this process", async () => {
+      const event = await createStore().transact((append) => append({ topic: "topic-a", from: identity }));
+      expect(event).not.toHaveProperty("sender");
+      expect(await createStore().copyEvent(event)).not.toHaveProperty("sender");
+    });
+
+    it("returns the retained event when a copy is repeated, also concurrently", async () => {
+      const target = createStore();
+      const event = await createStore().publish({ topic: "topic-a", from: identity, text: "once" });
+      // Another event that only mentions the id is not the copy.
+      await target.publish({ topic: "topic-a", from: identity, data: { replyTo: event.id } });
+      const copies = await Promise.all([target.copyEvent(event), target.copyEvent(event)]);
+      expect(copies[0]).toEqual(copies[1]);
+      expect(await target.copyEvent(event)).toEqual(copies[0]);
+      expect(target.read({ topic: "topic-a" })).toHaveLength(2);
+    });
+
+    it("flushes a retained event before confirming a retried copy", async () => {
+      const target = createStore({ durability: "fsync" });
+      const event = await createStore().publish({ topic: "topic-a", from: identity });
+      let fail = true;
+      const trace = traceDurableIo((file) => {
+        if (fail && file.endsWith("events.jsonl")) { fail = false; throw new Error("flush failed"); }
+      });
+      await expect(target.copyEvent(event)).rejects.toThrow("flush failed");
+      trace.length = 0;
+      expect((await target.copyEvent(event)).id).toBe(event.id);
+      expect(trace.some((io) => io.op === "fsync" && io.path.endsWith("events.jsonl"))).toBe(true);
+      expect(target.read({ topic: "topic-a" })).toHaveLength(1);
+    });
+
+    it("rejects events without an id or a valid topic", async () => {
+      const target = createStore();
+      const event = await createStore().publish({ topic: "topic-a", from: identity });
+      await expect(target.copyEvent({ ...event, id: " " })).rejects.toThrow("Mesh event id is empty");
+      await expect(target.copyEvent({ ...event, topic: "" })).rejects.toThrow();
+      expect(target.read({})).toEqual([]);
+    });
+  });
 });

@@ -37,7 +37,7 @@ const runProperties = {
   },
   transport: {
     type: "string",
-    enum: ["auto", "process", "tmux", "screen", "localterm", "herdr", "herdr-core"],
+    enum: ["auto", "process", "tmux", "screen", "localterm", "herdr", "herdr-core", "orca"],
   },
   model: {
     type: "string",
