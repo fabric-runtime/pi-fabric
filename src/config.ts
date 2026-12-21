@@ -45,7 +45,8 @@ export type FabricAgentTransport =
   | "screen"
   | "localterm"
   | "herdr"
-  | "herdr-core";
+  | "herdr-core"
+  | "orca";
 /** Built-in runner ids, or a runner registered through pi-fabric/runners. */
 export type FabricAgentRunner = "pi-durable" | "pi" | "claude" | "veda" | (string & {});
 
@@ -953,7 +954,8 @@ const transportValue = (
   value === "screen" ||
   value === "localterm" ||
   value === "herdr" ||
-  value === "herdr-core"
+  value === "herdr-core" ||
+  value === "orca"
     ? value
     : fallback;
 

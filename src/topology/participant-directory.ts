@@ -63,6 +63,7 @@ const transports = new Set([
   "localterm",
   "herdr",
   "herdr-core",
+  "orca",
 ]);
 const capabilities = new Set([
   "steer",

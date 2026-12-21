@@ -84,7 +84,7 @@ export const commandAvailable = async (
   return false;
 };
 
-const shellQuote = (value: string): string => `'${value.replaceAll("'", `'"'"'`)}'`;
+export const shellQuote = (value: string): string => `'${value.replaceAll("'", `'"'"'`)}'`;
 
 export const processIsAlive = (pid: number): boolean => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;

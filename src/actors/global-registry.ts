@@ -54,6 +54,7 @@ const TRANSPORTS = new Set<FabricAgentTransport>([
   "localterm",
   "herdr",
   "herdr-core",
+  "orca",
 ]);
 
 interface RegistryFile {
