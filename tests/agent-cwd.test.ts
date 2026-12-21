@@ -7,6 +7,10 @@ import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { AgentManager } from "../src/agents/manager.js";
 import { agentParticipantRecords } from "../src/topology/records.js";
 
+// These tests are about paths. A busy CI daemon can stall the real `docker ps`,
+// which worktree-gc-mount-guard.test.ts covers.
+const noDockerMounts = { dockerMountProbe: async () => [] };
+
 const managers: AgentManager[] = [];
 const roots: string[] = [];
 const worktrees: Array<{ repository: string; path: string; branch: string }> = [];
@@ -284,7 +288,7 @@ describe("one-shot agent cwd", () => {
       expect(git(parent, "worktree", "list", "--porcelain")).toBe(parentWorktreesBefore);
       expect(worktreeBranches(target)).toContain(result.branch!);
     } finally {
-      if (result) await manager.cleanup(result.id, true);
+      if (result) await manager.cleanup(result.id, true, noDockerMounts);
     }
   });
 
@@ -304,7 +308,7 @@ describe("one-shot agent cwd", () => {
       expect(result.worktree).toBeDefined();
       expect(result.cwd).toBe(fs.realpathSync(result.worktree!));
     } finally {
-      if (result) await manager.cleanup(result.id, true);
+      if (result) await manager.cleanup(result.id, true, noDockerMounts);
     }
   });
 
