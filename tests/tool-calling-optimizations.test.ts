@@ -653,6 +653,20 @@ describe("Rust PFX2 cross-platform native exec forwarder", () => {
         const subsetText = Buffer.concat(subsetChunks).toString("utf8");
         expect(subsetText).toContain("SUB|BAR");
 
+        // 6b. Side-effecting chain where later command is missing must NOT replay via fallback
+        const onceFile = path.join(cwd, "once.txt");
+        const onceFileLit = onceFile.replace(/\\/g, "/");
+        const chainRes = await pool.exec({
+          cwd,
+          argv: [
+            `${nodeQuoted} -e "require('fs').appendFileSync('${onceFileLit}','x')" && definitely-nonexistent-binary-pi-fabric-99999`,
+          ],
+          shellSubset: true,
+          onData: () => {},
+        });
+        expect(chainRes).toEqual({ status: "done", exitCode: 127 });
+        expect(fs.readFileSync(onceFile, "utf8")).toBe("x");
+
         // 7. Missing executable returns fallback
         const missing = await pool.exec({
           cwd,

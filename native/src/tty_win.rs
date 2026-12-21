@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE,
-    STILL_ACTIVE,
+    STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -38,11 +38,11 @@ use windows_sys::Win32::System::Console::{
     ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
-use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::{PeekNamedPipe, WaitNamedPipeW};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetExitCodeProcess, OpenProcess, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    DETACHED_PROCESS, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetExitCodeProcess, OpenProcess, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP,
+    CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -67,6 +67,7 @@ impl Drop for PipeInner {
 #[derive(Clone)]
 pub struct HostStream {
     inner: Arc<PipeInner>,
+    io_timeout: Option<Duration>,
 }
 
 impl HostStream {
@@ -88,6 +89,7 @@ impl HostStream {
             if h != INVALID_HANDLE_VALUE {
                 return Ok(Self {
                     inner: Arc::new(PipeInner { handle: h as isize }),
+                    io_timeout: None,
                 });
             }
             let err = unsafe { GetLastError() };
@@ -98,6 +100,39 @@ impl HostStream {
                 continue;
             }
             return Err(io::Error::from_raw_os_error(err as i32));
+        }
+    }
+
+    fn set_io_timeout(&mut self, timeout: Option<Duration>) {
+        self.io_timeout = timeout;
+    }
+
+    fn wait_overlapped(&self, ov: &mut OVERLAPPED) -> io::Result<usize> {
+        let wait_ms = self
+            .io_timeout
+            .map(|d| d.as_millis().min(u32::MAX as u128 - 1) as u32)
+            .unwrap_or(INFINITE);
+        let wait_rc = unsafe { WaitForSingleObject(ov.hEvent, wait_ms) };
+        if wait_rc == WAIT_TIMEOUT {
+            unsafe {
+                CancelIoEx(self.inner.handle as HANDLE, ov);
+                let mut ignored = 0u32;
+                // Wait for cancellation to complete before releasing stack OVERLAPPED & buffer.
+                GetOverlappedResult(self.inner.handle as HANDLE, ov, &mut ignored, 1);
+            }
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "named pipe I/O timed out"));
+        }
+        if wait_rc != WAIT_OBJECT_0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut transferred = 0u32;
+        let got = unsafe {
+            GetOverlappedResult(self.inner.handle as HANDLE, ov, &mut transferred, 1)
+        };
+        if got != 0 {
+            Ok(transferred as usize)
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
 
@@ -126,15 +161,7 @@ impl HostStream {
         } else {
             let err = unsafe { GetLastError() };
             if err == ERROR_IO_PENDING {
-                let mut transferred = 0u32;
-                let got = unsafe {
-                    GetOverlappedResult(self.inner.handle as HANDLE, &ov, &mut transferred, 1)
-                };
-                if got != 0 {
-                    Ok(transferred as usize)
-                } else {
-                    Err(io::Error::last_os_error())
-                }
+                self.wait_overlapped(&mut ov)
             } else {
                 Err(io::Error::from_raw_os_error(err as i32))
             }
@@ -168,15 +195,7 @@ impl HostStream {
         } else {
             let err = unsafe { GetLastError() };
             if err == ERROR_IO_PENDING {
-                let mut transferred = 0u32;
-                let got = unsafe {
-                    GetOverlappedResult(self.inner.handle as HANDLE, &ov, &mut transferred, 1)
-                };
-                if got != 0 {
-                    Ok(transferred as usize)
-                } else {
-                    Err(io::Error::last_os_error())
-                }
+                self.wait_overlapped(&mut ov)
             } else {
                 Err(io::Error::from_raw_os_error(err as i32))
             }
@@ -316,9 +335,11 @@ pub fn is_host_alive(pid: u32, _socket_path: &str) -> bool {
 pub fn try_connect_existing_shard(shard_dir: &Path) -> Option<HostStream> {
     let owner = read_live_owner_env(shard_dir)?;
     let mut stream = HostStream::connect(&owner.socket_path).ok()?;
+    stream.set_io_timeout(Some(Duration::from_secs(5)));
     if authenticate_binary_v2(&mut stream, &owner.token).is_err() {
         return None;
     }
+    stream.set_io_timeout(None);
     Some(stream)
 }
 
@@ -437,17 +458,56 @@ pub fn run_session(
         }
     }
 
-    // Background stdin forwarder thread (active while raw_mode is enabled).
+    // Background stdin forwarder thread. Polls readiness before reading so it
+    // never blocks inside ReadFile while an external editor owns stdin.
     let stdin_writer = Arc::clone(&writer);
     let stdin_flag = Arc::clone(&stdin_active);
+    let stdin_in_read = Arc::new(AtomicBool::new(false));
+    let stdin_in_read_t = Arc::clone(&stdin_in_read);
     let stdin_done = Arc::clone(&done);
+    let stdin_is_console = is_stdio_tty();
     let _stdin_thread = thread::Builder::new()
         .stack_size(64 * 1024)
         .spawn(move || {
+            let in_h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
             let mut stdin = io::stdin().lock();
             let mut buf = [0u8; 4096];
             while !stdin_done.load(Ordering::Relaxed) {
-                match stdin.read(&mut buf) {
+                if !stdin_flag.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                let ready = if stdin_is_console {
+                    unsafe { WaitForSingleObject(in_h, 25) == WAIT_OBJECT_0 }
+                } else {
+                    let mut avail = 0u32;
+                    let ok = unsafe {
+                        PeekNamedPipe(
+                            in_h,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut avail,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        // Pipe closed or non-pipe handle; fall through to read to detect EOF.
+                        true
+                    } else if avail > 0 {
+                        true
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                        false
+                    }
+                };
+                if !ready || !stdin_flag.load(Ordering::Relaxed) || stdin_done.load(Ordering::Relaxed) {
+                    continue;
+                }
+                stdin_in_read_t.store(true, Ordering::SeqCst);
+                let res = stdin.read(&mut buf);
+                stdin_in_read_t.store(false, Ordering::SeqCst);
+                match res {
                     Ok(0) => break,
                     Ok(n) => {
                         if stdin_flag.load(Ordering::Relaxed) {
@@ -530,7 +590,12 @@ pub fn run_session(
             }
             TAG_H_OPEN_EDITOR => {
                 raw_guard.set(false);
-                stdin_active.store(false, Ordering::Relaxed);
+                stdin_active.store(false, Ordering::SeqCst);
+                // Ensure the stdin reader has left any in-flight read before handing stdin to the editor.
+                let wait_deadline = Instant::now() + Duration::from_millis(100);
+                while stdin_in_read.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
                 let mut g = writer.lock().unwrap_or_else(|e| e.into_inner());
                 if handle_open_editor(&mut reader, &mut *g, len).is_err() {
                     break Some(0);

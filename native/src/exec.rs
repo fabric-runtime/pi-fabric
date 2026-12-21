@@ -765,7 +765,7 @@ fn execute_pipeline(
     writer: &Arc<FrameWriter>,
     job_id: u32,
     budget: &mut OutputBudget,
-    emitted_any: &mut bool,
+    started_any: &mut bool,
 ) -> PipelineOutcome {
     if ctrl.is_stopped() {
         return PipelineOutcome::Exit(1);
@@ -780,7 +780,7 @@ fn execute_pipeline(
             "pwd" if stage.argv.len() == 1 && !stage.stdout_null => {
                 let mut line = cwd.to_string_lossy().into_owned();
                 line.push('\n');
-                *emitted_any = true;
+                *started_any = true;
                 if budget.emit(writer, job_id, line.as_bytes()).is_err() {
                     return PipelineOutcome::IoBroken;
                 }
@@ -801,8 +801,8 @@ fn execute_pipeline(
                     }
                     return PipelineOutcome::Exit(0);
                 } else {
-                    // Let real shell emit its exact error message if cd target is missing.
-                    if !*emitted_any {
+                    // Only request shell fallback if no earlier stage has started side effects.
+                    if !*started_any {
                         return PipelineOutcome::Fallback;
                     }
                     let msg = format!("cd: {}: No such file or directory\n", stage.argv[1]);
@@ -815,7 +815,7 @@ fn execute_pipeline(
     }
 
     // Pre-resolve every stage executable and build stage env before spawning anything so
-    // missing binaries fail closed to fallback cleanly without partial side effects.
+    // missing binaries fail closed to fallback cleanly when no prior command has run.
     let mut resolved_stages: Vec<(ResolvedProgram, EnvMap, &SimpleCommand)> =
         Vec::with_capacity(pipeline.stages.len());
     for stage in &pipeline.stages {
@@ -824,11 +824,12 @@ fn execute_pipeline(
             stage_env.set(k, v);
         }
         let Some(prog) = resolve_program(&stage.argv[0], cwd, &stage_env) else {
-            return if !*emitted_any {
-                PipelineOutcome::Fallback
-            } else {
-                PipelineOutcome::Exit(127)
-            };
+            if !*started_any {
+                return PipelineOutcome::Fallback;
+            }
+            let msg = format!("{}: command not found\n", stage.argv[0]);
+            let _ = budget.emit(writer, job_id, msg.as_bytes());
+            return PipelineOutcome::Exit(127);
         };
         resolved_stages.push((prog, stage_env, stage));
     }
@@ -836,7 +837,13 @@ fn execute_pipeline(
     // Create final merged output pipe for the pipeline.
     let (mut out_reader, out_writer) = match os_pipe::pipe() {
         Ok(p) => p,
-        Err(_) => return PipelineOutcome::Fallback,
+        Err(_) => {
+            return if !*started_any {
+                PipelineOutcome::Fallback
+            } else {
+                PipelineOutcome::Exit(1)
+            };
+        }
     };
 
     let stage_count = resolved_stages.len();
@@ -856,14 +863,22 @@ fn execute_pipeline(
             } else {
                 let Ok(w) = out_writer.try_clone() else {
                     ctrl.kill_all();
-                    return PipelineOutcome::Fallback;
+                    return if !*started_any {
+                        PipelineOutcome::Fallback
+                    } else {
+                        PipelineOutcome::Exit(1)
+                    };
                 };
                 (Stdio::from(w), None)
             }
         } else {
             let Ok((r, w)) = os_pipe::pipe() else {
                 ctrl.kill_all();
-                return PipelineOutcome::Fallback;
+                return if !*started_any {
+                    PipelineOutcome::Fallback
+                } else {
+                    PipelineOutcome::Exit(1)
+                };
             };
             (Stdio::from(w), Some(r))
         };
@@ -873,7 +888,11 @@ fn execute_pipeline(
         } else {
             let Ok(w) = out_writer.try_clone() else {
                 ctrl.kill_all();
-                return PipelineOutcome::Fallback;
+                return if !*started_any {
+                    PipelineOutcome::Fallback
+                } else {
+                    PipelineOutcome::Exit(1)
+                };
             };
             Stdio::from(w)
         };
@@ -888,6 +907,7 @@ fn execute_pipeline(
             stderr_stdio,
         ) {
             Ok((child, killer)) => {
+                *started_any = true;
                 let pid = child.pid();
                 if !ctrl.add_killer(killer.clone()) {
                     // Cancelled/timed out while spawning.
@@ -924,7 +944,7 @@ fn execute_pipeline(
                     let _ = prev.wait();
                     prev.clear_killer_job(&pk);
                 }
-                return if !*emitted_any && idx == 0 {
+                return if !*started_any && idx == 0 {
                     PipelineOutcome::Fallback
                 } else {
                     PipelineOutcome::Exit(127)
@@ -942,7 +962,6 @@ fn execute_pipeline(
         match out_reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                *emitted_any = true;
                 if budget.emit(writer, job_id, &buf[..n]).is_err() {
                     ctrl.cancel();
                     break;
@@ -1057,7 +1076,7 @@ fn run_job(
     };
 
     let mut budget = OutputBudget::new(req.max_output_bytes);
-    let mut emitted_any = false;
+    let mut started_any = false;
     let mut final_exit = 0i32;
     let mut fallback = false;
     let mut io_broken = false;
@@ -1070,7 +1089,7 @@ fn run_job(
         &writer,
         job_id,
         &mut budget,
-        &mut emitted_any,
+        &mut started_any,
     ) {
         PipelineOutcome::Exit(code) => final_exit = code,
         PipelineOutcome::Fallback => fallback = true,
@@ -1095,7 +1114,7 @@ fn run_job(
                 &writer,
                 job_id,
                 &mut budget,
-                &mut emitted_any,
+                &mut started_any,
             ) {
                 PipelineOutcome::Exit(code) => final_exit = code,
                 PipelineOutcome::Fallback => {
