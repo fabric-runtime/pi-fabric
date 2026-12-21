@@ -20,7 +20,7 @@ import {
   type FabricSchemaMode,
 } from "./config.js";
 import { FabricSessionApprovals } from "./core/approval-controller.js";
-import { ACTION_POLICY_HOOK_NAME_PATTERN, FabricActionPolicyHooks } from "./core/action-policy-hooks.js";
+import { FabricActionPolicyHooks, FabricQuestionRenderers } from "./core/action-policy-hooks.js";
 import { readChildToolAllowlist } from "./core/child-tool-allowlist.js";
 import { NO_FOREGROUND, resolveForegroundTools, type FabricForegroundResolution } from "./core/foreground-tools.js";
 import { PrewalkController } from "./prewalk/controller.js";
@@ -47,8 +47,9 @@ import type {
   FabricActionDescriptor,
   FabricComponentDefinition,
   FabricProvider,
-  FabricQuestionRendererV1,
 } from "./protocol.js";
+
+export { FabricQuestionRenderers };
 import type { FabricRuntimeState } from "./fabric-runtime-state.js";
 import type { DecisionStore } from "./decisions/store.js";
 import type { FabricRuntimePaths } from "./runtime-paths.js";
@@ -601,62 +602,6 @@ export class FabricState {
     return runtime;
   }
 }
-
-/**
- * Question renderers registered over pi.events
- * (`pi-fabric:question-renderer:register:v1`). Registration is always
- * accepted; Fabric consults renderers only when `ui.questionRenderers` is true.
- */
-export class FabricQuestionRenderers {
-  readonly #renderers = new Map<string, { render: FabricQuestionRendererV1; externalSystems?: readonly string[] }>();
-
-  get size(): number {
-    return this.#renderers.size;
-  }
-
-  /**
-   * Register `render` under `name`; the same name replaces an earlier
-   * renderer in its original position, so a reloaded extension does not stack
-   * copies. The returned function removes only this registration.
-   */
-  register(
-    name: string,
-    render: FabricQuestionRendererV1,
-    options?: { externalSystems?: readonly string[] },
-  ): () => void {
-    if (!ACTION_POLICY_HOOK_NAME_PATTERN.test(name)) {
-      throw new Error("Question renderer name must match [A-Za-z0-9@][A-Za-z0-9@._/-]{0,63}");
-    }
-    if (typeof render !== "function") throw new Error("Question renderer must be a function");
-    const registration = {
-      render,
-      ...(options?.externalSystems !== undefined ? { externalSystems: [...options.externalSystems] } : {}),
-    };
-    this.#renderers.set(name, registration);
-    return () => {
-      if (this.#renderers.get(name) === registration) this.#renderers.delete(name);
-    };
-  }
-
-  clear(): void {
-    this.#renderers.clear();
-  }
-
-  /** A snapshot in registration order. */
-  list(): Array<{ name: string; render: FabricQuestionRendererV1; externalSystems?: readonly string[] }> {
-    return [...this.#renderers].map(([name, { render, externalSystems }]) => ({
-      name,
-      render,
-      ...(externalSystems !== undefined ? { externalSystems: [...externalSystems] } : {}),
-    }));
-  }
-
-  /** This registry when `ui.questionRenderers` is true and a renderer is registered; otherwise undefined. */
-  active(enabled: boolean | undefined): FabricQuestionRenderers | undefined {
-    return enabled === true && this.size > 0 ? this : undefined;
-  }
-}
-
 type ThinkingHookContext = Pick<ExtensionContext, "sessionManager" | "model">;
 
 /** True when the active branch's latest Fabric thinking entry holds an override. */

@@ -26,7 +26,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { AgentUsage } from "../agents/types.js";
+import type { AgentChildQuestionRequest, AgentChildQuestionResponse, AgentUsage } from "../agents/types.js";
 import { validateAgentResult } from "../agents/result.js";
 import { DecisionStore } from "../decisions/store.js";
 import { createFabricExtension, FabricDurableRefusal, prewarmFabricDurableKernel, type FabricDurableProvider } from "../durable-extension.js";
@@ -86,7 +86,9 @@ export interface DaemonShardCoordinatorBridge {
   requestUiPrompt(
     conversationId: string,
     prompt: Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
+    requestId?: string,
   ): Promise<DaemonUiPromptResult>;
+  cancelUiPrompt?(requestId: string): void;
   onSubmissionSettled(event: {
     conversationId: string;
     submissionId: number;
@@ -697,10 +699,14 @@ export class DaemonShard {
           if (!extId) return Promise.resolve({ cancelled: true });
           const { signal, ...wirePrompt } = prompt;
           if (signal?.aborted) return Promise.resolve({ cancelled: true });
-          const reqPromise = options.bridge.requestUiPrompt(extId, wirePrompt);
+          const requestId = `uip-${randomUUID()}`;
+          const reqPromise = options.bridge.requestUiPrompt(extId, wirePrompt, requestId);
           if (!signal) return reqPromise;
           return new Promise<DaemonUiPromptResult>((resolve) => {
-            const onAbort = () => resolve({ cancelled: true });
+            const onAbort = () => {
+              options.bridge.cancelUiPrompt?.(requestId);
+              resolve({ cancelled: true });
+            };
             signal.addEventListener("abort", onAbort, { once: true });
             void reqPromise.then(
               (res) => {
@@ -1605,6 +1611,22 @@ export class DaemonShard {
       params.targetConversationId,
       BACKGROUND_CONTEXT,
     );
+  }
+
+  /**
+   * Route a question from a child agent of `externalId` through the
+   * conversation's bridged extension context. Returns undefined when the
+   * conversation has no Pi extension bridge, so the caller decides headlessly.
+   */
+  async routeChildQuestion(
+    externalId: string,
+    request: AgentChildQuestionRequest,
+    options: { questionRenderers?: boolean },
+  ): Promise<AgentChildQuestionResponse | undefined> {
+    if (!this.#piBridge) return undefined;
+    const { conversation, meta } = await this.#resolveConversation(externalId);
+    if (meta.piExtensionsEnabled === false) return undefined;
+    return this.#piBridge.routeChildQuestion(conversation.id, meta, request, options, BACKGROUND_CONTEXT);
   }
 
   setInteractiveUi(externalId: string, active: boolean): void {

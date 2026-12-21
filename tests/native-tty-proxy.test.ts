@@ -515,6 +515,133 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     expect(tail).toContain("pi-fabric --session /tmp/demo.jsonl");
   }, 30_000);
 
+  async function runReexecProxy(opts: {
+    prefix: string;
+    frame: (args: { agentDir: string; workDir: string }) => Buffer;
+    reexecBin?: (tempDir: string) => string;
+  }): Promise<{ exitCode: number | null; stderrText: string; tempDir: string; agentDir: string; workDir: string }> {
+    const tempDir = makeTempDir(opts.prefix);
+    const nativeBin = resolveCompiledNativeBinary();
+    expect(nativeBin).toBeDefined();
+
+    const fakeDist = path.join(tempDir, "dist");
+    fs.mkdirSync(path.join(fakeDist, "cli", "host"), { recursive: true });
+    const buildHash = "beef12345678";
+    fs.writeFileSync(path.join(fakeDist, "cli", "host", "build-hash.txt"), `${buildHash}\n`, "utf8");
+    const agentDir = path.join(tempDir, "agent");
+    const workDir = path.join(tempDir, "work dir");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+    const runtimeBase = path.join(tempDir, "rt");
+    const paths0 = resolveInteractiveHostPaths({ agentDir, runtimeDir: runtimeBase, buildHash, shardIndex: 0 });
+    fs.mkdirSync(paths0.runtimeDir, { recursive: true, mode: 0o700 });
+    const token = "c".repeat(64);
+    const frame = opts.frame({ agentDir, workDir });
+
+    const srv = net.createServer((socket) => {
+      let magicChecked = false;
+      const dec = createBinaryClientFrameDecoder();
+      socket.on("data", (chunk: Buffer | string) => {
+        let data = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        if (!magicChecked) {
+          magicChecked = true;
+          data = data.subarray(4);
+        }
+        for (const msg of dec.push(data)) {
+          if (msg.type === "auth") {
+            socket.write(encodeBinaryHostMessage({ type: "auth_ok", pid: process.pid, buildHash, startedAt: 0 }));
+          } else if (msg.type === "attach") {
+            socket.write(encodeBinaryHostMessage({ type: "raw_mode", enabled: true }));
+            socket.write(frame);
+            socket.end();
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(paths0.socketPath, resolve));
+    cleanup.push(() => new Promise<void>((resolve) => srv.close(() => resolve())));
+    fs.writeFileSync(
+      paths0.ownerEnvPath,
+      `v=1\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=4\n`,
+      { mode: 0o600 },
+    );
+
+    const child = spawn(nativeBin!, ["--offline"], {
+      env: {
+        ...process.env,
+        PI_FABRIC_DIST_DIR: fakeDist,
+        PI_FABRIC_UI_HOST_DIR: runtimeBase,
+        PI_CODING_AGENT_DIR: agentDir,
+        PI_FABRIC_NATIVE_ALLOW_NON_TTY: "1",
+        PI_FABRIC_REEXEC_BIN: opts.reexecBin ? opts.reexecBin(tempDir) : path.join(tempDir, "missing-pi-fabric"),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderrText = "";
+    child.stderr.on("data", (buf: Buffer) => {
+      stderrText += buf.toString("utf8");
+    });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`reexec proxy timed out; stderr=${stderrText}`)), 15_000);
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+    return { exitCode, stderrText, tempDir, agentDir, workDir };
+  }
+
+  it.skipIf(!resolveCompiledNativeBinary())("execs the installed pi-fabric in the session cwd when the host sends reexec", async () => {
+    let reexecArgv: string[] = [];
+    let record = "";
+    const result = await runReexecProxy({
+      prefix: "pf-native-reexec-",
+      frame: ({ agentDir, workDir }) => {
+        reexecArgv = ["--agent-dir", agentDir, "--session", "/sessions/a b 🚀.jsonl"];
+        record = path.join(agentDir, "reexec.txt");
+        const script = path.join(agentDir, "fake.cjs");
+        fs.writeFileSync(script, `require("node:fs").writeFileSync(${JSON.stringify(record)},
+          [process.cwd(), ...process.argv.slice(2)].join("\\n"));
+          process.exit(7);`);
+        return encodeBinaryHostMessage({ type: "reexec", argv: [script, ...reexecArgv], cwd: workDir });
+      },
+      reexecBin: () => process.execPath,
+    });
+
+    expect(result.stderrText).toBe("");
+    expect(result.exitCode).toBe(7);
+    const lines = fs.readFileSync(record, "utf8").trimEnd().split("\n");
+    expect(fs.realpathSync(lines[0]!)).toBe(fs.realpathSync(result.workDir));
+    expect(lines.slice(1)).toEqual(reexecArgv);
+  }, 30_000);
+
+  it.skipIf(!resolveCompiledNativeBinary())("prints a shell-quoted resume command when the reexec binary cannot start", async () => {
+    const result = await runReexecProxy({
+      prefix: "pf-native-reexec-fail-",
+      frame: ({ workDir }) =>
+        encodeBinaryHostMessage({ type: "reexec", argv: ["--session", "/s/it's here.jsonl"], cwd: workDir }),
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderrText).toContain("could not reopen the session on the new build");
+    expect(result.stderrText).toContain(`pi-fabric '--session' '/s/it'\\''s here.jsonl'`);
+  }, 30_000);
+
+  it.skipIf(!resolveCompiledNativeBinary())("rejects a reexec frame whose lengths overrun the payload", async () => {
+    const result = await runReexecProxy({
+      prefix: "pf-native-reexec-bad-",
+      frame: () => {
+        // cwd length 0xffff with a 6-byte payload.
+        const payload = Buffer.from([0x00, 0x00, 0xff, 0xff, 0x00, 0x00]);
+        const header = Buffer.alloc(5);
+        header.writeUInt8(0x8b, 0);
+        header.writeUInt32BE(payload.length, 1);
+        return Buffer.concat([header, payload]);
+      },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderrText).toContain("malformed reexec frame");
+  }, 30_000);
+
   it("sends the terminal's allowlisted window identity in the ATTACH frame", async () => {
     const nativeBin = resolveCompiledNativeBinary();
     if (!nativeBin) return;
