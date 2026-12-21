@@ -140,7 +140,7 @@ describe.skipIf(process.platform === "win32")("Orca transport lifecycle", () => 
 });
 
 // Run inside an Orca terminal, or with its ORCA_* variables, to check a real server.
-describe.skipIf(process.env.PI_FABRIC_TEST_ORCA !== "1")("Orca transport against a real Orca", () => {
+describe.skipIf(process.env.ORCA_LIVE_TEST !== "1")("Orca transport against a real Orca", () => {
   const launch = (cwd: string, source: string, ...workerArguments: string[]) => {
     const workerPath = path.join(temporary(), "worker.mjs");
     fs.writeFileSync(workerPath, source);
