@@ -363,6 +363,7 @@ async function spawnRemoteShard(options: {
   let nextRpcId = 1;
   const pendingRpc = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   const watchCallbacks = new Map<string, DaemonWatchCallbacks>();
+  const shardPrompts = new Set<string>();
   const childQuestionDecisions = new Map<string, (decisionId: string) => void>();
   let stderrTail = "";
   child.stderr?.on("data", (chunk: Buffer) => {
@@ -433,11 +434,15 @@ async function spawnRemoteShard(options: {
           case "stopAgent":
             await options.bridge.stopAgent(String(p.id));
             return { ok: true };
-          case "requestUiPrompt":
+          case "requestUiPrompt": {
+            const requestId = String(p.requestId);
+            shardPrompts.add(requestId);
             return options.bridge.requestUiPrompt(
               String(p.conversationId),
               p.prompt as Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
-            );
+              requestId,
+            ).finally(() => shardPrompts.delete(requestId));
+          }
           default:
             throw new Error(`Unknown bridge method: ${method}`);
         }
@@ -463,6 +468,9 @@ async function spawnRemoteShard(options: {
         case "submission_settled":
           options.bridge.onSubmissionSettled(ev as unknown as SettlementResult);
           break;
+        case "cancel_ui_prompt":
+          if (shardPrompts.has(String(ev.requestId))) options.bridge.cancelUiPrompt?.(String(ev.requestId));
+          break;
         case "child_question_decision":
           childQuestionDecisions.get(String(ev.questionId))?.(String(ev.decisionId));
           break;
@@ -484,6 +492,7 @@ async function spawnRemoteShard(options: {
   });
 
   child.on("exit", () => {
+    for (const id of shardPrompts) options.bridge.cancelUiPrompt?.(id);
     for (const [, pending] of pendingRpc) {
       pending.reject(new Error(`Shard ${options.shardId} process exited`));
     }
@@ -517,7 +526,8 @@ async function spawnRemoteShard(options: {
       if (request.signal.aborted) return { cancelled: true };
       const questionId = randomUUID();
       const cancel = () => {
-        void callRpc("conversation.childQuestionCancel", { questionId }).catch(() => undefined);
+        const withdrawn = request.signal.reason instanceof Error && request.signal.reason.name === "ChildQuestionWithdrawnError";
+        void callRpc("conversation.childQuestionCancel", { questionId, withdrawn }).catch(() => undefined);
       };
       childQuestionDecisions.set(questionId, request.onDecision);
       request.signal.addEventListener("abort", cancel, { once: true });
@@ -1019,7 +1029,8 @@ export class FabricDaemonServer {
         this.#recordUiEffect(conversationId, effect);
         this.#broadcastConversationEvent(conversationId, { kind: "ui_effect", conversationId, effect });
       },
-      requestUiPrompt: (conversationId, prompt) => this.#requestUiPrompt(conversationId, prompt),
+      requestUiPrompt: (conversationId, prompt, id) => this.#requestUiPrompt(conversationId, prompt, id),
+      cancelUiPrompt: (id) => this.#cancelUiPrompt(id),
       onSubmissionSettled: (settled) => {
         this.#stepIdle({ type: "RunEnd" });
         this.#lastSettlement.set(settled.conversationId, settled);
@@ -1177,17 +1188,28 @@ export class FabricDaemonServer {
   async abort(id: string): Promise<void> {
     const { shard, summary } = await this.#shardForConversation(id);
     for (const controller of this.#questionAborts.get(summary.id) ?? []) controller.abort();
-    for (const [requestId, entry] of this.#pendingUiPrompts) {
-      if (entry.conversationId !== summary.id) continue;
-      if (!this.#answerUiPrompt(entry.ownerClientId, { requestId, cancelled: true })) continue;
-      const owner = [...this.#clients].find((client) => client.id === entry.ownerClientId);
-      if (owner) this.#send(owner, {
-        type: "event",
-        subscriptionId: entry.ownerSubscriptionId,
-        event: { kind: "ui_prompt_cancelled", conversationId: summary.id, requestId },
-      });
+    const cancelPrompts = () => {
+      for (const [id, entry] of this.#pendingUiPrompts) {
+        if (entry.conversationId === summary.id) this.#cancelUiPrompt(id);
+      }
+    };
+    cancelPrompts();
+    try {
+      await shard.abort(summary.id);
+    } finally {
+      cancelPrompts();
     }
-    await shard.abort(summary.id);
+  }
+
+  #cancelUiPrompt(requestId: string): void {
+    const entry = this.#pendingUiPrompts.get(requestId);
+    if (!entry || !this.#answerUiPrompt(entry.ownerClientId, { requestId, cancelled: true })) return;
+    const owner = [...this.#clients].find((client) => client.id === entry.ownerClientId);
+    if (owner) this.#send(owner, {
+      type: "event",
+      subscriptionId: entry.ownerSubscriptionId,
+      event: { kind: "ui_prompt_cancelled", conversationId: entry.conversationId, requestId },
+    });
   }
 
   waitForSettlement(id: string, timeoutMs?: number): Promise<SettlementResult> {
@@ -1345,6 +1367,7 @@ export class FabricDaemonServer {
   #requestUiPrompt(
     conversationId: string,
     prompt: Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
+    requestId = `uip-${randomUUID()}`,
   ): Promise<DaemonUiPromptResult> {
     const watcher = this.#findInteractiveWatcher(conversationId);
     const step = stepDaemonUiPrompt("None", {
@@ -1354,7 +1377,6 @@ export class FabricDaemonServer {
     if (step.action !== "Dispatch" || !watcher) {
       return Promise.resolve({ cancelled: true });
     }
-    const requestId = `uip-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const fullPrompt: DaemonUiPromptRequest = {
       requestId,
       conversationId,

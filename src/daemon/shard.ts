@@ -86,7 +86,9 @@ export interface DaemonShardCoordinatorBridge {
   requestUiPrompt(
     conversationId: string,
     prompt: Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
+    requestId?: string,
   ): Promise<DaemonUiPromptResult>;
+  cancelUiPrompt?(requestId: string): void;
   onSubmissionSettled(event: {
     conversationId: string;
     submissionId: number;
@@ -697,10 +699,14 @@ export class DaemonShard {
           if (!extId) return Promise.resolve({ cancelled: true });
           const { signal, ...wirePrompt } = prompt;
           if (signal?.aborted) return Promise.resolve({ cancelled: true });
-          const reqPromise = options.bridge.requestUiPrompt(extId, wirePrompt);
+          const requestId = `uip-${randomUUID()}`;
+          const reqPromise = options.bridge.requestUiPrompt(extId, wirePrompt, requestId);
           if (!signal) return reqPromise;
           return new Promise<DaemonUiPromptResult>((resolve) => {
-            const onAbort = () => resolve({ cancelled: true });
+            const onAbort = () => {
+              options.bridge.cancelUiPrompt?.(requestId);
+              resolve({ cancelled: true });
+            };
             signal.addEventListener("abort", onAbort, { once: true });
             void reqPromise.then(
               (res) => {

@@ -75,8 +75,9 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       onConversationUpdated: (summary) => send({ type: "event", event: { kind: "conversation_updated", summary } }),
       onApprovalRequested: (approval) => send({ type: "event", event: { kind: "approval_requested", approval } }),
       onUiEffect: (conversationId, effect) => send({ type: "event", event: { kind: "ui_effect", conversationId, effect } }),
-      requestUiPrompt: (conversationId, prompt) =>
-        callBridge<DaemonUiPromptResult>("requestUiPrompt", { conversationId, prompt }),
+      requestUiPrompt: (conversationId, prompt, requestId) =>
+        callBridge<DaemonUiPromptResult>("requestUiPrompt", { conversationId, prompt, requestId }),
+      cancelUiPrompt: (requestId) => send({ type: "event", event: { kind: "cancel_ui_prompt", requestId } }),
       onSubmissionSettled: (settled) => send({ type: "event", event: { kind: "submission_settled", ...settled } }),
     },
   });
@@ -187,9 +188,12 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
           childQuestions.delete(p.questionId);
         }
       }
-      case "conversation.childQuestionCancel":
-        childQuestions.get((params as { questionId: string }).questionId)?.abort();
+      case "conversation.childQuestionCancel": {
+        const { questionId, withdrawn } = params as { questionId: string; withdrawn?: boolean };
+        const reason = withdrawn ? Object.assign(new Error("Child withdrew question"), { name: "ChildQuestionWithdrawnError" }) : undefined;
+        childQuestions.get(questionId)?.abort(reason);
         return { ok: true };
+      }
       case "close":
         for (const controller of childQuestions.values()) controller.abort();
         await shard.close();
@@ -220,10 +224,12 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
   });
 
   process.on("disconnect", () => {
+    for (const controller of childQuestions.values()) controller.abort();
     void shard.close().finally(() => process.exit(0));
   });
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
     process.once(sig, () => {
+      for (const controller of childQuestions.values()) controller.abort();
       void shard.close().finally(() => process.exit(0));
     });
   }

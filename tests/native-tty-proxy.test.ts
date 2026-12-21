@@ -591,25 +591,21 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     return { exitCode, stderrText, tempDir, agentDir, workDir };
   }
 
-  it.skipIf(!resolveCompiledNativeBinary() || process.platform === "win32")("execs the installed pi-fabric in the session cwd when the host sends reexec", async () => {
+  it.skipIf(!resolveCompiledNativeBinary())("execs the installed pi-fabric in the session cwd when the host sends reexec", async () => {
     let reexecArgv: string[] = [];
     let record = "";
     const result = await runReexecProxy({
       prefix: "pf-native-reexec-",
       frame: ({ agentDir, workDir }) => {
         reexecArgv = ["--agent-dir", agentDir, "--session", "/sessions/a b 🚀.jsonl"];
-        return encodeBinaryHostMessage({ type: "reexec", argv: reexecArgv, cwd: workDir });
+        record = path.join(agentDir, "reexec.txt");
+        const script = path.join(agentDir, "fake.cjs");
+        fs.writeFileSync(script, `require("node:fs").writeFileSync(${JSON.stringify(record)},
+          [process.cwd(), ...process.argv.slice(2)].join("\\n"));
+          process.exit(7);`);
+        return encodeBinaryHostMessage({ type: "reexec", argv: [script, ...reexecArgv], cwd: workDir });
       },
-      reexecBin: (tempDir) => {
-        record = path.join(tempDir, "reexec.txt");
-        const fakeBin = path.join(tempDir, "fake-pi-fabric");
-        fs.writeFileSync(
-          fakeBin,
-          `#!/bin/sh\npwd > "${record}"\nfor a in "$@"; do printf '%s\\n' "$a" >> "${record}"; done\nexit 7\n`,
-          { mode: 0o755 },
-        );
-        return fakeBin;
-      },
+      reexecBin: () => process.execPath,
     });
 
     expect(result.stderrText).toBe("");
@@ -619,7 +615,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     expect(lines.slice(1)).toEqual(reexecArgv);
   }, 30_000);
 
-  it.skipIf(!resolveCompiledNativeBinary() || process.platform === "win32")("prints a shell-quoted resume command when the reexec binary cannot start", async () => {
+  it.skipIf(!resolveCompiledNativeBinary())("prints a shell-quoted resume command when the reexec binary cannot start", async () => {
     const result = await runReexecProxy({
       prefix: "pf-native-reexec-fail-",
       frame: ({ workDir }) =>
@@ -630,7 +626,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     expect(result.stderrText).toContain(`pi-fabric '--session' '/s/it'\\''s here.jsonl'`);
   }, 30_000);
 
-  it.skipIf(!resolveCompiledNativeBinary() || process.platform === "win32")("rejects a reexec frame whose lengths overrun the payload", async () => {
+  it.skipIf(!resolveCompiledNativeBinary())("rejects a reexec frame whose lengths overrun the payload", async () => {
     const result = await runReexecProxy({
       prefix: "pf-native-reexec-bad-",
       frame: () => {

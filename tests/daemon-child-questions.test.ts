@@ -177,6 +177,10 @@ describe("daemon external child questions", () => {
       expect(await client.answerUiPrompt({ requestId: prompt.requestId, value: "A" })).toEqual({ accepted: false });
     } else process.kill(shard.pid, "SIGKILL");
     await bridge.waitAgent(child.id, 15_000);
+    if (outcome === "shard exits") {
+      await vi.waitFor(() => expect(cancelled).toEqual([prompt.requestId]));
+      expect(await client.answerUiPrompt({ requestId: prompt.requestId, value: "A" })).toEqual({ accepted: false });
+    }
     expect(await store.list()).toEqual([
       expect.objectContaining({ id: decision!.id, status: outcome === "answer" ? "answered" : "cancelled" }),
     ]);

@@ -179,9 +179,9 @@ export class InteractiveHostServer {
   #draining: { now: boolean } | undefined;
   #drainTimer: NodeJS.Timeout | undefined;
   #buildWatchTimer: NodeJS.Timeout | undefined;
-  readonly #migrations = new Set<Promise<void>>();
-  /** Sockets that were sent `reexec` and have not closed yet; the host waits for them before closing. */
-  readonly #migratingSockets = new Set<net.Socket>();
+  #pendingShutdowns = 0;
+  /** Sockets that were sent `exit` or `reexec` and have not closed yet; the host waits for them before closing. */
+  readonly #closingSockets = new Set<net.Socket>();
 
   #server: net.Server | undefined;
   #stopHeartbeat: (() => void) | undefined;
@@ -399,12 +399,7 @@ export class InteractiveHostServer {
         blocker = "snapshot failed";
       }
       if (blocker !== undefined) continue;
-      const migration = win.shutdown({ reexec: true });
-      this.#migrations.add(migration);
-      void migration.finally(() => {
-        this.#migrations.delete(migration);
-        this.#closeIfDrained();
-      });
+      void win.shutdown({ reexec: true }).catch(() => undefined);
     }
     this.#closeIfDrained();
   }
@@ -414,8 +409,8 @@ export class InteractiveHostServer {
       this.#activeWindows.size === 0 &&
       this.#detachedWindows.size === 0 &&
       this.#pendingAttaches === 0 &&
-      this.#migrations.size === 0 &&
-      this.#migratingSockets.size === 0
+      this.#pendingShutdowns === 0 &&
+      this.#closingSockets.size === 0
     );
   }
 
@@ -424,9 +419,9 @@ export class InteractiveHostServer {
     void this.close();
   }
 
-  /** Keep the host up until the client has read `reexec` and hung up, or a safety timeout passes. */
-  #trackMigratingSocket(socket: net.Socket): void {
-    this.#migratingSockets.add(socket);
+  /** Keep the host up until the client has read its final frame and hung up, or a safety timeout passes. */
+  #trackClosingSocket(socket: net.Socket): void {
+    this.#closingSockets.add(socket);
     let timer: NodeJS.Timeout | undefined;
     runOutsideWindowScope(() => {
       timer = setTimeout(() => socket.destroy(), MIGRATING_SOCKET_TIMEOUT_MS);
@@ -434,7 +429,8 @@ export class InteractiveHostServer {
     });
     socket.once("close", () => {
       clearTimeout(timer);
-      this.#migratingSockets.delete(socket);
+      this.#closingSockets.delete(socket);
+      this.#armIdleTimer();
       this.#closeIfDrained();
     });
   }
@@ -549,10 +545,10 @@ export class InteractiveHostServer {
   #armIdleTimer(): void {
     this.#clearIdleTimer();
     if (this.#closed || this.#idleExitMs <= 0) return;
-    if (this.#activeWindows.size > 0 || this.#detachedWindows.size > 0) return;
+    if (!this.#isDrained()) return;
     runOutsideWindowScope(() => {
       this.#idleTimer = setTimeout(() => {
-        if (this.#activeWindows.size === 0 && this.#detachedWindows.size === 0) {
+        if (this.#isDrained()) {
           void this.close();
         }
       }, this.#idleExitMs);
@@ -1141,6 +1137,7 @@ export class InteractiveHostServer {
       if (shutdownPromise) return shutdownPromise;
       // Shutdown can be triggered from outside the window (socket close, host close); extension
       // shutdown hooks still act for this window.
+      this.#pendingShutdowns += 1;
       shutdownPromise = runInWindowScope(scope, async () => {
         mode.isShuttingDown = true;
         mode.onInputCallback = undefined;
@@ -1158,7 +1155,8 @@ export class InteractiveHostServer {
           win.onResumed = undefined;
         }
 
-        const exitCode = opts?.exitCode ?? 0;
+        let exitCode = opts?.exitCode ?? 0;
+        let stderr = opts?.stderr;
         let resumeCommand: string | undefined;
         let reexecArgv: string[] | undefined;
         let reexecCwd = sessionCwd;
@@ -1195,7 +1193,12 @@ export class InteractiveHostServer {
             if (opts?.reexec && !releaseFailed) {
               const resumeArgs = hostedResumeArgs(sm, effectiveAgentDir, sdk.getAgentDir(), { byPath: true });
               const storeArgs = hostedStoreArgs(sm, effectiveAgentDir, sdk.getAgentDir());
-              reexecArgv = resumeArgs ?? (sm.isPersisted() ? storeArgs : [...storeArgs, "--no-session"]);
+              if (!resumeArgs && runtime.session.messages.length > 0) {
+                exitCode = 1;
+                stderr = "pi-fabric: session file unavailable after shutdown. Cannot reopen this conversation.";
+              } else {
+                reexecArgv = resumeArgs ?? (sm.isPersisted() ? storeArgs : [...storeArgs, "--no-session"]);
+              }
               reexecCwd = sm.getCwd();
             } else {
               resumeCommand = formatHostedResumeCommand(sm, effectiveAgentDir, sdk.getAgentDir());
@@ -1207,23 +1210,25 @@ export class InteractiveHostServer {
           if (targetSocket && !targetSocket.destroyed) {
             if (reexecArgv) {
               this.#send(targetSocket, { type: "reexec", argv: reexecArgv, cwd: reexecCwd });
-              this.#trackMigratingSocket(targetSocket);
             } else {
               this.#send(targetSocket, {
                 type: "exit",
                 code: exitCode,
-                ...(opts?.stderr ? { stderr: opts.stderr } : {}),
+                ...(stderr ? { stderr } : {}),
                 ...(resumeCommand ? { resumeCommand } : {}),
               });
             }
+            this.#trackClosingSocket(targetSocket);
             targetSocket.end();
           }
           if (win) win.socket = undefined;
           socketTerminal.detachClient();
           this.#scheduleOwnerRefresh(false);
-          this.#armIdleTimer();
-          this.#closeIfDrained();
         }
+      }).finally(() => {
+        this.#pendingShutdowns -= 1;
+        this.#armIdleTimer();
+        this.#closeIfDrained();
       });
       return shutdownPromise;
     };
