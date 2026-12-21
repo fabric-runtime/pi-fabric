@@ -104,7 +104,24 @@ extern "C" fn on_signal(sig: libc::c_int) {
     }
 }
 
-fn setup_signals() -> Option<(i32, i32)> {
+/// Self-pipe that `on_signal` writes to. Dropping it unregisters the write end
+/// before closing it, so a later signal cannot write to a reused descriptor.
+struct SignalPipe {
+    read: i32,
+    write: i32,
+}
+
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        SIG_PIPE_WRITE.store(-1, Ordering::Relaxed);
+        unsafe {
+            libc::close(self.read);
+            libc::close(self.write);
+        }
+    }
+}
+
+fn setup_signals() -> Option<SignalPipe> {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return None;
@@ -134,7 +151,7 @@ fn setup_signals() -> Option<(i32, i32)> {
         libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGCONT, &sa, std::ptr::null_mut());
     }
-    Some((fds[0], fds[1]))
+    Some(SignalPipe { read: fds[0], write: fds[1] })
 }
 
 pub fn is_stdio_tty() -> bool {
@@ -289,16 +306,12 @@ pub fn run_session(
     window_id: Option<&str>,
     resume_token: Option<&str>,
 ) -> Option<i32> {
-    let (sig_rd, sig_wr) = setup_signals()?;
+    let signal_pipe = setup_signals()?;
     let mut raw_guard = RawModeGuard::new();
 
     let (cols, rows) = get_terminal_size();
     let attach = build_attach_payload(args, window_id, resume_token, cols, rows);
     if send_frame(&mut stream, TAG_C_ATTACH, &attach).is_err() {
-        unsafe {
-            libc::close(sig_rd);
-            libc::close(sig_wr);
-        }
         return None;
     }
 
@@ -316,7 +329,7 @@ pub fn run_session(
                 revents: 0,
             },
             libc::pollfd {
-                fd: sig_rd,
+                fd: signal_pipe.read,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -342,7 +355,7 @@ pub fn run_session(
         // 1. Handle signals from self-pipe.
         if (pfds[1].revents & libc::POLLIN) != 0 {
             let mut sbuf = [0u8; 64];
-            let sn = unsafe { libc::read(sig_rd, sbuf.as_mut_ptr().cast(), sbuf.len()) };
+            let sn = unsafe { libc::read(signal_pipe.read, sbuf.as_mut_ptr().cast(), sbuf.len()) };
             if sn > 0 {
                 let mut saw_winch = false;
                 for &b in &sbuf[..sn as usize] {
@@ -563,10 +576,19 @@ pub fn run_session(
     };
 
     raw_guard.set(false);
-    SIG_PIPE_WRITE.store(-1, Ordering::Relaxed);
-    unsafe {
-        libc::close(sig_rd);
-        libc::close(sig_wr);
-    }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_attach_unregisters_the_signal_pipe() {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let dir = Path::new("/");
+        assert_eq!(run_session(stream, dir, dir, dir, "test", 1, 1, &[], None, None), None);
+        assert_eq!(SIG_PIPE_WRITE.load(Ordering::Relaxed), -1);
+    }
 }
