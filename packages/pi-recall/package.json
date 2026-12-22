@@ -1,5 +1,5 @@
 {
-  "name": "pi-recall",
+  "name": "@monotykamary/pi-recall",
   "version": "0.4.0",
   "type": "module",
   "description": "Engine-free session memory: BM25-ranked recall over raw pi session JSONL, full-entry expand with role filter, session outline (memory_outline), session catalog, integrity refusal. CLI pi-recall + declared pi tools (memory_recall/expand/outline/sessions, direct exposure).",

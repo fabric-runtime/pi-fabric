@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "pi-recall",
+      "name": "@monotykamary/pi-recall",
       "devDependencies": {
         "@types/node": "^22",
         "bun-types": "^1.4.4",

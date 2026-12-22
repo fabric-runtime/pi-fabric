@@ -7,8 +7,8 @@ package. MIT.
 
 ## Install
 
-    pi install npm:pi-recall     # the memory tools and the skill in pi
-    bun add -g pi-recall         # the pi-recall command; it runs on Bun
+    pi install npm:@monotykamary/pi-recall   # the memory tools and the skill in pi
+    bun add -g @monotykamary/pi-recall       # the pi-recall command; it runs on Bun
 
 pi-fabric already includes these memory tools. Install this package when you
 want them without Fabric. The original author also publishes a
