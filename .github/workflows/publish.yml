@@ -1,8 +1,9 @@
 name: Publish
 
-# Releases of pi-fabric go out from here, and only from here.
+# Releases of pi-fabric and pi-recall go out from here, and only from here.
 #
-#   1. Bump "version" in package.json (the `chore(release): X.Y.Z` commit).
+#   1. Bump "version" in package.json (the `chore(release): X.Y.Z` commit), or
+#      in packages/pi-recall/package.json.
 #   2. Push it to main. This workflow publishes every version that npm does
 #      not have yet; any other push is a no-op.
 #
@@ -12,6 +13,7 @@ name: Publish
 # Auth is npm Trusted Publishing (OIDC): npm trusts this file, so no npm token
 # is stored anywhere. Registered once with
 #   npm trust github pi-fabric --repo fabric-runtime/pi-fabric --file publish.yml --allow-publish
+#   npm trust github @monotykamary/pi-recall --repo fabric-runtime/pi-fabric --file publish.yml --allow-publish
 #
 # Bun installs and packs exactly as `bun publish` does; npm uploads the
 # tarballs because only the npm CLI speaks trusted publishing.
@@ -22,7 +24,7 @@ name: Publish
 on:
   push:
     branches: [main]
-    paths: [package.json]
+    paths: [package.json, packages/pi-recall/package.json]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -59,7 +61,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           specs=$(
-          node -p "const p = require('./package.json'); p.name + '@' + p.version"
+          node -p "['./package.json', './packages/pi-recall/package.json'].map((f) => { const p = require(f); return p.name + '@' + p.version; }).join(' ')"
           )
           missing=""
           for spec in $specs; do
@@ -116,6 +118,7 @@ jobs:
         run: |
           bun run --if-present prepublishOnly
           bun pm pack --destination "$RUNNER_TEMP/pack"
+          (cd packages/pi-recall && bun pm pack --destination "$RUNNER_TEMP/pack")
 
       - name: Upload tarballs
         if: steps.release.outputs.mode != 'skip'
