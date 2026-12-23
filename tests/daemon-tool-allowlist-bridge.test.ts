@@ -49,6 +49,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
 
     const captured: CapturedTurn[] = [];
     const observedBySession = new Map<string, ObservedHook>();
+    const startTools = new Map<string, string[]>();
 
     const faux = fauxProvider({
       provider: "probe",
@@ -84,6 +85,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
 
       pi.on("session_start", (_ev, ctx: ExtensionContext) => {
         startSessionManager = ctx.sessionManager;
+        startTools.set(ctx.sessionManager.getSessionId(), pi.getActiveTools());
       });
 
       pi.on("before_agent_start", (ev, ctx: ExtensionContext) => {
@@ -126,7 +128,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
         if (!compactReachable) return undefined;
         const base = eventWithOpts.systemPrompt ?? "";
         const guidance = "<context-tools>\n- context_compact: compact at phase boundary\n</context-tools>";
-        return { systemPrompt: base ? `${base}\n\n${guidance}` : guidance };
+        return { systemPrompt: base ? `${guidance}\n\n${base}` : guidance };
       });
 
       pi.on("context_with_system" as never, (ev: { systemPrompt?: string }, ctx: ExtensionContext) => {
@@ -218,6 +220,12 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
       expect(childObs.systemPrompt).toContain("Participant identity: task-worker (agent");
       expect(childObs.eventEnvSection).toContain("Participant identity: task-worker (agent");
       expect(childTurn.sections?.["pi-extension-system"]).toBeUndefined();
+
+      const entries = await client.entries({ conversationId: child.id });
+      const fork = await client.fork(child.id, Number((entries.items[0] as { id: number }).id));
+      await client.submit({ conversationId: fork.id, content: "continue" });
+      expect((await client.wait(fork.id, 30_000)).status).toBe("done");
+      expect(startTools.get(fork.id)).toEqual(["fabric_exec"]);
 
       // 2. Root interactive session WITH context_compact (fullCodeMode: true)
       const rootConv = await client.createConversation({
@@ -369,6 +377,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
       builtInTools: new Map(),
       discoverFromSettings: false,
       maxCachedConversations: 8,
+      getToolAgent: async () => ({ tools: [{ name: "fabric_exec" }], callable: [{ name: "read" }] }),
       piExtensionFactories: [
         {
           name: "lru-policy-probe",
@@ -418,11 +427,6 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
       });
 
       const conv1 = 1 as BridgeConversationId;
-      bridge.setConversationTools(conv1, {
-        modelTools: ["fabric_exec"],
-        callableTools: ["read"],
-        fullCodeMode: true,
-      });
       await bridge.emitModelSelect(
         conv1,
         { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirA, fullCodeMode: true, recursive: false, approvalMode: "allow", createdAt: 0 },
@@ -469,7 +473,8 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
         "set",
         undefined as unknown as BridgeContext,
       );
-      expect(observed[0]?.all).toContain("context_compact");
+      expect(observed[0]?.active).toEqual(["fabric_exec"]);
+      expect(observed[0]?.all).not.toContain("context_compact");
     } finally {
       vi.useRealTimers();
       await bridge.close();

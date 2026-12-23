@@ -186,6 +186,8 @@ export interface PiExtensionBridgeOptions {
       signal?: AbortSignal;
     },
   ) => Promise<DaemonUiPromptResult>;
+  /** Read durable policy before any scoped factory or session_start handler runs. */
+  getToolAgent?: (conversationId: ConversationId) => Promise<ToolAgent>;
   /** Resolve live context usage for `ctx.getContextUsage()`. */
   getContextUsage?: (
     conversationId: ConversationId,
@@ -231,6 +233,10 @@ export type BridgedUserBashResult =
   | { handled: true; exitCode: number; output: string }
   | { handled: false; command: string };
 
+interface ToolAgent {
+  readonly tools: readonly { readonly name: string }[];
+  readonly callable: readonly { readonly name: string }[];
+}
 export interface ConversationToolPolicy {
   readonly modelTools: readonly string[];
   readonly callableTools: readonly string[];
@@ -1230,7 +1236,6 @@ export async function createPiExtensionBridge(
 
   // 4. Per-conversation scoped extension state (LRU-bounded, isolated closures, durable appendEntry).
   const convStates = new Map<ConversationId, ConversationBridgeState>();
-  const pendingToolPolicies = new Map<ConversationId, ConversationToolPolicy>();
 
   const buildFabricExecToolInfo = (): ToolInfo =>
     ({
@@ -1258,7 +1263,7 @@ export async function createPiExtensionBridge(
 
   const syncToolPolicyFromAgent = (
     state: ConversationBridgeState,
-    agent: { readonly tools?: readonly { readonly name: string }[]; readonly callable?: readonly { readonly name: string }[] } | undefined,
+    agent: ToolAgent | undefined,
     meta: DaemonConversationMeta | undefined,
   ): void => {
     if (!agent?.tools) return;
@@ -1731,25 +1736,14 @@ export async function createPiExtensionBridge(
       }
     }
     if (oldestId !== undefined) {
-      await evictConversation(oldestId, { preservePolicy: true });
+      await evictConversation(oldestId);
     }
   };
 
-  const evictConversation = async (
-    conversationId: ConversationId,
-    evictOptions?: { preservePolicy?: boolean },
-  ): Promise<void> => {
+  const evictConversation = async (conversationId: ConversationId): Promise<void> => {
     const state = convStates.get(conversationId);
-    if (!state) {
-      if (!evictOptions?.preservePolicy) pendingToolPolicies.delete(conversationId);
-      return;
-    }
+    if (!state) return;
     convStates.delete(conversationId);
-    if (evictOptions?.preservePolicy && state.toolPolicy) {
-      pendingToolPolicies.set(conversationId, state.toolPolicy);
-    } else {
-      pendingToolPolicies.delete(conversationId);
-    }
     state.decisionFeedStop?.();
     const ctx = makeExtensionContext(state, undefined);
     for (const inst of state.instances) {
@@ -1778,11 +1772,6 @@ export async function createPiExtensionBridge(
       if (meta?.externalId) existing.externalId = meta.externalId;
       if (meta?.cwd) existing.cwd = meta.cwd;
       if (meta?.projectRoot) existing.projectRoot = meta.projectRoot;
-      const pendingPolicy = pendingToolPolicies.get(conversationId);
-      if (pendingPolicy) {
-        existing.toolPolicy = pendingPolicy;
-        pendingToolPolicies.delete(conversationId);
-      }
       return existing;
     }
 
@@ -1795,8 +1784,7 @@ export async function createPiExtensionBridge(
         : undefined);
 
     const stateRef: { current?: ConversationBridgeState } = {};
-    const pendingPolicy = pendingToolPolicies.get(conversationId);
-    if (pendingPolicy) pendingToolPolicies.delete(conversationId);
+    const agent = await options.getToolAgent?.(conversationId);
     const initialCwd = meta?.cwd ?? options.defaultCwd;
     const initialExternalId = meta?.externalId;
     const state: ConversationBridgeState = {
@@ -1805,7 +1793,6 @@ export async function createPiExtensionBridge(
       cwd: initialCwd,
       ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
       ...(meta?.name ? { sessionName: meta.name } : {}),
-      ...(pendingPolicy ? { toolPolicy: pendingPolicy } : {}),
       sessionManager: createConversationSessionManager(stateRef, initialCwd, initialExternalId ?? String(conversationId)),
       eventBus: createMiniEventBus((channel) => {
         if (channel === FABRIC_DECISIONS_CHANGED_EVENT) {
@@ -1827,6 +1814,7 @@ export async function createPiExtensionBridge(
       questionRenderers: new FabricQuestionRenderers(),
       sessionStartEmitted: false,
     };
+    syncToolPolicyFromAgent(state, agent, meta);
     stateRef.current = state;
 
     wireDecisionsEventBus(state);
@@ -2323,11 +2311,7 @@ export async function createPiExtensionBridge(
         const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
         const doc = await input.read.snapshot(PiExtensionEntriesDoc, input.conversationId, context);
         const state = await getOrCreateConversationState(input.conversationId, meta, doc);
-        syncToolPolicyFromAgent(
-          state,
-          input.agent as { readonly tools?: readonly { readonly name: string }[]; readonly callable?: readonly { readonly name: string }[] },
-          meta,
-        );
+        syncToolPolicyFromAgent(state, input.agent, meta);
         const ctx = makeExtensionContext(state, meta);
         const basePrompt = buildBridgedEnvironmentSection(meta, state.cwd);
         let prompt = basePrompt;
@@ -2367,12 +2351,8 @@ export async function createPiExtensionBridge(
         const parts: string[] = [];
         if (additions.length > 0) {
           const finalPrompt = additions.at(-1)!;
-          if (basePrompt && finalPrompt.startsWith(basePrompt)) {
-            const suffix = finalPrompt.slice(basePrompt.length).trim();
-            if (suffix) parts.push(suffix);
-          } else if (finalPrompt.trim()) {
-            parts.push(finalPrompt.trim());
-          }
+          const delta = (basePrompt ? finalPrompt.replace(basePrompt, "") : finalPrompt).trim();
+          if (delta) parts.push(delta);
         }
         for (const sec of addedSections) {
           if (!parts.some((p) => p.includes(sec))) parts.push(sec);
@@ -3115,9 +3095,6 @@ export async function createPiExtensionBridge(
       const state = convStates.get(conversationId);
       if (state) {
         state.toolPolicy = copy;
-        pendingToolPolicies.delete(conversationId);
-      } else {
-        pendingToolPolicies.set(conversationId, copy);
       }
     },
     emitUserBash: async (conversationId, meta, command, cwd, context) => {
@@ -3201,7 +3178,6 @@ export async function createPiExtensionBridge(
       for (const id of [...convStates.keys()]) {
         await evictConversation(id);
       }
-      pendingToolPolicies.clear();
       for (const bus of probeBuses) bus.clear();
     },
   };
