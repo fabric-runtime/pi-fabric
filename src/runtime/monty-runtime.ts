@@ -6,6 +6,7 @@ import { piBashExitMetadata } from "../core/pi-bash-error.js";
 import { isPiShellRef } from "../core/pi-tools.js";
 import type { FabricHostCall, FabricKernelRuntime, FabricSandboxOptions, FabricSandboxResult } from "./kernel.js";
 import { HumanWaitDeadlinePause } from "./deadline-pause.js";
+import { deadlineDelay } from "./deadline-delay.js";
 import { montyBindings } from "./monty-bridge.js";
 import { MONTY_BOOTSTRAP_SOURCE, montyErrorText, prepareMontySource } from "./monty-source.js";
 import { montyInput, normalizeMontyValue } from "./monty-values.js";
@@ -222,7 +223,7 @@ export class MontyRuntime implements FabricKernelRuntime {
       timer = setTimeout(() => {
         if (Date.now() < deadlineAt) scheduleDeadline();
         else stop("timed_out");
-      }, Math.min(2_147_483_647, Math.max(0, deadlineAt - Date.now())));
+      }, deadlineDelay(deadlineAt - Date.now()));
     };
     scheduleDeadline();
     const humanWait = new HumanWaitDeadlinePause({

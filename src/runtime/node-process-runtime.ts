@@ -3,6 +3,7 @@ import { runAbortable, settleWithin } from "../async-settlement.js";
 import { piBashExitMetadata } from "../core/pi-bash-error.js";
 import { isPiShellRef } from "../core/pi-tools.js";
 import { HumanWaitDeadlinePause } from "./deadline-pause.js";
+import { deadlineDelay } from "./deadline-delay.js";
 import { guestSetupSource } from "./quickjs-runtime.js";
 import type { FabricHostCall, FabricSandboxOptions, FabricSandboxResult } from "./kernel.js";
 import { NODE_PROCESS_CHILD_SOURCE } from "./node-process-child-source.js";
@@ -337,7 +338,7 @@ export class NodeProcessRuntime {
         deadline = setTimeout(() => {
           const error = `Execution timed out after ${effectiveTimeoutMs}ms`;
           finish({ value: undefined, logs: [], terminationReason: "timed_out", error });
-        }, Math.min(2_147_483_647, Math.max(0, deadlineAt - Date.now())));
+        }, deadlineDelay(deadlineAt - Date.now()));
         deadline.unref?.();
       };
       const extendDeadline = (ref: string, args: Record<string, unknown>): void => {

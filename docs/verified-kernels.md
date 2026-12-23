@@ -428,9 +428,19 @@ These boundaries are deliberate. Executed kernels and mandatory result checks
 remove the parallel-model gap for the specified decisions. They do not turn
 unverified host observations or adapters into proven facts.
 
+## Runtime timer bounds
+
+Both Node and Monty schedule deadlines with `src/runtime/deadline-delay.ts`.
+`tests/verified-deadline-delay.test.ts` runs gdp-wired's ordinary TypeScript
+function verifier on that source. For integer delays it checks that expired
+timers clamp to zero, in-range delays are unchanged, and oversized delays
+clamp to 2,147,483,647 ms. A mutant drops the upper bound and must produce
+a counterexample. Runtime examples also cover fractional delays.
+The proof covers the clamp, not the clock or timer delivery.
+
 ## Native PFX2 exec limits
 
-The separate `native-proof` crate pins the Rust SDK at gdp-wired v0.74.0.
+The separate `native-proof` crate pins the Rust SDK at gdp-wired v0.75.0.
 Its stateless rule proves the exact accepted ranges for the frame length
 (16–65,536 bytes), argument count (1–256), and each environment list
 (0–64). The proof runner requires checked verdicts without assumptions and
@@ -457,7 +467,7 @@ On macOS the library suffix is `.dylib`.
 
 ```sh
 cargo fetch --locked --manifest-path native-proof/Cargo.toml
-sdk=$(echo "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/gdp-wired-*/0511f80)
+sdk=$(echo "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/gdp-wired-*/ed3f8d4)
 cargo build --locked --release --manifest-path "$sdk/rust/Cargo.toml" -p gdp-wired-ffi
 bun scripts/benchmark-native-proofs.mjs "$sdk" "$sdk/rust/target/release/libgdp_wired_ffi.so"
 ```
