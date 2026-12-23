@@ -1020,6 +1020,11 @@ export class DaemonShard {
     this.#durableToExternal.set(conversation.id, externalId);
 
     if (this.#piBridge && piExtensionsEnabled) {
+      this.#piBridge.setConversationTools(conversation.id, {
+        callableTools: tools.map((t) => t.name),
+        modelTools: (modelTools ?? tools).map((t) => t.name),
+        fullCodeMode,
+      });
       const resolvedModelObj = modelRef ? this.#models.getModel?.(modelRef.provider, modelRef.modelId) : undefined;
       await this.#piBridge.emitModelSelect(
         conversation.id,
@@ -1303,6 +1308,13 @@ export class DaemonShard {
     }
 
     if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+      if (toolChange.tools !== undefined) {
+        this.#piBridge.setConversationTools(conversation.id, {
+          callableTools: toolChange.tools.map((t) => t.name),
+          modelTools: (toolChange.modelTools ?? toolChange.tools).map((t) => t.name),
+          fullCodeMode: nextFullCode,
+        });
+      }
       if (modelRef !== undefined) {
         const nextModelObj = modelRef ? this.#models.getModel?.(modelRef.provider, modelRef.modelId) : undefined;
         await this.#piBridge.emitModelSelect(

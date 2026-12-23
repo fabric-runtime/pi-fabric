@@ -63,6 +63,10 @@ import {
   FABRIC_DECISION_REQUEST_EVENT,
   FABRIC_DECISIONS_CAPABILITY_EVENT,
   FABRIC_DECISIONS_CHANGED_EVENT,
+  FABRIC_TOOL_PLACEMENT_EVENT,
+  readFabricToolPlacementRequestV1,
+  type FabricToolPlacement,
+  type FabricToolPlacementMode,
   FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
   type FabricDecisionAnswerRequestV1,
   type FabricDecisionRequestV1,
@@ -227,6 +231,12 @@ export type BridgedUserBashResult =
   | { handled: true; exitCode: number; output: string }
   | { handled: false; command: string };
 
+export interface ConversationToolPolicy {
+  readonly modelTools: readonly string[];
+  readonly callableTools: readonly string[];
+  readonly fullCodeMode: boolean;
+}
+
 export interface PiExtensionBridge {
   readonly durableExtensions: readonly Extension[];
   readonly providerBridgeExtension: Extension;
@@ -330,6 +340,7 @@ export interface PiExtensionBridge {
     conversationId: ConversationId,
     patch: { editorText?: string; toolsExpanded?: boolean },
   ): void;
+  setConversationTools(conversationId: ConversationId, policy: ConversationToolPolicy): void;
   emitUserBash(
     conversationId: ConversationId | undefined,
     meta: DaemonConversationMeta | undefined,
@@ -433,9 +444,12 @@ interface ScopedExtensionInstance {
 
 interface ConversationBridgeState {
   conversationId: ConversationId;
+  externalId?: string;
   cwd: string;
   projectRoot?: string;
   sessionName?: string | undefined;
+  toolPolicy?: ConversationToolPolicy;
+  sessionManager: ExtensionContext["sessionManager"];
   eventBus: MiniEventBus;
   instances: ScopedExtensionInstance[];
   entries: BridgedSessionEntry[];
@@ -1216,6 +1230,89 @@ export async function createPiExtensionBridge(
 
   // 4. Per-conversation scoped extension state (LRU-bounded, isolated closures, durable appendEntry).
   const convStates = new Map<ConversationId, ConversationBridgeState>();
+  const pendingToolPolicies = new Map<ConversationId, ConversationToolPolicy>();
+
+  const buildFabricExecToolInfo = (): ToolInfo =>
+    ({
+      name: "fabric_exec",
+      description: "Execute TypeScript in the pi-fabric code-mode runtime",
+      exposure: "direct",
+      sourceInfo: { path: "", source: "pi-fabric", scope: "user", origin: "package" },
+    }) as unknown as ToolInfo;
+
+  const getConversationActiveToolNames = (state: ConversationBridgeState | undefined): string[] => {
+    if (state?.toolPolicy) return [...state.toolPolicy.modelTools];
+    return [...options.builtInTools.keys(), ...discoveredTools.keys()];
+  };
+
+  const getConversationToolInfos = (state: ConversationBridgeState | undefined): ToolInfo[] => {
+    const base = collectToolInfos();
+    if (!state?.toolPolicy) return base;
+    const enabled = new Set<string>([...state.toolPolicy.modelTools, ...state.toolPolicy.callableTools]);
+    const filtered = base.filter((tool) => enabled.has(tool.name));
+    if (enabled.has("fabric_exec") && !filtered.some((tool) => tool.name === "fabric_exec")) {
+      filtered.push(buildFabricExecToolInfo());
+    }
+    return filtered;
+  };
+
+  const syncToolPolicyFromAgent = (
+    state: ConversationBridgeState,
+    agent: { readonly tools?: readonly { readonly name: string }[]; readonly callable?: readonly { readonly name: string }[] } | undefined,
+    meta: DaemonConversationMeta | undefined,
+  ): void => {
+    if (!agent?.tools) return;
+    const modelTools = agent.tools.map((t) => t.name);
+    const callableTools = Array.isArray(agent.callable)
+      ? agent.callable.map((t) => t.name)
+      : state.toolPolicy?.callableTools ?? modelTools;
+    state.toolPolicy = {
+      modelTools,
+      callableTools: [...callableTools],
+      fullCodeMode: meta?.fullCodeMode ?? state.toolPolicy?.fullCodeMode ?? true,
+    };
+  };
+
+  const buildBridgedEnvironmentSection = (
+    meta: DaemonConversationMeta | undefined,
+    cwd: string,
+  ): string => {
+    const lines: string[] = [];
+    if (meta?.name && meta.kind !== "session") {
+      lines.push(`Participant identity: ${meta.name} (${meta.kind}, id: ${meta.externalId})`);
+    }
+    if (meta?.systemPrompt?.trim()) {
+      if (lines.length > 0) lines.push("");
+      lines.push(meta.systemPrompt.trim());
+    }
+    if (meta?.appendSystemPrompt?.trim()) {
+      if (lines.length > 0) lines.push("");
+      lines.push(meta.appendSystemPrompt.trim());
+    }
+    if (lines.length === 0) return "";
+    return cwd && meta?.kind !== "session" ? `Current working directory: ${cwd}\n${lines.join("\n")}` : lines.join("\n");
+  };
+
+  const createConversationSessionManager = (
+    stateRef: { current?: ConversationBridgeState },
+    fallbackCwd: string,
+    fallbackId: string,
+  ): ExtensionContext["sessionManager"] =>
+    ({
+      getCwd: () => stateRef.current?.cwd ?? fallbackCwd,
+      getSessionId: () => stateRef.current?.externalId ?? fallbackId,
+      getSessionFile: () => undefined,
+      getHeader: () => ({
+        type: "session",
+        version: 3,
+        id: stateRef.current?.externalId ?? fallbackId,
+        cwd: stateRef.current?.cwd ?? fallbackCwd,
+      }),
+      getEntries: () => [...(stateRef.current?.entries ?? [])],
+      getBranch: () => [...(stateRef.current?.entries ?? [])],
+      getLeafEntry: () => stateRef.current?.entries.at(-1),
+      getLeafId: () => stateRef.current?.entries.at(-1)?.id ?? null,
+    }) as unknown as ExtensionContext["sessionManager"];
 
   const emitUiPromptEventToState = async (
     state: ConversationBridgeState,
@@ -1287,9 +1384,11 @@ export async function createPiExtensionBridge(
         await emitUiPromptEventToState(state, meta, "end", prompt.kind, prompt.title);
       }
     };
-    const sessionManager = {
+    if (state && meta?.externalId) state.externalId = meta.externalId;
+    if (state && meta?.cwd) state.cwd = meta.cwd;
+    const sessionManager = state?.sessionManager ?? {
       getCwd: () => cwd,
-      getSessionId: () => meta?.externalId ?? (state ? String(state.conversationId) : "shard"),
+      getSessionId: () => meta?.externalId ?? "shard",
       getSessionFile: () => undefined,
       getHeader: () => ({ type: "session", version: 3, id: meta?.externalId ?? "shard", cwd }),
       getEntries: () => [...entries],
@@ -1515,7 +1614,7 @@ export async function createPiExtensionBridge(
           void options.onCompactConversation(state.conversationId, compactOpts?.customInstructions).catch(() => undefined);
         }
       },
-      getSystemPrompt: () => meta?.systemPrompt ?? "",
+      getSystemPrompt: () => buildBridgedEnvironmentSection(meta, cwd),
     } as unknown as ExtensionContext;
   };
 
@@ -1573,6 +1672,36 @@ export async function createPiExtensionBridge(
     state.eventBus.on(FABRIC_QUESTION_RENDERER_REGISTER_EVENT, (value) => {
       registerQuestionRendererFromEvent(state.questionRenderers, value);
     });
+    // Mirrors fabricToolPlacement() in src/core/tool-ownership.ts inline to keep
+    // tool-ownership out of the daemon startup static-graph budget.
+    state.eventBus.on(FABRIC_TOOL_PLACEMENT_EVENT, (value) => {
+      const request = readFabricToolPlacementRequestV1(value);
+      if (!request) return;
+      const policy = state.toolPolicy;
+      const active = getConversationActiveToolNames(state);
+      const callable = policy ? policy.callableTools : active;
+      const activeSet = new Set<string>(active);
+      const callableSet = new Set<string>(callable);
+      const registered = [...new Set<string>([...active, ...callable])];
+      const mode: FabricToolPlacementMode =
+        policy?.fullCodeMode === false ? "orchestration" : "full-code";
+      const exclusive = mode !== "orchestration" && activeSet.has("fabric_exec");
+      const tools: Record<string, FabricToolPlacement> = {};
+      const programCallable: string[] = [];
+      for (const name of request.tools ?? registered) {
+        if (Object.hasOwn(tools, name)) continue;
+        const program = callableSet.has(name);
+        const model = activeSet.has(name) && (!exclusive || name === "fabric_exec");
+        tools[name] = model ? "model" : program ? "program" : "unavailable";
+        if (model && program) programCallable.push(name);
+      }
+      request.reply({
+        version: 1,
+        mode,
+        tools,
+        ...(programCallable.length > 0 ? { programCallable } : {}),
+      });
+    });
   };
 
   const ensureDecisionFeed = (state: ConversationBridgeState): void => {
@@ -1602,14 +1731,25 @@ export async function createPiExtensionBridge(
       }
     }
     if (oldestId !== undefined) {
-      await evictConversation(oldestId);
+      await evictConversation(oldestId, { preservePolicy: true });
     }
   };
 
-  const evictConversation = async (conversationId: ConversationId): Promise<void> => {
+  const evictConversation = async (
+    conversationId: ConversationId,
+    evictOptions?: { preservePolicy?: boolean },
+  ): Promise<void> => {
     const state = convStates.get(conversationId);
-    if (!state) return;
+    if (!state) {
+      if (!evictOptions?.preservePolicy) pendingToolPolicies.delete(conversationId);
+      return;
+    }
     convStates.delete(conversationId);
+    if (evictOptions?.preservePolicy && state.toolPolicy) {
+      pendingToolPolicies.set(conversationId, state.toolPolicy);
+    } else {
+      pendingToolPolicies.delete(conversationId);
+    }
     state.decisionFeedStop?.();
     const ctx = makeExtensionContext(state, undefined);
     for (const inst of state.instances) {
@@ -1635,8 +1775,14 @@ export async function createPiExtensionBridge(
     const existing = convStates.get(conversationId);
     if (existing) {
       existing.lastAccessedAt = Date.now();
+      if (meta?.externalId) existing.externalId = meta.externalId;
       if (meta?.cwd) existing.cwd = meta.cwd;
       if (meta?.projectRoot) existing.projectRoot = meta.projectRoot;
+      const pendingPolicy = pendingToolPolicies.get(conversationId);
+      if (pendingPolicy) {
+        existing.toolPolicy = pendingPolicy;
+        pendingToolPolicies.delete(conversationId);
+      }
       return existing;
     }
 
@@ -1648,11 +1794,19 @@ export async function createPiExtensionBridge(
         ? await options.snapshotEntriesDoc(conversationId, context).catch(() => undefined)
         : undefined);
 
+    const stateRef: { current?: ConversationBridgeState } = {};
+    const pendingPolicy = pendingToolPolicies.get(conversationId);
+    if (pendingPolicy) pendingToolPolicies.delete(conversationId);
+    const initialCwd = meta?.cwd ?? options.defaultCwd;
+    const initialExternalId = meta?.externalId;
     const state: ConversationBridgeState = {
       conversationId,
-      cwd: meta?.cwd ?? options.defaultCwd,
+      ...(initialExternalId ? { externalId: initialExternalId } : {}),
+      cwd: initialCwd,
       ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
       ...(meta?.name ? { sessionName: meta.name } : {}),
+      ...(pendingPolicy ? { toolPolicy: pendingPolicy } : {}),
+      sessionManager: createConversationSessionManager(stateRef, initialCwd, initialExternalId ?? String(conversationId)),
       eventBus: createMiniEventBus((channel) => {
         if (channel === FABRIC_DECISIONS_CHANGED_EVENT) {
           ensureDecisionFeed(state);
@@ -1673,6 +1827,7 @@ export async function createPiExtensionBridge(
       questionRenderers: new FabricQuestionRenderers(),
       sessionStartEmitted: false,
     };
+    stateRef.current = state;
 
     wireDecisionsEventBus(state);
 
@@ -1757,8 +1912,8 @@ export async function createPiExtensionBridge(
             }
           }
         },
-        getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
-        getAllToolInfos: collectToolInfos,
+        getAllToolNames: () => getConversationActiveToolNames(state),
+        getAllToolInfos: () => getConversationToolInfos(state),
       });
       try {
         await item.factory(api);
@@ -2168,16 +2323,33 @@ export async function createPiExtensionBridge(
         const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
         const doc = await input.read.snapshot(PiExtensionEntriesDoc, input.conversationId, context);
         const state = await getOrCreateConversationState(input.conversationId, meta, doc);
+        syncToolPolicyFromAgent(
+          state,
+          input.agent as { readonly tools?: readonly { readonly name: string }[]; readonly callable?: readonly { readonly name: string }[] },
+          meta,
+        );
         const ctx = makeExtensionContext(state, meta);
-        let prompt = meta?.systemPrompt ?? "";
+        const basePrompt = buildBridgedEnvironmentSection(meta, state.cwd);
+        let prompt = basePrompt;
+        const promptSections: Record<string, string> = {};
+        if (basePrompt) promptSections.environment = basePrompt;
+        const baseSectionKeys = new Set(Object.keys(promptSections));
         const additions: string[] = [];
         for (const inst of state.instances) {
           for (const fn of inst.handlers.get("before_agent_start") ?? []) {
             try {
               const res = (await fn(
-                { type: "before_agent_start", prompt: "", systemPrompt: prompt },
+                {
+                  type: "before_agent_start",
+                  prompt: "",
+                  systemPrompt: prompt,
+                  systemPromptOptions: { sections: promptSections },
+                },
                 ctx,
-              )) as { systemPrompt?: string; message?: { content?: unknown } } | undefined;
+              )) as { systemPrompt?: string; systemPromptOptions?: { sections?: Record<string, string> }; message?: { content?: unknown } } | undefined;
+              if (res?.systemPromptOptions?.sections) {
+                Object.assign(promptSections, res.systemPromptOptions.sections);
+              }
               if (res?.systemPrompt && res.systemPrompt !== prompt) {
                 additions.push(res.systemPrompt);
                 prompt = res.systemPrompt;
@@ -2187,8 +2359,25 @@ export async function createPiExtensionBridge(
             }
           }
         }
-        if (additions.length === 0) return undefined;
-        return additions.at(-1);
+        const addedSections: string[] = [];
+        for (const [key, value] of Object.entries(promptSections)) {
+          if (baseSectionKeys.has(key)) continue;
+          if (typeof value === "string" && value.trim()) addedSections.push(value.trim());
+        }
+        const parts: string[] = [];
+        if (additions.length > 0) {
+          const finalPrompt = additions.at(-1)!;
+          if (basePrompt && finalPrompt.startsWith(basePrompt)) {
+            const suffix = finalPrompt.slice(basePrompt.length).trim();
+            if (suffix) parts.push(suffix);
+          } else if (finalPrompt.trim()) {
+            parts.push(finalPrompt.trim());
+          }
+        }
+        for (const sec of addedSections) {
+          if (!parts.some((p) => p.includes(sec))) parts.push(sec);
+        }
+        return parts.length > 0 ? parts.join("\n\n") : undefined;
       }),
     ],
     hooks: [
@@ -2247,7 +2436,7 @@ export async function createPiExtensionBridge(
             for (const fn of inst.handlers.get("context_with_system") ?? []) {
               try {
                 const res = (await fn(
-                  { type: "context_with_system", messages: [...messages], systemPrompt: meta?.systemPrompt ?? "" },
+                  { type: "context_with_system", messages: [...messages], systemPrompt: buildBridgedEnvironmentSection(meta, ctx.cwd) },
                   ctx,
                 )) as { messages?: Message[] } | undefined;
                 if (res && Array.isArray(res.messages)) {
@@ -2916,6 +3105,21 @@ export async function createPiExtensionBridge(
       if (patch.editorText !== undefined) state.editorText = patch.editorText;
       if (patch.toolsExpanded !== undefined) state.toolsExpanded = patch.toolsExpanded;
     },
+    setConversationTools: (conversationId, policy) => {
+      if (scopedFactories.length === 0) return;
+      const copy: ConversationToolPolicy = {
+        modelTools: [...policy.modelTools],
+        callableTools: [...policy.callableTools],
+        fullCodeMode: policy.fullCodeMode,
+      };
+      const state = convStates.get(conversationId);
+      if (state) {
+        state.toolPolicy = copy;
+        pendingToolPolicies.delete(conversationId);
+      } else {
+        pendingToolPolicies.set(conversationId, copy);
+      }
+    },
     emitUserBash: async (conversationId, meta, command, cwd, context) => {
       if (scopedFactories.length === 0 || meta?.piExtensionsEnabled === false) {
         return { handled: false, command };
@@ -2992,11 +3196,12 @@ export async function createPiExtensionBridge(
         lifetime.abort();
       }
     },
-    evictConversation,
+    evictConversation: (id) => evictConversation(id),
     close: async () => {
       for (const id of [...convStates.keys()]) {
         await evictConversation(id);
       }
+      pendingToolPolicies.clear();
       for (const bus of probeBuses) bus.clear();
     },
   };
