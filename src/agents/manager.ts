@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { runtimeLoaderDiagnostic } from "./transports/process-utils.js";
 import {
   childThinkingBounds,
   clampThinkingToBounds,
@@ -3282,8 +3283,13 @@ export class AgentManager {
                 ? `Agent transport exited without a result; ${diagnostic}`
                 : "Agent transport exited without a result",
             );
-            if (await this.#resumeStopped(managed, failed, deadline)) continue;
-            if (await this.#retryStartup(managed, failed, deadline)) {
+            const loader = runtimeLoaderDiagnostic(stderr);
+            if (loader) {
+              failed.retryable = false;
+              failed.error = `Worker runtime loader failed. Verify Node works and restart the launching Pi process. Diagnostic: ${loader}`;
+            }
+            if (!loader && await this.#resumeStopped(managed, failed, deadline)) continue;
+            if (!loader && await this.#retryStartup(managed, failed, deadline)) {
               managed.lastRetriedTransportFailure = failed;
               continue;
             }
