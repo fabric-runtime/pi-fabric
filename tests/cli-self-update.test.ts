@@ -30,7 +30,8 @@ it("stops an update loop when the configured Pi is Fabric itself", () => {
   expect(result.stderr).toContain("Pi update resolved back to Fabric");
 });
 
-it("propagates a signal that terminates the native Pi launcher", () => {
+// Windows terminates the process with an exit code, not a POSIX wait signal.
+it.skipIf(process.platform === "win32")("propagates a signal that terminates the native Pi launcher", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fabric update "));
   try {
     const binary = path.join(dir, "pi.cjs");
