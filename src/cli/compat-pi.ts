@@ -1165,7 +1165,14 @@ export async function runCompatPiCli(rawArgv: string[]): Promise<number> {
     const result = spawn.sync(script ? process.execPath : binary, script ? [binary, ...piArgv] : piArgv, {
       env, stdio: "inherit",
     });
-    if (!result.error) return result.status ?? 1;
+    if (!result.error) {
+      if (result.status === null && result.signal) {
+        // Re-raise so shell callers see the native Pi's termination signal.
+        try { process.kill(process.pid, result.signal); } catch { /* fall back to the shell convention */ }
+        return 128 + (os.constants.signals[result.signal] ?? 1);
+      }
+      return result.status ?? 1;
+    }
     // Standalone Fabric installs can still update extensions through the bundled SDK.
     if (!("code" in result.error) || result.error.code !== "ENOENT" || process.env.PI_FABRIC_PI_BINARY) throw result.error;
   }

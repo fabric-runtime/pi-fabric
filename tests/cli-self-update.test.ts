@@ -29,3 +29,17 @@ it("stops an update loop when the configured Pi is Fabric itself", () => {
   expect(result.status).toBe(1);
   expect(result.stderr).toContain("Pi update resolved back to Fabric");
 });
+
+it("propagates a signal that terminates the native Pi launcher", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fabric update "));
+  try {
+    const binary = path.join(dir, "pi.cjs");
+    fs.writeFileSync(binary, 'process.kill(process.pid, "SIGTERM"); setTimeout(() => {}, 10000);');
+    const result = spawnSync(process.execPath, [cli, "update", "--help", "--agent-dir", dir, "--cwd", dir], {
+      env: { ...process.env, PI_FABRIC_PI_BINARY: binary }, encoding: "utf8", timeout: 15000,
+    });
+    expect(result.signal, result.stderr).toBe("SIGTERM");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
