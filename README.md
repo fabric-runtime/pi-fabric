@@ -221,7 +221,7 @@ bun run test:smoke
 bun run build
 ```
 
-On macOS and Linux x86-64, a local build requires [Prism Forge](https://forge.prismsdk.dev) for the native binary and prints install instructions when it is missing. Set `PI_FABRIC_RUST_BUILDER=cargo` to build with cargo. Builds with `CI=true` use Forge only when it is installed.
+Use Cargo for the native binary. With cargo-portable installed, builds target all six platforms by default. Set `PI_FABRIC_NATIVE_HOST_ONLY=1` for a host build.
 
 The test suite covers:
 

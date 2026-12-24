@@ -440,7 +440,7 @@ The proof covers the clamp, not the clock or timer delivery.
 
 ## Native PFX2 exec limits
 
-The separate `native-proof` crate pins the Rust SDK at gdp-wired v0.75.0.
+The separate `native-proof` crate pins the Rust SDK at gdp-wired v0.75.1.
 Its stateless rule proves the exact accepted ranges for the frame length
 (16–65,536 bytes), argument count (1–256), and each environment list
 (0–64). The proof runner requires checked verdicts without assumptions and

@@ -5,5 +5,5 @@ edition = "2021"
 publish = false
 
 [dependencies]
-gdp-wired = { git = "https://github.com/monotykamary/gdp-wired", rev = "ed3f8d4a1a081f67db4720f4ddaeedb28e9333b5" }
+gdp-wired = { git = "https://github.com/monotykamary/gdp-wired", rev = "d20fc421f06f7c01ec36cd91836726f3267f150e" }
 serde = { version = "1", features = ["derive"] }
