@@ -224,7 +224,7 @@ return { limited, anchored, image };`, "builtin");
         const { limited, anchored, image } = value as Record<string, string>;
         expect(limited).toBe("l1\nl2\n\n[4 more lines in file. Use offset=3 to continue.]");
         expect(anchored).toBe(limited);
-        expect(image).toMatch(/^Read image file \[image\//);
+        expect(image?.split("\n")[0]).toBe("Read image file sample.jpg [image/jpeg]");
       } finally { catalog.clear(); }
     });
   }, 15_000);

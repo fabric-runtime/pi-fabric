@@ -651,7 +651,7 @@ export class DurableAgent extends Agent {
     this.controller?.abort();
     if (this.root && this.active) {
       const aborting = this.root.abort(BACKGROUND_CONTEXT);
-      this.admission = this.admission.then(() => aborting);
+      this.admission = this.admission.then(async () => { await aborting; });
       void this.admission.catch(() => {});
     }
   }
