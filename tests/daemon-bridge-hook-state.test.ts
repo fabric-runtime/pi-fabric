@@ -18,7 +18,7 @@ async function harness(
   captured: Array<Record<string, string> | undefined>,
   reuseRoot?: string,
 ) {
-  const root = reuseRoot ?? fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-cr567-"));
+  const root = reuseRoot ?? fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-bridge-hooks-"));
   if (!reuseRoot) cleanupDirs.push(root);
   const workDir = path.join(root, "work");
   fs.mkdirSync(workDir, { recursive: true });
@@ -35,7 +35,7 @@ async function harness(
   const dirs = { agentDir: path.join(root, "agent"), runtimeDir: path.join(root, "run"), stateDir: path.join(root, "state") };
   const server = await FabricDaemonServer.start({
     ...dirs,
-    buildHash: "test-cr567",
+    buildHash: "test-bridge-hooks",
     maxShards: 1,
     idleExitMs: 0,
     inProcessShards: true,
@@ -46,10 +46,10 @@ async function harness(
     defaultModel: () => ({ provider: "probe", modelId: "m1" }),
     piExtensionFactories: [
       { name: "probe-provider", providerOnly: true, factory: (pi) => pi.registerProvider(faux.provider) },
-      { name: "cr567-ext", factory: ext },
+      { name: "probe-ext", factory: ext },
     ],
   });
-  const client = await FabricDaemonClient.connectExisting({ ...dirs, buildHash: "test-cr567" });
+  const client = await FabricDaemonClient.connectExisting({ ...dirs, buildHash: "test-bridge-hooks" });
   if (!client) throw new Error("Failed to connect");
   return { client, server, root, workDir, close: async () => { await client.close(); await server.close(); } };
 }
@@ -60,7 +60,7 @@ const place = (pi: ExtensionAPI, tools: string[]): FabricToolPlacementResultV1 |
   return result;
 };
 
-describe("daemon bridge CodeRabbit findings", () => {
+describe("daemon bridge hook state and prompt composition", () => {
   it("exposes the fabric_exec parameter schema through getAllTools", async () => {
     let params: unknown;
     const captured: Array<Record<string, string> | undefined> = [];
@@ -136,21 +136,79 @@ describe("daemon bridge CodeRabbit findings", () => {
     }
   }, 60_000);
 
-  it("does not repeat unchanged environment lines when a hook edits the base prompt", async () => {
+  const editStyles: Array<[string, (ev: unknown) => unknown]> = [
+    [
+      "returned systemPrompt",
+      (ev) => ({ systemPrompt: ((ev as { systemPrompt?: string }).systemPrompt ?? "").replace("OLD-MIDDLE-LINE", "NEW-MIDDLE-LINE") }),
+    ],
+    [
+      "in-place systemPromptOptions.sections.environment",
+      (ev) => {
+        const sections = (ev as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions?.sections;
+        if (sections?.environment !== undefined) sections.environment = sections.environment.replace("OLD-MIDDLE-LINE", "NEW-MIDDLE-LINE");
+        return undefined;
+      },
+    ],
+  ];
+  for (const [style, edit] of editStyles) {
+    it(`replaces a middle line of the conversation system prompt in place via ${style}`, async () => {
+      const captured: Array<Record<string, string> | undefined> = [];
+      let hookRuns = 0;
+      const h = await harness((pi) => {
+        pi.on("before_agent_start", (ev) => {
+          hookRuns++;
+          return edit(ev) as undefined;
+        });
+      }, captured);
+      try {
+        const conv = await h.client.createConversation({
+          kind: "agent",
+          name: "worker-y",
+          cwd: h.workDir,
+          fullCodeMode: true,
+          systemPrompt: "FIRST-PROMPT-LINE\nOLD-MIDDLE-LINE\nLAST-PROMPT-LINE",
+          schema: { type: "object", properties: { verdict: { type: "string" } } },
+        });
+        await h.client.submit({ conversationId: conv.id, content: "hi" });
+        expect((await h.client.wait(conv.id, 30_000)).status).toBe("done");
+        expect(captured).toHaveLength(1);
+        expect(hookRuns).toBe(1);
+        const sections = captured[0] ?? {};
+        const all = Object.values(sections).join("\n");
+        const count = (needle: string) => all.split(needle).length - 1;
+        expect(count("OLD-MIDDLE-LINE")).toBe(0);
+        expect(count("NEW-MIDDLE-LINE")).toBe(1);
+        expect(count("FIRST-PROMPT-LINE")).toBe(1);
+        expect(count("LAST-PROMPT-LINE")).toBe(1);
+        expect(count("Participant identity: worker-y")).toBe(1);
+        expect(count(`Current working directory: ${h.workDir}`)).toBe(1);
+        expect(count("Your final response must contain only JSON matching this schema")).toBe(1);
+        // The edit lands in the environment section, in its original position.
+        expect(sections.environment ?? "").toMatch(/FIRST-PROMPT-LINE\nNEW-MIDDLE-LINE\nLAST-PROMPT-LINE/);
+        expect(sections["pi-extension-system"]).toBeUndefined();
+      } finally {
+        await h.close();
+      }
+    }, 60_000);
+  }
+
+  it("keeps a hook's appended text in pi-extension-system without repeating the environment", async () => {
     const captured: Array<Record<string, string> | undefined> = [];
     const h = await harness((pi) => {
       pi.on("before_agent_start", (ev) => {
         const sp = (ev as { systemPrompt?: string }).systemPrompt ?? "";
-        return { systemPrompt: sp + "\nEDITED-TAIL" };
+        return { systemPrompt: sp + "\nAPPENDED-TAIL" };
       });
     }, captured);
     try {
-      const conv = await h.client.createConversation({ kind: "agent", name: "worker-y", cwd: h.workDir, fullCodeMode: true, systemPrompt: "BASE-LINE-ONE" });
+      const conv = await h.client.createConversation({ kind: "agent", name: "worker-z", cwd: h.workDir, fullCodeMode: true, systemPrompt: "BASE-LINE-ONE" });
       await h.client.submit({ conversationId: conv.id, content: "hi" });
       expect((await h.client.wait(conv.id, 30_000)).status).toBe("done");
-      const all = Object.values(captured[0] ?? {}).join("\n");
-      expect(all).toContain("EDITED-TAIL");
-      expect(all.split("Participant identity: worker-y").length - 1).toBe(1);
+      const sections = captured[0] ?? {};
+      expect(sections["pi-extension-system"]).toBe("<pi-extension-system>\nAPPENDED-TAIL\n</pi-extension-system>");
+      const all = Object.values(sections).join("\n");
+      expect(all.split("Participant identity: worker-z").length - 1).toBe(1);
+      expect(all.split("BASE-LINE-ONE").length - 1).toBe(1);
     } finally {
       await h.close();
     }

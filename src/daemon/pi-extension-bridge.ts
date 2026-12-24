@@ -39,10 +39,12 @@ import {
   hook,
   section,
   ToolTask,
+  wrapSection,
   wrapTool,
   type ConversationId,
   type Extension,
   type JsonObject,
+  type PromptSection,
   type ToolExecutionApi,
   type ToolExecutionResult,
   type ToolRegistration,
@@ -483,21 +485,6 @@ interface ConversationBridgeState {
   /** Renderers this conversation's extensions registered over `pi-fabric:question-renderer:register:v1`. */
   questionRenderers: FabricQuestionRenderers;
   sessionStartEmitted: boolean;
-}
-
-/** Lines of `edited` left after dropping the leading and trailing lines it shares with `base`. */
-function trimSharedLines(base: string, edited: string): string {
-  const a = base.split("\n");
-  const b = edited.split("\n");
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  let endA = a.length;
-  let endB = b.length;
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
-    endA--;
-    endB--;
-  }
-  return b.slice(start, endB).join("\n").trim();
 }
 
 function safeJsonValue(value: unknown): JsonValue {
@@ -2324,71 +2311,112 @@ export async function createPiExtensionBridge(
     }
   }
 
-  // 8. Build the main per-conversation bridged Pi-Extension `pi-durable` Extension.
+  // 8. Run `before_agent_start` once per prompt render. The policy `environment` section is the base prompt the hooks
+  // see: an in-place edit replaces that section, while appended text and new sections go to `pi-extension-system`.
+  // Both sections render from the same `PromptInput` object in one pass, so they share one hook run keyed by it.
+  type BridgedPromptRender = { environment: string | undefined; additions: string[] };
+  type BridgedPromptInput = Parameters<PromptSection["render"]>[0];
+  type BridgedPromptContext = Parameters<PromptSection["render"]>[1];
+  const promptRenders = new WeakMap<BridgedPromptInput, Promise<BridgedPromptRender>>();
+  const runBeforeAgentStart = async (
+    input: BridgedPromptInput,
+    context: BridgedPromptContext,
+    seeded: string | undefined,
+  ): Promise<BridgedPromptRender> => {
+    const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
+    const doc = await input.read.snapshot(PiExtensionEntriesDoc, input.conversationId, context);
+    const state = await getOrCreateConversationState(input.conversationId, meta, doc);
+    syncToolPolicyFromAgent(state, input.agent, meta);
+    const ctx = makeExtensionContext(state, meta);
+    const base = seeded ?? buildBridgedEnvironmentSection(meta, state.cwd);
+    let environment = base;
+    const promptSections: Record<string, string> = {};
+    for (const inst of state.instances) {
+      for (const fn of inst.handlers.get("before_agent_start") ?? []) {
+        const before = environment;
+        if (before) promptSections.environment = before;
+        else delete promptSections.environment;
+        try {
+          const res = (await fn(
+            {
+              type: "before_agent_start",
+              prompt: "",
+              systemPrompt: before,
+              systemPromptOptions: { sections: promptSections },
+            },
+            ctx,
+          )) as { systemPrompt?: string; systemPromptOptions?: { sections?: Record<string, string> }; message?: { content?: unknown } } | undefined;
+          if (res?.systemPromptOptions?.sections) {
+            Object.assign(promptSections, res.systemPromptOptions.sections);
+          }
+          if (typeof res?.systemPrompt === "string" && res.systemPrompt && res.systemPrompt !== before) {
+            environment = res.systemPrompt;
+          } else if (typeof promptSections.environment === "string" && promptSections.environment !== before) {
+            environment = promptSections.environment;
+          }
+        } catch {
+          // Isolate failing extension hook.
+        }
+      }
+    }
+    let edited: string | undefined;
+    const additions: string[] = [];
+    if (environment !== base) {
+      // Text wrapped around an intact base prompt is an addition; anything else edited the base in place.
+      const at = environment.indexOf(base);
+      if (at >= 0) {
+        for (const part of [environment.slice(0, at), environment.slice(at + base.length)]) {
+          if (part.trim()) additions.push(part.trim());
+        }
+      } else {
+        edited = environment;
+      }
+    }
+    for (const [key, value] of Object.entries(promptSections)) {
+      if (key === "environment" || typeof value !== "string" || !value.trim()) continue;
+      const sec = value.trim();
+      if (edited?.includes(sec) || additions.some((part) => part.includes(sec))) continue;
+      additions.push(sec);
+    }
+    return { environment: edited, additions };
+  };
+  const renderBridgedPrompt = (
+    input: BridgedPromptInput,
+    context: BridgedPromptContext,
+    seeded: string | undefined,
+  ): Promise<BridgedPromptRender> => {
+    let pending = promptRenders.get(input);
+    if (!pending) {
+      pending = runBeforeAgentStart(input, context, seeded);
+      promptRenders.set(input, pending);
+    }
+    return pending;
+  };
+
+  // 9. Build the main per-conversation bridged Pi-Extension `pi-durable` Extension.
   const bridgeExtension: Extension = defineExtension({
     name: PI_EXTENSION_BRIDGE_NAME,
     tools: customTools,
-    wraps: toolWraps,
+    wraps: [
+      ...toolWraps,
+      wrapSection("environment", (base) => ({
+        ...base,
+        render: async (input, context) => {
+          const text = await base.render(input, context);
+          if (scopedFactories.length === 0) return text;
+          const { environment } = await renderBridgedPrompt(input, context, text ?? "");
+          if (environment === undefined) return text;
+          return environment.trim() ? environment : undefined;
+        },
+      })),
+    ],
     sections: [
       section("pi-extension-system", async (input, context) => {
         if (scopedFactories.length === 0) return undefined;
-        const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
-        const doc = await input.read.snapshot(PiExtensionEntriesDoc, input.conversationId, context);
-        const state = await getOrCreateConversationState(input.conversationId, meta, doc);
-        syncToolPolicyFromAgent(state, input.agent, meta);
-        const ctx = makeExtensionContext(state, meta);
-        const basePrompt = buildBridgedEnvironmentSection(meta, state.cwd);
-        let prompt = basePrompt;
-        const promptSections: Record<string, string> = {};
-        if (basePrompt) promptSections.environment = basePrompt;
-        const baseSections = { ...promptSections };
-        const additions: string[] = [];
-        for (const inst of state.instances) {
-          for (const fn of inst.handlers.get("before_agent_start") ?? []) {
-            try {
-              const res = (await fn(
-                {
-                  type: "before_agent_start",
-                  prompt: "",
-                  systemPrompt: prompt,
-                  systemPromptOptions: { sections: promptSections },
-                },
-                ctx,
-              )) as { systemPrompt?: string; systemPromptOptions?: { sections?: Record<string, string> }; message?: { content?: unknown } } | undefined;
-              if (res?.systemPromptOptions?.sections) {
-                Object.assign(promptSections, res.systemPromptOptions.sections);
-              }
-              if (res?.systemPrompt && res.systemPrompt !== prompt) {
-                additions.push(res.systemPrompt);
-                prompt = res.systemPrompt;
-              }
-            } catch {
-              // Isolate failing extension hook.
-            }
-          }
-        }
-        const addedSections: string[] = [];
-        for (const [key, value] of Object.entries(promptSections)) {
-          if (typeof value !== "string" || !value.trim()) continue;
-          const baseValue = baseSections[key];
-          if (baseValue === value) continue;
-          if (baseValue !== undefined) {
-            // Edited seeded section: keep only the lines the hook added to it.
-            const extra = trimSharedLines(baseValue, value);
-            if (extra) addedSections.push(extra);
-            continue;
-          }
-          addedSections.push(value.trim());
-        }
-        const parts: string[] = [];
-        if (additions.length > 0) {
-          const finalPrompt = additions.at(-1)!;
-          const delta = (basePrompt ? finalPrompt.includes(basePrompt) ? finalPrompt.replace(basePrompt, "") : trimSharedLines(basePrompt, finalPrompt) : finalPrompt).trim();
-          if (delta) parts.push(delta);
-        }
-        for (const sec of addedSections) {
-          if (!parts.some((p) => p.includes(sec))) parts.push(sec);
-        }
+        const shared = promptRenders.get(input);
+        const { environment, additions } = await (shared ?? renderBridgedPrompt(input, context, undefined));
+        // Without a rendered `environment` section, an edited base prompt has nowhere else to appear.
+        const parts = !shared && environment?.trim() ? [environment, ...additions] : additions;
         return parts.length > 0 ? parts.join("\n\n") : undefined;
       }),
     ],
