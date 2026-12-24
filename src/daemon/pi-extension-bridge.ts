@@ -233,9 +233,14 @@ export type BridgedUserBashResult =
   | { handled: true; exitCode: number; output: string }
   | { handled: false; command: string };
 
+interface ToolAgentTool {
+  readonly name: string;
+  readonly description?: string;
+  readonly parameters?: unknown;
+}
 interface ToolAgent {
-  readonly tools: readonly { readonly name: string }[];
-  readonly callable: readonly { readonly name: string }[];
+  readonly tools: readonly ToolAgentTool[];
+  readonly callable: readonly ToolAgentTool[];
 }
 export interface ConversationToolPolicy {
   readonly modelTools: readonly string[];
@@ -455,6 +460,7 @@ interface ConversationBridgeState {
   projectRoot?: string;
   sessionName?: string | undefined;
   toolPolicy?: ConversationToolPolicy;
+  fabricExecTool?: ToolAgentTool;
   sessionManager: ExtensionContext["sessionManager"];
   eventBus: MiniEventBus;
   instances: ScopedExtensionInstance[];
@@ -477,6 +483,21 @@ interface ConversationBridgeState {
   /** Renderers this conversation's extensions registered over `pi-fabric:question-renderer:register:v1`. */
   questionRenderers: FabricQuestionRenderers;
   sessionStartEmitted: boolean;
+}
+
+/** Lines of `edited` left after dropping the leading and trailing lines it shares with `base`. */
+function trimSharedLines(base: string, edited: string): string {
+  const a = base.split("\n");
+  const b = edited.split("\n");
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  return b.slice(start, endB).join("\n").trim();
 }
 
 function safeJsonValue(value: unknown): JsonValue {
@@ -1237,10 +1258,11 @@ export async function createPiExtensionBridge(
   // 4. Per-conversation scoped extension state (LRU-bounded, isolated closures, durable appendEntry).
   const convStates = new Map<ConversationId, ConversationBridgeState>();
 
-  const buildFabricExecToolInfo = (): ToolInfo =>
+  const buildFabricExecToolInfo = (state: ConversationBridgeState): ToolInfo =>
     ({
       name: "fabric_exec",
-      description: "Execute TypeScript in the pi-fabric code-mode runtime",
+      description: state.fabricExecTool?.description ?? "Execute TypeScript in the pi-fabric code-mode runtime",
+      ...(state.fabricExecTool?.parameters !== undefined ? { parameters: state.fabricExecTool.parameters } : {}),
       exposure: "direct",
       sourceInfo: { path: "", source: "pi-fabric", scope: "user", origin: "package" },
     }) as unknown as ToolInfo;
@@ -1256,7 +1278,7 @@ export async function createPiExtensionBridge(
     const enabled = new Set<string>([...state.toolPolicy.modelTools, ...state.toolPolicy.callableTools]);
     const filtered = base.filter((tool) => enabled.has(tool.name));
     if (enabled.has("fabric_exec") && !filtered.some((tool) => tool.name === "fabric_exec")) {
-      filtered.push(buildFabricExecToolInfo());
+      filtered.push(buildFabricExecToolInfo(state));
     }
     return filtered;
   };
@@ -1267,6 +1289,8 @@ export async function createPiExtensionBridge(
     meta: DaemonConversationMeta | undefined,
   ): void => {
     if (!agent?.tools) return;
+    const fabricExec = [...agent.tools, ...(agent.callable ?? [])].find((t) => t.name === "fabric_exec");
+    if (fabricExec) state.fabricExecTool = fabricExec;
     const modelTools = agent.tools.map((t) => t.name);
     const callableTools = Array.isArray(agent.callable)
       ? agent.callable.map((t) => t.name)
@@ -2317,7 +2341,7 @@ export async function createPiExtensionBridge(
         let prompt = basePrompt;
         const promptSections: Record<string, string> = {};
         if (basePrompt) promptSections.environment = basePrompt;
-        const baseSectionKeys = new Set(Object.keys(promptSections));
+        const baseSections = { ...promptSections };
         const additions: string[] = [];
         for (const inst of state.instances) {
           for (const fn of inst.handlers.get("before_agent_start") ?? []) {
@@ -2345,13 +2369,21 @@ export async function createPiExtensionBridge(
         }
         const addedSections: string[] = [];
         for (const [key, value] of Object.entries(promptSections)) {
-          if (baseSectionKeys.has(key)) continue;
-          if (typeof value === "string" && value.trim()) addedSections.push(value.trim());
+          if (typeof value !== "string" || !value.trim()) continue;
+          const baseValue = baseSections[key];
+          if (baseValue === value) continue;
+          if (baseValue !== undefined) {
+            // Edited seeded section: keep only the lines the hook added to it.
+            const extra = trimSharedLines(baseValue, value);
+            if (extra) addedSections.push(extra);
+            continue;
+          }
+          addedSections.push(value.trim());
         }
         const parts: string[] = [];
         if (additions.length > 0) {
           const finalPrompt = additions.at(-1)!;
-          const delta = (basePrompt ? finalPrompt.replace(basePrompt, "") : finalPrompt).trim();
+          const delta = (basePrompt ? finalPrompt.includes(basePrompt) ? finalPrompt.replace(basePrompt, "") : trimSharedLines(basePrompt, finalPrompt) : finalPrompt).trim();
           if (delta) parts.push(delta);
         }
         for (const sec of addedSections) {
