@@ -39,10 +39,12 @@ import {
   hook,
   section,
   ToolTask,
+  wrapSection,
   wrapTool,
   type ConversationId,
   type Extension,
   type JsonObject,
+  type PromptSection,
   type ToolExecutionApi,
   type ToolExecutionResult,
   type ToolRegistration,
@@ -63,6 +65,10 @@ import {
   FABRIC_DECISION_REQUEST_EVENT,
   FABRIC_DECISIONS_CAPABILITY_EVENT,
   FABRIC_DECISIONS_CHANGED_EVENT,
+  FABRIC_TOOL_PLACEMENT_EVENT,
+  readFabricToolPlacementRequestV1,
+  type FabricToolPlacement,
+  type FabricToolPlacementMode,
   FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
   type FabricDecisionAnswerRequestV1,
   type FabricDecisionRequestV1,
@@ -182,6 +188,8 @@ export interface PiExtensionBridgeOptions {
       signal?: AbortSignal;
     },
   ) => Promise<DaemonUiPromptResult>;
+  /** Read durable policy before any scoped factory or session_start handler runs. */
+  getToolAgent?: (conversationId: ConversationId) => Promise<ToolAgent>;
   /** Resolve live context usage for `ctx.getContextUsage()`. */
   getContextUsage?: (
     conversationId: ConversationId,
@@ -226,6 +234,21 @@ export type BridgedInputResult =
 export type BridgedUserBashResult =
   | { handled: true; exitCode: number; output: string }
   | { handled: false; command: string };
+
+interface ToolAgentTool {
+  readonly name: string;
+  readonly description?: string;
+  readonly parameters?: unknown;
+}
+interface ToolAgent {
+  readonly tools: readonly ToolAgentTool[];
+  readonly callable: readonly ToolAgentTool[];
+}
+export interface ConversationToolPolicy {
+  readonly modelTools: readonly string[];
+  readonly callableTools: readonly string[];
+  readonly fullCodeMode: boolean;
+}
 
 export interface PiExtensionBridge {
   readonly durableExtensions: readonly Extension[];
@@ -330,6 +353,7 @@ export interface PiExtensionBridge {
     conversationId: ConversationId,
     patch: { editorText?: string; toolsExpanded?: boolean },
   ): void;
+  setConversationTools(conversationId: ConversationId, policy: ConversationToolPolicy): void;
   emitUserBash(
     conversationId: ConversationId | undefined,
     meta: DaemonConversationMeta | undefined,
@@ -433,9 +457,13 @@ interface ScopedExtensionInstance {
 
 interface ConversationBridgeState {
   conversationId: ConversationId;
+  externalId?: string;
   cwd: string;
   projectRoot?: string;
   sessionName?: string | undefined;
+  toolPolicy?: ConversationToolPolicy;
+  fabricExecTool?: ToolAgentTool;
+  sessionManager: ExtensionContext["sessionManager"];
   eventBus: MiniEventBus;
   instances: ScopedExtensionInstance[];
   entries: BridgedSessionEntry[];
@@ -1217,6 +1245,91 @@ export async function createPiExtensionBridge(
   // 4. Per-conversation scoped extension state (LRU-bounded, isolated closures, durable appendEntry).
   const convStates = new Map<ConversationId, ConversationBridgeState>();
 
+  const buildFabricExecToolInfo = (state: ConversationBridgeState): ToolInfo =>
+    ({
+      name: "fabric_exec",
+      description: state.fabricExecTool?.description ?? "Execute TypeScript in the pi-fabric code-mode runtime",
+      ...(state.fabricExecTool?.parameters !== undefined ? { parameters: state.fabricExecTool.parameters } : {}),
+      exposure: "direct",
+      sourceInfo: { path: "", source: "pi-fabric", scope: "user", origin: "package" },
+    }) as unknown as ToolInfo;
+
+  const getConversationActiveToolNames = (state: ConversationBridgeState | undefined): string[] => {
+    if (state?.toolPolicy) return [...state.toolPolicy.modelTools];
+    return [...options.builtInTools.keys(), ...discoveredTools.keys()];
+  };
+
+  const getConversationToolInfos = (state: ConversationBridgeState | undefined): ToolInfo[] => {
+    const base = collectToolInfos();
+    if (!state?.toolPolicy) return base;
+    const enabled = new Set<string>([...state.toolPolicy.modelTools, ...state.toolPolicy.callableTools]);
+    const filtered = base.filter((tool) => enabled.has(tool.name));
+    if (enabled.has("fabric_exec") && !filtered.some((tool) => tool.name === "fabric_exec")) {
+      filtered.push(buildFabricExecToolInfo(state));
+    }
+    return filtered;
+  };
+
+  const syncToolPolicyFromAgent = (
+    state: ConversationBridgeState,
+    agent: ToolAgent | undefined,
+    meta: DaemonConversationMeta | undefined,
+  ): void => {
+    if (!agent?.tools) return;
+    const fabricExec = [...agent.tools, ...(agent.callable ?? [])].find((t) => t.name === "fabric_exec");
+    if (fabricExec) state.fabricExecTool = fabricExec;
+    const modelTools = agent.tools.map((t) => t.name);
+    const callableTools = Array.isArray(agent.callable)
+      ? agent.callable.map((t) => t.name)
+      : state.toolPolicy?.callableTools ?? modelTools;
+    state.toolPolicy = {
+      modelTools,
+      callableTools: [...callableTools],
+      fullCodeMode: meta?.fullCodeMode ?? state.toolPolicy?.fullCodeMode ?? true,
+    };
+  };
+
+  const buildBridgedEnvironmentSection = (
+    meta: DaemonConversationMeta | undefined,
+    cwd: string,
+  ): string => {
+    const lines: string[] = [];
+    if (meta?.name && meta.kind !== "session") {
+      lines.push(`Participant identity: ${meta.name} (${meta.kind}, id: ${meta.externalId})`);
+    }
+    if (meta?.systemPrompt?.trim()) {
+      if (lines.length > 0) lines.push("");
+      lines.push(meta.systemPrompt.trim());
+    }
+    if (meta?.appendSystemPrompt?.trim()) {
+      if (lines.length > 0) lines.push("");
+      lines.push(meta.appendSystemPrompt.trim());
+    }
+    if (lines.length === 0) return "";
+    return cwd && meta?.kind !== "session" ? `Current working directory: ${cwd}\n${lines.join("\n")}` : lines.join("\n");
+  };
+
+  const createConversationSessionManager = (
+    stateRef: { current?: ConversationBridgeState },
+    fallbackCwd: string,
+    fallbackId: string,
+  ): ExtensionContext["sessionManager"] =>
+    ({
+      getCwd: () => stateRef.current?.cwd ?? fallbackCwd,
+      getSessionId: () => stateRef.current?.externalId ?? fallbackId,
+      getSessionFile: () => undefined,
+      getHeader: () => ({
+        type: "session",
+        version: 3,
+        id: stateRef.current?.externalId ?? fallbackId,
+        cwd: stateRef.current?.cwd ?? fallbackCwd,
+      }),
+      getEntries: () => [...(stateRef.current?.entries ?? [])],
+      getBranch: () => [...(stateRef.current?.entries ?? [])],
+      getLeafEntry: () => stateRef.current?.entries.at(-1),
+      getLeafId: () => stateRef.current?.entries.at(-1)?.id ?? null,
+    }) as unknown as ExtensionContext["sessionManager"];
+
   const emitUiPromptEventToState = async (
     state: ConversationBridgeState,
     meta: DaemonConversationMeta | undefined,
@@ -1287,9 +1400,11 @@ export async function createPiExtensionBridge(
         await emitUiPromptEventToState(state, meta, "end", prompt.kind, prompt.title);
       }
     };
-    const sessionManager = {
+    if (state && meta?.externalId) state.externalId = meta.externalId;
+    if (state && meta?.cwd) state.cwd = meta.cwd;
+    const sessionManager = state?.sessionManager ?? {
       getCwd: () => cwd,
-      getSessionId: () => meta?.externalId ?? (state ? String(state.conversationId) : "shard"),
+      getSessionId: () => meta?.externalId ?? "shard",
       getSessionFile: () => undefined,
       getHeader: () => ({ type: "session", version: 3, id: meta?.externalId ?? "shard", cwd }),
       getEntries: () => [...entries],
@@ -1515,7 +1630,7 @@ export async function createPiExtensionBridge(
           void options.onCompactConversation(state.conversationId, compactOpts?.customInstructions).catch(() => undefined);
         }
       },
-      getSystemPrompt: () => meta?.systemPrompt ?? "",
+      getSystemPrompt: () => buildBridgedEnvironmentSection(meta, cwd),
     } as unknown as ExtensionContext;
   };
 
@@ -1572,6 +1687,36 @@ export async function createPiExtensionBridge(
     });
     state.eventBus.on(FABRIC_QUESTION_RENDERER_REGISTER_EVENT, (value) => {
       registerQuestionRendererFromEvent(state.questionRenderers, value);
+    });
+    // Mirrors fabricToolPlacement() in src/core/tool-ownership.ts inline to keep
+    // tool-ownership out of the daemon startup static-graph budget.
+    state.eventBus.on(FABRIC_TOOL_PLACEMENT_EVENT, (value) => {
+      const request = readFabricToolPlacementRequestV1(value);
+      if (!request) return;
+      const policy = state.toolPolicy;
+      const active = getConversationActiveToolNames(state);
+      const callable = policy ? policy.callableTools : active;
+      const activeSet = new Set<string>(active);
+      const callableSet = new Set<string>(callable);
+      const registered = [...new Set<string>([...active, ...callable])];
+      const mode: FabricToolPlacementMode =
+        policy?.fullCodeMode === false ? "orchestration" : "full-code";
+      const exclusive = mode !== "orchestration" && activeSet.has("fabric_exec");
+      const tools: Record<string, FabricToolPlacement> = {};
+      const programCallable: string[] = [];
+      for (const name of request.tools ?? registered) {
+        if (Object.hasOwn(tools, name)) continue;
+        const program = callableSet.has(name);
+        const model = activeSet.has(name) && (!exclusive || name === "fabric_exec");
+        tools[name] = model ? "model" : program ? "program" : "unavailable";
+        if (model && program) programCallable.push(name);
+      }
+      request.reply({
+        version: 1,
+        mode,
+        tools,
+        ...(programCallable.length > 0 ? { programCallable } : {}),
+      });
     });
   };
 
@@ -1635,6 +1780,7 @@ export async function createPiExtensionBridge(
     const existing = convStates.get(conversationId);
     if (existing) {
       existing.lastAccessedAt = Date.now();
+      if (meta?.externalId) existing.externalId = meta.externalId;
       if (meta?.cwd) existing.cwd = meta.cwd;
       if (meta?.projectRoot) existing.projectRoot = meta.projectRoot;
       return existing;
@@ -1648,11 +1794,17 @@ export async function createPiExtensionBridge(
         ? await options.snapshotEntriesDoc(conversationId, context).catch(() => undefined)
         : undefined);
 
+    const stateRef: { current?: ConversationBridgeState } = {};
+    const agent = await options.getToolAgent?.(conversationId);
+    const initialCwd = meta?.cwd ?? options.defaultCwd;
+    const initialExternalId = meta?.externalId;
     const state: ConversationBridgeState = {
       conversationId,
-      cwd: meta?.cwd ?? options.defaultCwd,
+      ...(initialExternalId ? { externalId: initialExternalId } : {}),
+      cwd: initialCwd,
       ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
       ...(meta?.name ? { sessionName: meta.name } : {}),
+      sessionManager: createConversationSessionManager(stateRef, initialCwd, initialExternalId ?? String(conversationId)),
       eventBus: createMiniEventBus((channel) => {
         if (channel === FABRIC_DECISIONS_CHANGED_EVENT) {
           ensureDecisionFeed(state);
@@ -1673,6 +1825,8 @@ export async function createPiExtensionBridge(
       questionRenderers: new FabricQuestionRenderers(),
       sessionStartEmitted: false,
     };
+    syncToolPolicyFromAgent(state, agent, meta);
+    stateRef.current = state;
 
     wireDecisionsEventBus(state);
 
@@ -1757,8 +1911,8 @@ export async function createPiExtensionBridge(
             }
           }
         },
-        getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
-        getAllToolInfos: collectToolInfos,
+        getAllToolNames: () => getConversationActiveToolNames(state),
+        getAllToolInfos: () => getConversationToolInfos(state),
       });
       try {
         await item.factory(api);
@@ -2157,38 +2311,113 @@ export async function createPiExtensionBridge(
     }
   }
 
-  // 8. Build the main per-conversation bridged Pi-Extension `pi-durable` Extension.
+  // 8. Run `before_agent_start` once per prompt render. The policy `environment` section is the base prompt the hooks
+  // see: an in-place edit replaces that section, while appended text and new sections go to `pi-extension-system`.
+  // Both sections render from the same `PromptInput` object in one pass, so they share one hook run keyed by it.
+  type BridgedPromptRender = { environment: string | undefined; additions: string[] };
+  type BridgedPromptInput = Parameters<PromptSection["render"]>[0];
+  type BridgedPromptContext = Parameters<PromptSection["render"]>[1];
+  const promptRenders = new WeakMap<BridgedPromptInput, Promise<BridgedPromptRender>>();
+  const runBeforeAgentStart = async (
+    input: BridgedPromptInput,
+    context: BridgedPromptContext,
+    seeded: string | undefined,
+  ): Promise<BridgedPromptRender> => {
+    const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
+    const doc = await input.read.snapshot(PiExtensionEntriesDoc, input.conversationId, context);
+    const state = await getOrCreateConversationState(input.conversationId, meta, doc);
+    syncToolPolicyFromAgent(state, input.agent, meta);
+    const ctx = makeExtensionContext(state, meta);
+    const base = seeded ?? buildBridgedEnvironmentSection(meta, state.cwd);
+    let environment = base;
+    const promptSections: Record<string, string> = {};
+    for (const inst of state.instances) {
+      for (const fn of inst.handlers.get("before_agent_start") ?? []) {
+        const before = environment;
+        if (before) promptSections.environment = before;
+        else delete promptSections.environment;
+        try {
+          const res = (await fn(
+            {
+              type: "before_agent_start",
+              prompt: "",
+              systemPrompt: before,
+              systemPromptOptions: { sections: promptSections },
+            },
+            ctx,
+          )) as { systemPrompt?: string; systemPromptOptions?: { sections?: Record<string, string> }; message?: { content?: unknown } } | undefined;
+          if (res?.systemPromptOptions?.sections) {
+            Object.assign(promptSections, res.systemPromptOptions.sections);
+          }
+          if (typeof res?.systemPrompt === "string" && res.systemPrompt && res.systemPrompt !== before) {
+            environment = res.systemPrompt;
+          } else if (typeof promptSections.environment === "string" && promptSections.environment !== before) {
+            environment = promptSections.environment;
+          }
+        } catch {
+          // Isolate failing extension hook.
+        }
+      }
+    }
+    let edited: string | undefined;
+    const additions: string[] = [];
+    if (environment !== base) {
+      // Text wrapped around an intact base prompt is an addition; anything else edited the base in place.
+      const at = environment.indexOf(base);
+      if (at >= 0) {
+        for (const part of [environment.slice(0, at), environment.slice(at + base.length)]) {
+          if (part.trim()) additions.push(part.trim());
+        }
+      } else {
+        edited = environment;
+      }
+    }
+    for (const [key, value] of Object.entries(promptSections)) {
+      if (key === "environment" || typeof value !== "string" || !value.trim()) continue;
+      const sec = value.trim();
+      if (edited?.includes(sec) || additions.some((part) => part.includes(sec))) continue;
+      additions.push(sec);
+    }
+    return { environment: edited, additions };
+  };
+  const renderBridgedPrompt = (
+    input: BridgedPromptInput,
+    context: BridgedPromptContext,
+    seeded: string | undefined,
+  ): Promise<BridgedPromptRender> => {
+    let pending = promptRenders.get(input);
+    if (!pending) {
+      pending = runBeforeAgentStart(input, context, seeded);
+      promptRenders.set(input, pending);
+    }
+    return pending;
+  };
+
+  // 9. Build the main per-conversation bridged Pi-Extension `pi-durable` Extension.
   const bridgeExtension: Extension = defineExtension({
     name: PI_EXTENSION_BRIDGE_NAME,
     tools: customTools,
-    wraps: toolWraps,
+    wraps: [
+      ...toolWraps,
+      wrapSection("environment", (base) => ({
+        ...base,
+        render: async (input, context) => {
+          const text = await base.render(input, context);
+          if (scopedFactories.length === 0) return text;
+          const { environment } = await renderBridgedPrompt(input, context, text ?? "");
+          if (environment === undefined) return text;
+          return environment.trim() ? environment : undefined;
+        },
+      })),
+    ],
     sections: [
       section("pi-extension-system", async (input, context) => {
         if (scopedFactories.length === 0) return undefined;
-        const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
-        const doc = await input.read.snapshot(PiExtensionEntriesDoc, input.conversationId, context);
-        const state = await getOrCreateConversationState(input.conversationId, meta, doc);
-        const ctx = makeExtensionContext(state, meta);
-        let prompt = meta?.systemPrompt ?? "";
-        const additions: string[] = [];
-        for (const inst of state.instances) {
-          for (const fn of inst.handlers.get("before_agent_start") ?? []) {
-            try {
-              const res = (await fn(
-                { type: "before_agent_start", prompt: "", systemPrompt: prompt },
-                ctx,
-              )) as { systemPrompt?: string; message?: { content?: unknown } } | undefined;
-              if (res?.systemPrompt && res.systemPrompt !== prompt) {
-                additions.push(res.systemPrompt);
-                prompt = res.systemPrompt;
-              }
-            } catch {
-              // Isolate failing extension hook.
-            }
-          }
-        }
-        if (additions.length === 0) return undefined;
-        return additions.at(-1);
+        const shared = promptRenders.get(input);
+        const { environment, additions } = await (shared ?? renderBridgedPrompt(input, context, undefined));
+        // Without a rendered `environment` section, an edited base prompt has nowhere else to appear.
+        const parts = !shared && environment?.trim() ? [environment, ...additions] : additions;
+        return parts.length > 0 ? parts.join("\n\n") : undefined;
       }),
     ],
     hooks: [
@@ -2247,7 +2476,7 @@ export async function createPiExtensionBridge(
             for (const fn of inst.handlers.get("context_with_system") ?? []) {
               try {
                 const res = (await fn(
-                  { type: "context_with_system", messages: [...messages], systemPrompt: meta?.systemPrompt ?? "" },
+                  { type: "context_with_system", messages: [...messages], systemPrompt: buildBridgedEnvironmentSection(meta, ctx.cwd) },
                   ctx,
                 )) as { messages?: Message[] } | undefined;
                 if (res && Array.isArray(res.messages)) {
@@ -2916,6 +3145,18 @@ export async function createPiExtensionBridge(
       if (patch.editorText !== undefined) state.editorText = patch.editorText;
       if (patch.toolsExpanded !== undefined) state.toolsExpanded = patch.toolsExpanded;
     },
+    setConversationTools: (conversationId, policy) => {
+      if (scopedFactories.length === 0) return;
+      const copy: ConversationToolPolicy = {
+        modelTools: [...policy.modelTools],
+        callableTools: [...policy.callableTools],
+        fullCodeMode: policy.fullCodeMode,
+      };
+      const state = convStates.get(conversationId);
+      if (state) {
+        state.toolPolicy = copy;
+      }
+    },
     emitUserBash: async (conversationId, meta, command, cwd, context) => {
       if (scopedFactories.length === 0 || meta?.piExtensionsEnabled === false) {
         return { handled: false, command };
@@ -2992,7 +3233,7 @@ export async function createPiExtensionBridge(
         lifetime.abort();
       }
     },
-    evictConversation,
+    evictConversation: (id) => evictConversation(id),
     close: async () => {
       for (const id of [...convStates.keys()]) {
         await evictConversation(id);
