@@ -156,6 +156,67 @@ describe("Fabric guidance as a Pi prompt section", () => {
     expect(reRegistered).toBe(registered);
   });
 
+  it("keeps the fabric section byte-identical while Pi's native MCP server tools connect asynchronously", async () => {
+    // Pi's built-in MCP extension connects non-direct servers in the background
+    // after session_start without delaying Turn 1. Servers outside mcp.nativeServers
+    // (including hyphenated names) used to appear in the `- builtin:` roster line
+    // on Turn 2 and rewrite the provider's whole prompt cache.
+    const builtin = (name: string) => ({
+      name, definition: { name, label: name }, sourceInfo: { source: "builtin" },
+    });
+    const nativeMcp = (server: string, tool: string) => {
+      const sanitizedServer = server.replace(/-/g, "_");
+      const name = `mcp__${sanitizedServer}__${tool}`;
+      return {
+        name,
+        definition: {
+          name,
+          label: `${server}/${tool}`,
+          namespace: { name: `mcp__${sanitizedServer}`, aliases: [server] },
+        },
+        sourceInfo: { source: "builtin" },
+      };
+    };
+    // An ordinary extension tool that merely starts with `mcp__` without a Pi MCP
+    // namespace is not managed by Pi's MCP extension and stays in the roster.
+    const ordinaryExtension = {
+      name: "mcp__custom_helper",
+      definition: { name: "mcp__custom_helper", label: "Custom Helper" },
+      sourceInfo: { source: "pi-custom" },
+    };
+    const stable = [builtin("codemode"), builtin("tool_search"), ordinaryExtension];
+    const withPartialServers = [...stable, nativeMcp("comail", "inbox_brief")];
+    const withAllServers = [
+      ...withPartialServers,
+      nativeMcp("arc", "get_component"),
+      nativeMcp("my-server", "list_items"),
+    ];
+    const fabric = extension("pi-fabric", await loadFabric());
+    const list = vi.spyOn(CapturedToolCatalog.prototype, "list");
+    const sectionWith = async (tools: typeof stable) => {
+      list.mockReturnValue(tools as never);
+      const { options, errors } = await startRun([fabric]);
+      expect(errors).toEqual([]);
+      return options.sections.fabric;
+    };
+    const beforeConnect = await sectionWith(stable);
+    const afterComail = await sectionWith(withPartialServers);
+    const afterAll = await sectionWith(withAllServers);
+    expect(beforeConnect).toContain("- builtin: codemode, tool_search");
+    expect(beforeConnect).toContain("- pi-custom: mcp__custom_helper");
+    expect(afterAll).not.toContain("mcp__comail__inbox_brief");
+    expect(afterAll).not.toContain("mcp__arc__get_component");
+    expect(afterAll).not.toContain("mcp__my_server__list_items");
+    expect(afterComail).toBe(beforeConnect);
+    expect(afterAll).toBe(beforeConnect);
+
+    // Same guarantee when Fabric's own MCP provider is disabled.
+    vi.spyOn(FabricState.prototype, "config", "get").mockReturnValue(normalizeFabricConfig({ mcp: { enabled: false } }));
+    const disabledBefore = await sectionWith(stable);
+    const disabledAfter = await sectionWith(withAllServers);
+    expect(disabledAfter).toBe(disabledBefore);
+  });
+
   it("deduplicates a previously rendered prompt frozen by an earlier extension", async () => {
     const earlier = extension("earlier", new Map([["before_agent_start", [(event: unknown) => ({
       systemPrompt: (event as { systemPrompt: string }).systemPrompt,
