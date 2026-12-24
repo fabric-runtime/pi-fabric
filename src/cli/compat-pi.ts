@@ -19,6 +19,7 @@ import type {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { resolvePiBinary } from "../agents/pi-binary.js";
 import { openInteractiveDurableStorage } from "../durable/interactive-storage.js";
 import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
 
@@ -1149,6 +1150,32 @@ export async function runCompatPiCli(rawArgv: string[]): Promise<number> {
     extractInteractiveArgs(rawArgv);
   if (cwdOverride) process.chdir(cwdOverride);
 
+  // Pi detects its installer from argv[1]. Calling main() here identifies Fabric instead.
+  if (piArgv[0] === "update") {
+    if (process.env.PI_FABRIC_UPDATE_DELEGATED === "1") {
+      throw new Error("Pi update resolved back to Fabric. Set PI_FABRIC_PI_BINARY to the native Pi executable.");
+    }
+
+    const { default: spawn } = await import("cross-spawn");
+    const binary = resolvePiBinary();
+    const script = /\.[cm]?[jt]s$/i.test(binary);
+    const env: NodeJS.ProcessEnv = { ...process.env, PI_FABRIC_UPDATE_DELEGATED: "1" };
+    const profile = agentDirOverride ?? (process.env.PI_CODING_AGENT_DIR?.trim() || process.env.PI_FABRIC_AGENT_DIR?.trim());
+    if (profile) env.PI_CODING_AGENT_DIR = path.resolve(expandHome(profile));
+    const result = spawn.sync(script ? process.execPath : binary, script ? [binary, ...piArgv] : piArgv, {
+      env, stdio: "inherit",
+    });
+    if (!result.error) {
+      if (result.status === null && result.signal) {
+        // Re-raise so shell callers see the native Pi's termination signal.
+        try { process.kill(process.pid, result.signal); } catch { /* fall back to the shell convention */ }
+        return 128 + (os.constants.signals[result.signal] ?? 1);
+      }
+      return result.status ?? 1;
+    }
+    // Standalone Fabric installs can still update extensions through the bundled SDK.
+    if (!("code" in result.error) || result.error.code !== "ENOENT" || process.env.PI_FABRIC_PI_BINARY) throw result.error;
+  }
   const [{ ExtensionRunner, getAgentDir, main }] = await Promise.all([
     import("@earendil-works/pi-coding-agent"),
   ]);
