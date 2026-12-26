@@ -1438,3 +1438,40 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     expect(observed).toEqual(["session_start_ok"]);
   });
 });
+
+it.each(["tool", "already aborted", "conversation"])("propagates %s cancellation into a bridged tool", async (source) => {
+  const { createPiExtensionBridge } = await import("../src/daemon/pi-extension-bridge.js");
+  const { BACKGROUND_CONTEXT, withAbortSignal } = await import("@earendil-works/chord/context");
+  const root = makeTempDir("bridge-abort-");
+  let enter!: (signal: AbortSignal) => void;  const entered = new Promise<AbortSignal>((resolve) => { enter = resolve; });
+  let release!: () => void;  const held = new Promise<void>((resolve) => { release = resolve; });
+  const bridge = await createPiExtensionBridge({
+    agentDir: root, defaultCwd: root, models: createModels(), builtInTools: new Map(), discoverFromSettings: false,
+    piExtensionFactories: [{ factory(pi) {
+      pi.registerTool({
+        name: "hold", label: "Hold", description: "Hold", parameters: Type.Object({}),
+        async execute(_id, _args, signal) {
+          enter(signal!);
+          await held;
+          return { content: [], details: {} };
+        },
+      });
+    } }],
+  });
+  const tool = bridge.bridgeExtension.tools![0]!;
+  const controller = new AbortController();
+  if (source === "already aborted") controller.abort();
+  const execution = tool.execute({}, {
+    conversationId: 1, callId: "hold", snapshot: async () => undefined, commit: async () => {},
+  } as unknown as Parameters<typeof tool.execute>[1], withAbortSignal(controller.signal, BACKGROUND_CONTEXT));
+  try {
+    const signal = await entered;
+    if (source === "conversation") await bridge.close();
+    if (source === "tool") controller.abort();
+    expect(signal.aborted).toBe(true);
+  } finally {
+    release();
+    await execution;
+    await bridge.close();
+  }
+});
