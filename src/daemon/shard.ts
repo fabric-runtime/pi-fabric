@@ -290,7 +290,9 @@ export class DaemonShard {
   readonly #durableToExternal: Map<ConversationId, string>;
   readonly #interactiveUiConversations: Set<string>;
   readonly #watches = new Map<string, { conversationId: string; watch: ConversationWatch }>();
-  readonly #activeRuns = new Set<string>();
+  /** Settlement work still pending for each conversation, one entry per submission. */
+  readonly #activeRuns = new Map<string, Set<Promise<void>>>();
+  readonly #terminalStatus = new Map<string, DaemonConversationStatus>();
   readonly #meshStores = new Map<string, MeshStore>();
   readonly #workspaceCache: DaemonWorkspaceCache;
   #closed = false;
@@ -1072,9 +1074,11 @@ export class DaemonShard {
       this.#harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT),
       this.#harness.snapshot(UsageDoc, conversation.id, BACKGROUND_CONTEXT),
     ]);
-    let status: DaemonConversationStatus = "idle";
-    if (live?.run) {
-      const sleeping = live.tools?.some((t) => t.status === "sleeping");
+    // An answered run can remain live for afterRun hooks. A queued input,
+    // unlike those hooks, still needs an answer.
+    let status: DaemonConversationStatus = this.#terminalStatus.get(externalId) ?? "idle";
+    if (this.#activeRuns.has(externalId) || (live?.run && !live.run.afterRun)) {
+      const sleeping = live?.tools?.some((t) => t.status === "sleeping");
       status = sleeping ? "sleeping" : "running";
     } else if (live?.runFailure) {
       status = live.runFailure.reason === "aborted" ? "stopped" : "failed";
@@ -1141,7 +1145,7 @@ export class DaemonShard {
       BACKGROUND_CONTEXT,
     );
 
-    this.#trackSubmission(params.conversationId, conversation, submission, params.schema ?? meta.schema);
+    await this.#trackSubmission(params.conversationId, conversation, submission, params.schema ?? meta.schema);
     return { submissionId: Number(submission.id), conversationId: params.conversationId };
   }
 
@@ -1150,25 +1154,40 @@ export class DaemonShard {
     // Warm QuickJS WASM + 1-deep standby context while the model thinks.
     prewarmFabricDurableKernel();
     const submission = await conversation.submit({ type: "continue" }, BACKGROUND_CONTEXT);
-    this.#trackSubmission(externalId, conversation, submission, meta.schema);
+    await this.#trackSubmission(externalId, conversation, submission, meta.schema);
     return { submissionId: Number(submission.id), conversationId: externalId };
   }
 
-  #trackSubmission(
+  async #trackSubmission(
     externalId: string,
     conversation: Conversation,
     submission: Submission,
     schema?: Record<string, unknown>,
-  ): void {
-    this.#activeRuns.add(externalId);
-    void this.getConversationSummary(externalId)
-      .then((summary) => this.#bridge.onConversationUpdated({ ...summary, status: "running" }))
+  ): Promise<void> {
+    const runs = this.#activeRuns.get(externalId) ?? new Set<Promise<void>>();
+    this.#activeRuns.set(externalId, runs);
+    // Release this submission, then publish. A newer one keeps the conversation active.
+    const publish = (
+      summary: DaemonConversationSummary,
+      terminalStatus: DaemonConversationStatus,
+      changes: Partial<DaemonConversationSummary>,
+    ) => {
+      runs.delete(settlement);
+      if (!runs.size) {
+        this.#activeRuns.delete(externalId);
+        this.#terminalStatus.set(externalId, terminalStatus);
+      }
+      this.#bridge.onConversationUpdated({ ...summary, status: runs.size ? summary.status : terminalStatus, ...changes });
+    };
+    // Publish the active state before acknowledging submit, even for fast answers.
+    const started = Promise.resolve()
+      .then(() => this.getConversationSummary(externalId))
+      .then((summary) => this.#bridge.onConversationUpdated(summary))
       .catch(() => undefined);
 
-    void submission
-      .wait(BACKGROUND_CONTEXT)
+    const settlement: Promise<void> = started
+      .then(() => submission.wait(BACKGROUND_CONTEXT))
       .then(async (settled) => {
-        this.#activeRuns.delete(externalId);
         const usageState = await this.#harness.snapshot(UsageDoc, conversation.id, BACKGROUND_CONTEXT);
         const usage = summarizeUsage(usageState);
         let text = "";
@@ -1210,12 +1229,7 @@ export class DaemonShard {
             : summary.kind === "session" || summary.kind === "actor"
               ? "idle"
               : "completed";
-        this.#bridge.onConversationUpdated({
-          ...summary,
-          status: terminalStatus,
-          usage,
-          ...(error ? { lastError: error } : {}),
-        });
+        publish(summary, terminalStatus, { usage, ...(error ? { lastError: error } : {}) });
         this.#bridge.onSubmissionSettled({
           conversationId: externalId,
           submissionId: Number(submission.id),
@@ -1228,9 +1242,15 @@ export class DaemonShard {
           usage,
         });
       })
-      .catch((caught) => {
-        this.#activeRuns.delete(externalId);
+      .catch(async (caught) => {
         const error = caught instanceof Error ? caught.message : String(caught);
+        // A closing shard leaves the run resumable, so its stored status stays active.
+        const summary = this.#closed ? undefined : await this.getConversationSummary(externalId).catch(() => undefined);
+        if (summary && !this.#closed) publish(summary, "failed", { lastError: error });
+        else {
+          runs.delete(settlement);
+          if (!runs.size) this.#activeRuns.delete(externalId);
+        }
         this.#bridge.onSubmissionSettled({
           conversationId: externalId,
           submissionId: Number(submission.id),
@@ -1239,17 +1259,24 @@ export class DaemonShard {
           error,
         });
       });
+    runs.add(settlement);
+    await started;
   }
 
   async abort(externalId: string): Promise<void> {
     const { conversation, meta } = await this.#resolveConversation(externalId);
+    const aborted = [...(this.#activeRuns.get(externalId) ?? [])];
     await conversation.abort(BACKGROUND_CONTEXT);
-    this.#activeRuns.delete(externalId);
+    // Settle the aborted submissions first, so a later wait finds their result.
+    await Promise.all(aborted);
     if (this.#piBridge && meta.piExtensionsEnabled !== false) {
       await this.#piBridge.notifyRunAborted(conversation.id, meta, BACKGROUND_CONTEXT).catch(() => undefined);
     }
     const summary = await this.getConversationSummary(externalId);
-    this.#bridge.onConversationUpdated({ ...summary, status: "stopped" });
+    this.#bridge.onConversationUpdated({
+      ...summary,
+      status: this.#activeRuns.has(externalId) ? summary.status : "stopped",
+    });
   }
 
   async configure(params: DaemonConfigureParams): Promise<DaemonConversationSummary> {

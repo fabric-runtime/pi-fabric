@@ -122,6 +122,99 @@ async function startTestDaemon(
 }
 
 describe("Shared sharded pi-durable daemon", () => {
+  it("rejects unknown and idle waits without starting a timeout", async () => {
+    const { server, client, root } = await startTestDaemon(createOfflineModels(() => fauxAssistantMessage("ok")));
+    const { id } = await client.createConversation({ cwd: root, kind: "session" });
+    for (const [target, error] of [["missing", /not found/i], [id, /no settlement/i]] as const) {
+      await expect(Promise.race([server.waitForSettlement(target), Promise.resolve("pending")])).rejects.toThrow(error);
+    }
+  });
+
+  it.each(["disconnect", "shutdown"])("releases a pending waiter on %s", async (action) => {
+    const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    offline.faux.setResponses([async () => { await blocked; return fauxAssistantMessage("answer"); }]);
+    const { server, client, root } = await startTestDaemon(offline);
+    const { id } = await client.createConversation({ cwd: root, kind: "session" });
+    await client.submit({ conversationId: id, content: "hold" });
+    const waits = vi.spyOn(server, "waitForSettlement");
+    const request = client.wait(id).catch(() => undefined);
+    await client.getConversation(id); // Same socket: the wait has been dispatched.
+    const pending = waits.mock.results[0]!.value as ReturnType<typeof server.waitForSettlement>;
+    const result = expect(pending).rejects.toThrow(action === "shutdown" ? /clos/i : /disconnect/i);
+    try {
+      if (action === "shutdown") void server.close();
+      else client.close();
+      await result;
+    } finally {
+      release();
+      await request;
+    }
+  });
+
+  it("publishes an agent's completed status before returning its settlement", async () => {
+    const { client, root } = await startTestDaemon(createOfflineModels(() => fauxAssistantMessage("ok")));
+    const { id } = await client.createConversation({ cwd: root, kind: "agent" });
+    await client.submit({ conversationId: id, content: "answer" });
+    expect((await client.wait(id)).status).toBe("done");
+    expect((await client.getConversation(id)).status).toBe("completed");
+  });
+
+  it("returns the aborted settlement to a wait that starts after abort", async () => {
+    const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    offline.faux.setResponses([async (_context, options) => {
+      const aborted = new Promise<void>((resolve) => {
+        options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      started();
+      await aborted;
+      return fauxAssistantMessage("late");
+    }]);
+    const { client, root } = await startTestDaemon(offline);
+    const { id } = await client.createConversation({ cwd: root, kind: "agent" });
+    const input = await client.submit({ conversationId: id, content: "hold" });
+    await running;
+    await client.abort(id);
+    expect(await client.wait(id)).toMatchObject({
+      submissionId: input.submissionId,
+      status: "unanswered",
+      reason: "aborted",
+    });
+    expect((await client.getConversation(id)).status).toBe("stopped");
+  });
+
+  it("settles the first input while a queued follow-up remains running", async () => {
+    const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
+    let first!: () => void, second!: () => void;
+    const a = new Promise<void>((resolve) => { first = resolve; });
+    const b = new Promise<void>((resolve) => { second = resolve; });
+    offline.faux.setResponses([
+      async () => { await a; return fauxAssistantMessage("one"); },
+      async () => { await b; return fauxAssistantMessage("two"); },
+    ]);
+    const { client, root, server } = await startTestDaemon(offline);
+    const { id } = await client.createConversation({ cwd: root, kind: "session" });
+    try {
+      const input = await client.submit({ conversationId: id, content: "first" });
+      await client.submit({ conversationId: id, content: "next", whenBusy: "followUp" });
+      const waiting = server.waitForSettlement(id);
+      first();
+      expect(await waiting).toMatchObject({ submissionId: input.submissionId, text: "one" });
+      expect((await client.listConversations()).conversations.find((c) => c.id === id)?.status).toBe("running");
+      expect((await client.getConversation(id)).status).toBe("running");
+      const next = server.waitForSettlement(id);
+      second();
+      expect((await next).text).toBe("two");
+      expect((await client.getConversation(id)).status).toBe("idle");
+    } finally {
+      first();
+      second();
+    }
+  });
+
   it("authenticates clients, spreads conversations across shards, streams Chord deltas, and survives restart", async () => {
     const offline = createOfflineModels((ctx) => {
       const prompt = lastMessageText(ctx.messages);
