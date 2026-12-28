@@ -22,9 +22,9 @@ afterEach(() => {
   }
 });
 
-describe("Pi 1.10.0 compatibility", () => {
+describe("Pi 1.12.0 compatibility", () => {
   it("reports outputSchema on bridged pi.getAllTools() and forwards ProviderModelConfig rank/label fields", async () => {
-    expect(VERSION).toBe("1.10.0");
+    expect(VERSION).toBe("1.12.0");
     const root = makeTempDir("pf-pi191-bridge-");
     const agentDir = path.join(root, "agent");
     const cwd = path.join(root, "work");

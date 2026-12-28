@@ -426,6 +426,7 @@ describe("DurableAgent", () => {
     const { agent, faux } = setup(await openNodeJsonlStorage(dir, BACKGROUND_CONTEXT), [program], undefined, journalDirectory);
     faux.setResponses([fauxAssistantMessage(fauxToolCall("fabric_exec", {}, { id: "program" }), { stopReason: "toolUse" })]);
     const run = agent.prompt("go"); await entered.promise; agent.abort(); await run; await agent.waitForIdle();
+    expect(await agent.awaitControls()).toBeUndefined();
     expect(file).not.toBe("");
     expect(existsSync(file)).toBe(false);
   });

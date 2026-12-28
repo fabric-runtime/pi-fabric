@@ -408,7 +408,14 @@ export default function () { fs.writeFileSync(${JSON.stringify(marker)}, String(
       if (!fs.existsSync(pidFile)) return;
       const pid = Number(fs.readFileSync(pidFile, "utf8"));
       // pi.bash starts its shell in a new process group on POSIX. On Linux, end that whole group.
-      const stat = process.platform === "linux" ? fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.split(" ") : undefined;
+      let stat: string[] | undefined;
+      if (process.platform === "linux") {
+        try { stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.split(" "); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+          throw error;
+        }
+      }
       const group = stat ? Number(stat[2]) : 0;
       if (group > 1 && group !== process.pid) { try { process.kill(-group, "SIGKILL"); } catch {} }
       try { process.kill(pid, "SIGKILL"); } catch {}
