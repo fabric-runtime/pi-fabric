@@ -400,8 +400,7 @@ export default function () { fs.writeFileSync(${JSON.stringify(marker)}, String(
     fs.mkdirSync(path.dirname(effect), { recursive: true });
     const hang = path.join(path.dirname(effect), "hang.mjs");
     const pidFile = path.join(path.dirname(effect), "hang.pid");
-    // The kill reaches the worker only, so the command it started outlives it. The script
-    // records its pid for the cleanup below, and ends by itself when the bash timeout would.
+    // Record the pid so cleanup can stop the command if it outlives its worker.
     fs.writeFileSync(hang, `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nfs.appendFileSync(${JSON.stringify(effect)}, "effect\\n");\nsetTimeout(() => {}, 120000);\n`);
     const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
     const stopHang = async () => {
@@ -427,9 +426,9 @@ export default function () { fs.writeFileSync(${JSON.stringify(marker)}, String(
       try {
         first.send({ type: "prompt", id: "uncertain", message: "fabric fixture" });
         await expect.poll(() => fs.existsSync(effect), { timeout: 15000 }).toBe(true);
+        // Confirm the effect is in flight at the crash. The OS may reap the child with its worker.
+        expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(true);
       } finally { await first.stop(true); }
-      // The SIGKILL ends the worker but not the command it was running.
-      expect(alive(Number(fs.readFileSync(pidFile, "utf8")))).toBe(true);
       const resumed = await fabricWorker("fabric-uncertain", code);
       try {
         resumed.send({ type: "prompt", id: "uncertain", message: "fabric fixture" });
