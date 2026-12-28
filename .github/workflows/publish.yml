@@ -18,7 +18,7 @@ name: Publish
 # Bun installs and packs exactly as `bun publish` does; npm uploads the
 # tarballs because only the npm CLI speaks trusted publishing.
 #
-# The build job cross-compiles and packs on Instabox. The publish job stays on a
+# The build job cross-compiles and packs on Linux. The publish job stays on a
 # GitHub-hosted runner, which npm requires for OIDC, and alone may mint the token.
 
 on:
@@ -42,7 +42,7 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'fabric-runtime/pi-fabric'
-    runs-on: instabox-large
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
       mode: ${{ steps.release.outputs.mode }}
