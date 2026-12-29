@@ -17,6 +17,46 @@ const genericExecPaths = ["/usr/local/bin/node", "/usr/local/bin/bun", "/x/bun.e
 if (process.platform === "win32") genericExecPaths.push("C:\\node\\node.exe", "C:\\bun\\bun.exe");
 
 describe("script runtime resolution", () => {
+  it.skipIf(process.platform === "win32")("keeps worker argv stable until Homebrew relinks a running Node", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "brew-relink-")));
+    const original = process.execPath;
+    try {
+      const keg = path.join(root, "Cellar/node/22.1.0/bin/node");
+      const opt = path.join(root, "opt/node/bin/node");
+      fs.mkdirSync(path.dirname(keg), { recursive: true });
+      fs.mkdirSync(path.dirname(opt), { recursive: true });
+      fs.writeFileSync(keg, "", { mode: 0o755 });
+      fs.symlinkSync(keg, opt);
+      process.execPath = keg;
+      expect(await scriptSpawnArgs("worker.js", [])).toEqual([keg, "worker.js"]);
+      fs.unlinkSync(opt);
+      fs.symlinkSync(original, opt);
+      expect(await scriptSpawnArgs("worker.js", [])).toEqual([opt, "worker.js"]);
+    } finally {
+      process.execPath = original;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("follows the executable opt link for the same Homebrew Node formula", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "brew-"));
+    try {
+      for (const formula of ["node", "node@22"]) {
+        const execPath = path.join(root, "Cellar", formula, "22.1.0", "bin/node");
+        const stable = path.join(root, "opt", formula, "bin/node");
+        fs.mkdirSync(path.dirname(stable), { recursive: true });
+        fs.writeFileSync(stable, "", { mode: 0o644 });
+        expect(resolveScriptRuntimeSync({ execPath })).toBe(execPath);
+        fs.unlinkSync(stable);
+        fs.symlinkSync(process.execPath, stable);
+        expect(await resolveScriptRuntime({ execPath, requireNode: true })).toBe(stable);
+        expect(resolveScriptRuntimeSync({ execPath })).toBe(stable);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("reuses process.execPath when it is a generic node/bun runtime", async () => {
     for (const execPath of genericExecPaths) {
       expect(resolveScriptRuntimeSync({ execPath })).toBe(execPath);

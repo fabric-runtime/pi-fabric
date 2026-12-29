@@ -17,6 +17,10 @@ const task = fs.readFileSync(taskFile, "utf8");
 const marker = path.join(path.dirname(statusFile), "startup-attempts");
 const attempts = fs.existsSync(marker) ? Number(fs.readFileSync(marker, "utf8")) + 1 : 1;
 fs.writeFileSync(marker, String(attempts));
+if (task === "Loader failure") {
+  fs.writeSync(2, "dyld[123]: Library not loaded: libmissing.dylib\n");
+  process.exit(3);
+}
 
 const diesNow = task === "Terminal boot death" || attempts === 1;
 if (diesNow) process.exit(3);

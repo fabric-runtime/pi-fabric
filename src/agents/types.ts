@@ -235,7 +235,7 @@ export interface AgentRunRecord {
   sleeping?: true;
   /** Set on terminal records whose effect Fabric cannot confirm. */
   outcome?: FabricRunOutcome;
-  /** A hosted runner's failure hint; Fabric itself never retries. */
+  /** Retry hint for callers. Runtime loader failures are not retryable. */
   retryable?: boolean;
 }
 
