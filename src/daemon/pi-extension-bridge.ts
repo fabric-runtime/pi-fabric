@@ -1622,7 +1622,11 @@ export async function createPiExtensionBridge(
       isIdle: () => !(state?.runActive ?? false),
       isProjectTrusted: () => false,
       signal: signal ?? state?.abortController.signal,
-      abort: () => state?.abortController.abort(),
+      abort: () => {
+        const current = state?.abortController;
+        if (state) state.abortController = new AbortController();
+        current?.abort();
+      },
       hasPendingMessages: () => (state?.pendingUserMessages.length ?? 0) > 0,
       shutdown: () => {},
       getContextUsage: () => state?.lastContextUsage,
