@@ -420,6 +420,7 @@ export class PiToolsProvider implements FabricProvider {
         namespace: "extension-override",
       };
     }
+    if (!this.#bashMiddleware(name) && this.#catalog?.isExcluded(name)) return undefined;
     const tool = this.#tools[name];
     if (!tool || this.#requireCapturedOverrides) return undefined;
     return this.#descriptor(name, tool);
@@ -817,6 +818,9 @@ export class PiToolsProvider implements FabricProvider {
       this.#attachReadNote(name, result, context);
       this.#attachPreview(name, result, args, context);
       return this.#normalizeResult(name, result, args, context, readAnchors);
+    }
+    if (!middleware && this.#catalog?.isExcluded(name)) {
+      throw new Error(`Pi tool ${name} is unavailable because its registered override is not callable from Fabric programs`);
     }
     const tool = this.#definitionFor(name, args);
     // Without a runner (e.g. before the first tool refresh populated the

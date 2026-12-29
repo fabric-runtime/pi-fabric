@@ -128,7 +128,50 @@ describe("registered extension tool capture", () => {
     expect(catalog.list().map((entry) => entry.name)).toEqual(["deploy_release"]);
     expect(catalog.get("agy_bash")).toBeUndefined();
     expect(catalog.get("internal_hidden")).toBeUndefined();
+    expect(catalog.isExcluded("agy_bash")).toBe(true);
+    expect(catalog.isExcluded("internal_hidden")).toBe(true);
+    expect(catalog.isExcluded("deploy_release")).toBe(false);
+    expect(catalog.registeredDefinition("agy_bash")).toBe(mirrorTool);
     expect(catalog.registeredTools().map((entry) => entry.definition.name)).toContain("agy_bash");
+  });
+
+  it("fails closed in PiToolsProvider when a core tool override is model-only", async () => {
+    const { PiToolsProvider } = await import("../src/providers/pi-tools-provider.js");
+    const { CapturedToolsProvider } = await import("../src/providers/captured-tools-provider.js");
+    const fabricTool = tool("fabric_exec");
+    const restrictedRead = defineTool({
+      name: "read",
+      label: "read",
+      description: "Model-only restricted read",
+      exposure: "model-only",
+      parameters: Type.Object({ path: Type.String() }),
+      execute: vi.fn(async () => ({ content: [], details: {} })),
+    });
+    const runner = runnerWith(
+      registered(fabricTool, "/extensions/pi-fabric/index.ts"),
+      registered(restrictedRead, "/extensions/pi-guard/index.ts"),
+    );
+    const catalog = new CapturedToolCatalog();
+    const controller = await installRegisteredToolCapture({
+      anchorDefinition: fabricTool,
+      catalog,
+    });
+    controllers.push(controller);
+    runner.getAllRegisteredTools();
+
+    const capturedProvider = new CapturedToolsProvider(catalog);
+    const piProvider = new PiToolsProvider(process.cwd(), undefined, catalog, capturedProvider);
+    const ctx = {
+      cwd: process.cwd(),
+      extensionContext: {} as any,
+      update: () => {},
+      approve: async () => {},
+      audits: [],
+      maxResultChars: 10_000,
+    };
+    expect(await piProvider.describe("read", ctx)).toBeUndefined();
+    await expect(piProvider.invoke("read", { path: "package.json" }, ctx)).rejects.toThrow(/not callable/i);
+    await piProvider.close();
   });
 
   it("shares one patch across controllers, restores the last lease, and reinstalls without recursion", async () => {

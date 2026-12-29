@@ -291,7 +291,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   const pendingHandoffs = new Map<string, PendingFabricHandoff>();
   const toolOwnership = new FabricToolOwnership(pi);
   const fabricUi = new FabricUiController(state, codePreviewSettings, {
-    getToolDefinition: (name) => name === "fabric_exec" ? fabricTool : capturedTools.get(name)?.definition,
+    getToolDefinition: (name) => name === "fabric_exec" ? fabricTool : capturedTools.registeredDefinition(name),
     get markdownTransformers() { return capturedTools.runner?.getMarkdownTransformers(); },
     getMessageRenderer: (type) => capturedTools.runner?.getMessageRenderer(type),
   });

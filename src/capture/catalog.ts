@@ -15,6 +15,7 @@ export interface CapturedToolEntry {
 
 export class CapturedToolCatalog {
   readonly #tools = new Map<string, CapturedToolEntry>();
+  readonly #excluded = new Set<string>();
   #registered: RegisteredTool[] = [];
   readonly #listeners = new Set<() => void>();
   // The ExtensionRunner observed during the last tool refresh. Stored even
@@ -67,6 +68,7 @@ export class CapturedToolCatalog {
     // opt-in also works when full code mode or extension capture is disabled.
     this.#registered = [...registeredTools];
     this.#tools.clear();
+    this.#excluded.clear();
     if (!config.enabled) {
       // A replace under a disabled policy keeps the suspension flag: during
       // /reload the hub listener fires while capture is still suspended, and
@@ -78,11 +80,13 @@ export class CapturedToolCatalog {
 
     for (const registeredTool of registeredTools) {
       const { definition, sourceInfo } = registeredTool;
-      if (
-        sourceInfo.path === ownSourcePath ||
-        definition.exposure === "hidden" ||
-        definition.exposure === "model-only"
-      ) continue;
+      if (sourceInfo.path === ownSourcePath) continue;
+      if (definition.exposure === "hidden" || definition.exposure === "model-only") {
+        this.#tools.delete(definition.name);
+        this.#excluded.add(definition.name);
+        continue;
+      }
+      this.#excluded.delete(definition.name);
       this.#tools.set(definition.name, {
         name: definition.name,
         definition,
@@ -107,6 +111,7 @@ export class CapturedToolCatalog {
   clear(): void {
     this.#registered = [];
     this.#tools.clear();
+    this.#excluded.clear();
     this.#emit();
   }
 
@@ -126,6 +131,22 @@ export class CapturedToolCatalog {
 
   registeredTools(): readonly RegisteredTool[] {
     return this.#suspended ? [] : this.#registered;
+  }
+
+  /** Definition for UI rendering, including non-callable (e.g. model-only) tools. */
+  registeredDefinition(name: string): ToolDefinition<any, any, any> | undefined {
+    const captured = this.#tools.get(name);
+    if (captured) return captured.definition;
+    const registered = this.registeredTools();
+    for (let i = registered.length - 1; i >= 0; i--) {
+      if (registered[i]!.definition.name === name) return registered[i]!.definition;
+    }
+    return undefined;
+  }
+
+  /** Whether a registered tool was explicitly excluded as hidden or model-only. */
+  isExcluded(name: string): boolean {
+    return !this.#suspended && this.#excluded.has(name);
   }
 
   get(name: string): CapturedToolEntry | undefined {
