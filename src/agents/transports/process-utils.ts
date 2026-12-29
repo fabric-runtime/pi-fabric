@@ -138,7 +138,7 @@ const missingRuntimeError = (execPath: string, requireNode: boolean, requireBun 
 
 // Transports launch the worker (a .js module) as `<runtime> worker.js args`.
 export function runtimeLoaderDiagnostic(stderr: string | undefined): string | undefined {
-  if (!stderr || !/^(?:dyld(?:\[\d+\])?: (?:Library not loaded|Symbol not found)|[^\n]*error while loading shared libraries:)/i.test(stderr)) return undefined;
+  if (!stderr || !/^(?:dyld(?:\[\d+\])?: (?:Library not loaded|Symbol not found)|[^\n]*error while loading shared libraries:)/im.test(stderr)) return undefined;
   return stderr.slice(0, 512).replace(/[\x00-\x1f\x7f]/g, " ");
 }
 
@@ -150,7 +150,9 @@ export function stableNodePath(execPath: string): string {
   const candidate = `${keg[1]}/opt/${keg[2]}/bin/node`;
   try {
     fs.accessSync(candidate, fs.constants.X_OK);
-    if (fs.statSync(candidate).isFile() && fs.realpathSync.native(candidate) !== execPath) return candidate;
+    let current = execPath;
+    try { current = fs.realpathSync.native(execPath); } catch { /* Old keg may already be removed. */ }
+    if (fs.statSync(candidate).isFile() && fs.realpathSync.native(candidate) !== current) return candidate;
   } catch {
     // Missing or inaccessible opt link: preserve the original runtime.
   }

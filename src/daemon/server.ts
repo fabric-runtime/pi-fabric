@@ -384,25 +384,29 @@ async function spawnRemoteShard(options: {
     });
 
   await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.off("close", onExit);
+      child.off("error", onError);
+      child.off("message", onMessage);
+    };
     const timer = setTimeout(() => {
+      cleanup();
       reject(new Error(`Shard ${options.shardId} startup timed out: ${stderrTail}`));
     }, 30_000);
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      clearTimeout(timer);
+      cleanup();
       reject(new Error(`Shard ${options.shardId} exited before ready (${signal ?? code}): ${stderrTail}`));
     };
     const onMessage = (raw: unknown) => {
       const msg = raw as { type?: string; shardId?: number };
       if (msg?.type === "ready") {
-        clearTimeout(timer);
-        child.off("close", onExit);
-        child.off("error", onError);
-        child.off("message", onMessage);
+        cleanup();
         resolve();
       }
     };
     const onError = (error: Error) => {
-      clearTimeout(timer);
+      cleanup();
       reject(error);
     };
     child.once("error", onError);
