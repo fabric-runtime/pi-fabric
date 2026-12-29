@@ -86,6 +86,51 @@ describe("registered extension tool capture", () => {
     expect(catalog.size).toBe(0);
   });
 
+  it("excludes hidden and model-only tools (such as display-only agy_* mirrors) from capture while keeping them registered", async () => {
+    const fabricTool = tool("fabric_exec");
+    const directTool = tool("deploy_release");
+    const hiddenTool = defineTool({
+      name: "internal_hidden",
+      label: "internal_hidden",
+      description: "Hidden tool",
+      exposure: "hidden",
+      parameters: Type.Object({}),
+      execute: vi.fn(async () => ({ content: [], details: {} })),
+    });
+    const mirrorTool = defineTool({
+      name: "agy_bash",
+      label: "agy_bash",
+      description: "Display-only mirror for Antigravity native tool execution (agy_bash).",
+      exposure: "model-only",
+      defaultActive: false,
+      parameters: Type.Object({}),
+      execute: vi.fn(async () => ({ content: [], details: {} })),
+    });
+    const runner = runnerWith(
+      registered(fabricTool, "/extensions/pi-fabric/index.ts"),
+      registered(directTool, "/extensions/pi-deploy/index.ts"),
+      registered(hiddenTool, "/extensions/pi-hidden/index.ts"),
+      registered(mirrorTool, "/extensions/pi-agy/index.ts"),
+    );
+    const catalog = new CapturedToolCatalog();
+    const controller = await installRegisteredToolCapture({
+      anchorDefinition: fabricTool,
+      catalog,
+    });
+    controllers.push(controller);
+
+    expect(runner.getAllRegisteredTools().map((entry) => entry.definition.name)).toEqual([
+      "fabric_exec",
+      "deploy_release",
+      "internal_hidden",
+      "agy_bash",
+    ]);
+    expect(catalog.list().map((entry) => entry.name)).toEqual(["deploy_release"]);
+    expect(catalog.get("agy_bash")).toBeUndefined();
+    expect(catalog.get("internal_hidden")).toBeUndefined();
+    expect(catalog.registeredTools().map((entry) => entry.definition.name)).toContain("agy_bash");
+  });
+
   it("shares one patch across controllers, restores the last lease, and reinstalls without recursion", async () => {
     const original = ExtensionRunner.prototype.getAllRegisteredTools;
     const anchorA = tool("fabric_exec"), anchorB = tool("fabric_exec");
