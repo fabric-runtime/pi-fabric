@@ -163,6 +163,7 @@ interface ShardHandle {
 interface ClientConnection {
   readonly id: string;
   readonly socket: net.Socket;
+  readonly disconnected: AbortController;
   authenticated: boolean;
   readonly subscriptions: Map<string, { shardId: number; conversationId: string; interactiveUi: boolean }>;
 }
@@ -638,7 +639,7 @@ export class FabricDaemonServer {
   readonly #shards = new Map<number, ShardHandle>();
   readonly #openingShards = new Map<number, Promise<ShardHandle>>();
   readonly #clients = new Set<ClientConnection>();
-  readonly #waiters = new Map<string, Set<(result: SettlementResult) => void>>();
+  readonly #waiters = new Map<string, Set<(result: SettlementResult | Error) => void>>();
   readonly #lastSettlement = new Map<string, SettlementResult>();
   readonly #pendingApprovals = new Map<string, DaemonPendingApproval>();
   readonly #pendingUiPrompts = new Map<string, PendingUiPromptEntry>();
@@ -1226,30 +1227,33 @@ export class FabricDaemonServer {
     });
   }
 
-  waitForSettlement(id: string, timeoutMs?: number): Promise<SettlementResult> {
+  waitForSettlement(id: string, timeoutMs?: number, signal?: AbortSignal): Promise<SettlementResult> {
+    if (this.#closing) return Promise.reject(new Error("Daemon closed"));
+    if (signal?.aborted) return Promise.reject(new Error("Client disconnected"));
     const summary = this.#indexDb.resolve(id);
-    const targetId = summary?.id ?? id;
-    const cached = this.#lastSettlement.get(targetId);
-    if (cached && summary && summary.status !== "running" && summary.status !== "sleeping") {
-      return Promise.resolve(cached);
+    if (!summary) return Promise.reject(new Error(`Conversation not found: ${id}`));
+    const targetId = summary.id;
+    if (summary.status !== "running" && summary.status !== "waiting" && summary.status !== "sleeping") {
+      const cached = this.#lastSettlement.get(targetId);
+      return cached ? Promise.resolve(cached) : Promise.reject(new Error(`No settlement for ${summary.status} conversation ${targetId}`));
     }
     return new Promise<SettlementResult>((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined;
-      const done = (result: SettlementResult) => {
+      const waiters = this.#waiters.get(targetId) ?? new Set();
+      const disconnected = () => done(new Error("Client disconnected"));
+      const done = (result: SettlementResult | Error) => {
         if (timer) clearTimeout(timer);
-        resolve(result);
+        signal?.removeEventListener("abort", disconnected);
+        waiters.delete(done);
+        if (!waiters.size) this.#waiters.delete(targetId);
+        if (result instanceof Error) reject(result);
+        else resolve(result);
       };
-      let set = this.#waiters.get(targetId);
-      if (!set) {
-        set = new Set();
-        this.#waiters.set(targetId, set);
-      }
-      set.add(done);
+      waiters.add(done);
+      this.#waiters.set(targetId, waiters);
+      signal?.addEventListener("abort", disconnected, { once: true });
       if (timeoutMs && timeoutMs > 0) {
-        timer = setTimeout(() => {
-          set?.delete(done);
-          reject(new Error(`Timed out waiting for conversation ${targetId} after ${timeoutMs}ms`));
-        }, timeoutMs);
+        timer = setTimeout(() => done(new Error(`Timed out waiting for conversation ${targetId} after ${timeoutMs}ms`)), timeoutMs);
         timer.unref();
       }
     });
@@ -1483,6 +1487,7 @@ export class FabricDaemonServer {
     const client: ClientConnection = {
       id: randomUUID().slice(0, 12),
       socket,
+      disconnected: new AbortController(),
       authenticated: false,
       subscriptions: new Map(),
     };
@@ -1509,6 +1514,7 @@ export class FabricDaemonServer {
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
+      client.disconnected.abort();
       this.#clients.delete(client);
       this.#stepIdle({ type: "ClientDisconnect" });
       this.#abortUiPromptsForClient(client.id);
@@ -1631,7 +1637,7 @@ export class FabricDaemonServer {
         case "conversation.wait": {
           const id = String(params.conversationId ?? "");
           const timeoutMs = typeof params.timeoutMs === "number" ? params.timeoutMs : undefined;
-          replyOk(await this.waitForSettlement(id, timeoutMs));
+          replyOk(await this.waitForSettlement(id, timeoutMs, client.disconnected.signal));
           return;
         }
         case "conversation.abort":
@@ -1848,6 +1854,10 @@ export class FabricDaemonServer {
   close(): Promise<void> {
     if (this.#closedPromise) return this.#closedPromise;
     this.#closing = true;
+    for (const waiters of this.#waiters.values()) {
+      for (const done of waiters) done(new Error("Daemon closed"));
+    }
+    this.#waiters.clear();
     this.#stepIdle({ type: "Shutdown" });
     this.#closedPromise = (async () => {
       if (this.#idleTimer) {
