@@ -373,7 +373,11 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     );
 
     // Classic Pi ExtensionAPI anchor-aware `read` override + custom tool!
+    let activeToolsSeen: string[] = [];
     const chrisReadExt = (pi: any) => {
+      pi.on("before_agent_start", () => {
+        activeToolsSeen = pi.getActiveTools();
+      });
       pi.registerTool({
         name: "read",
         label: "Anchor Read",
@@ -437,6 +441,8 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     await client!.submit({ conversationId: cFabric.id, content: "USE_FABRIC_READ" });
     const wFabric = await client!.wait(cFabric.id, 15_000);
     expect(wFabric.status).toBe("done");
+    // Full code mode exposes only the dispatcher to the model. The callable tool runs below.
+    expect(activeToolsSeen).toEqual(["fabric_exec"]);
     expect(wFabric.text).toContain("1#aa|hello-chris");
 
     // 3. New custom tool `custom_ping` works seamlessly!
