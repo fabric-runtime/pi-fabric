@@ -6,11 +6,24 @@ export function nativeMcpIdentity(
 ): { server: string; tool: string } | undefined {
   const namespace = definition.namespace?.name;
   if (!namespace?.startsWith("mcp__") || !definition.name.startsWith("mcp__")) return undefined;
-  const server = namespace.slice(5);
-  const prefix = `${server}/`;
-  if (!server || !definition.label.startsWith(prefix)) return undefined;
-  const tool = definition.label.slice(prefix.length);
-  return tool ? { server, tool } : undefined;
+  const nsServer = namespace.slice(5);
+  if (!nsServer) return undefined;
+  // Pi sanitizes hyphens to underscores in namespace.name (`mcp__my_server`) while
+  // keeping the raw server name in `namespace.aliases` and `label` (`my-server/tool`).
+  const candidates = [
+    nsServer,
+    ...(definition.namespace?.aliases ?? []).filter(
+      (alias) => alias && alias !== nsServer && alias.replace(/-/g, "_") === nsServer,
+    ),
+  ];
+  for (const server of candidates) {
+    const prefix = `${server}/`;
+    if (definition.label.startsWith(prefix)) {
+      const tool = definition.label.slice(prefix.length);
+      return tool ? { server, tool } : undefined;
+    }
+  }
+  return undefined;
 }
 
 export function isSelectedNativeMcpTool(

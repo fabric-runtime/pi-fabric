@@ -64,16 +64,21 @@ export class PiNativeMcpTools {
     this.#indexes.clear();
     for (const registered of snapshot) {
       const definition = registered.definition;
-      const server = definition.namespace?.name.startsWith("mcp__")
+      const nsServer = definition.namespace?.name.startsWith("mcp__")
         ? definition.namespace.name.slice(5) : undefined;
-      if (!server || !this.owns(server)) continue;
+      if (!nsServer) continue;
+      const identity = nativeMcpIdentity(definition);
+      const server =
+        (identity && this.owns(identity.server) ? identity.server : undefined) ??
+        definition.namespace?.aliases?.find((alias) => alias.replace(/-/g, "_") === nsServer && this.owns(alias)) ??
+        (this.owns(nsServer) ? nsServer : undefined);
+      if (!server) continue;
       let index = this.#indexes.get(server);
       if (!index) {
         index = { tools: [], exact: new Map(), aliases: new Map(), invalid: [] };
         this.#indexes.set(server, index);
       }
-      const identity = nativeMcpIdentity(definition);
-      if (!identity) { index.invalid.push(registered); continue; }
+      if (!identity || identity.server !== server) { index.invalid.push(registered); continue; }
       const entry = { ...identity, registered };
       index.tools.push(entry);
       const exact = index.exact.get(entry.tool) ?? [];

@@ -388,4 +388,32 @@ describe("Pi-native live registration polling", () => {
       "Unknown or ambiguous Pi MCP tool: late-api.late_item",
     );
   });
+
+  it("exposes selected hyphenated servers whose Pi namespace replaces hyphens with underscores", async () => {
+    const f = fixture([], ["my-server"]);
+    const toolDef = defineTool({
+      name: "mcp__my_server__list_items",
+      label: "my-server/list_items",
+      description: "List items from hyphenated server",
+      namespace: { name: "mcp__my_server", aliases: ["my-server"], description: "Hyphenated server" },
+      exposure: "codemode",
+      parameters: inputSchema,
+      outputSchema: Type.Object({ content: Type.Array(Type.Any()), structuredContent: outputSchema }),
+      execute: f.direct,
+    });
+    const registered: RegisteredTool[] = [
+      { definition: toolDef, sourceInfo: createSyntheticSourceInfo("/builtin/mcp.ts", { source: "builtin:mcp" }) },
+    ];
+    f.replace(registered);
+    f.setActive([toolDef.name]);
+    (f.context.extensionContext as unknown as { tools: unknown[] }).tools = [toolDef];
+
+    expect(isSelectedNativeMcpTool(toolDef, ["my-server"])).toBe(true);
+    expect(await f.provider.list({ namespace: "my-server" }, f.context)).toMatchObject([
+      { name: "my-server.list_items", description: "List items from hyphenated server" },
+    ]);
+    await expect(f.registry.invoke("mcp.my-server.list_items", { value: "x" }, f.context)).resolves.toMatchObject({
+      structuredContent: { value: "answer" },
+    });
+  });
 });
