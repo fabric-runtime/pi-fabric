@@ -2158,6 +2158,9 @@ export async function createPiExtensionBridge(
     }
 
     const abortController = new AbortController();
+    const sources = [state.abortController.signal];
+    if (context.abortSignal) sources.push(context.abortSignal);
+    const forwardAbort = () => abortController.abort(sources.find((signal) => signal.aborted)?.reason);
     const baseCtx = makeExtensionContext(state, meta, abortController.signal);
     const toolCtx = extendContext(baseCtx, {
       tools: [],
@@ -2176,6 +2179,13 @@ export async function createPiExtensionBridge(
       },
     }) as unknown as ExtensionToolContext;
     try {
+      for (const signal of sources) {
+        if (signal.aborted) {
+          forwardAbort();
+          break;
+        }
+        signal.addEventListener("abort", forwardAbort, { once: true });
+      }
       const result = await toolDef.execute(
         api.callId,
         args,
@@ -2223,6 +2233,8 @@ export async function createPiExtensionBridge(
         output: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
         isError: true,
       };
+    } finally {
+      for (const signal of sources) signal.removeEventListener("abort", forwardAbort);
     }
   };
 
