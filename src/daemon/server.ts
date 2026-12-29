@@ -1245,7 +1245,7 @@ export class FabricDaemonServer {
         if (timer) clearTimeout(timer);
         signal?.removeEventListener("abort", disconnected);
         waiters.delete(done);
-        if (!waiters.size) this.#waiters.delete(targetId);
+        if (!waiters.size && this.#waiters.get(targetId) === waiters) this.#waiters.delete(targetId);
         if (result instanceof Error) reject(result);
         else resolve(result);
       };
@@ -1854,8 +1854,8 @@ export class FabricDaemonServer {
   close(): Promise<void> {
     if (this.#closedPromise) return this.#closedPromise;
     this.#closing = true;
-    for (const waiters of this.#waiters.values()) {
-      for (const done of waiters) done(new Error("Daemon closed"));
+    for (const waiters of [...this.#waiters.values()]) {
+      for (const done of [...waiters]) done(new Error("Daemon closed"));
     }
     this.#waiters.clear();
     this.#stepIdle({ type: "Shutdown" });

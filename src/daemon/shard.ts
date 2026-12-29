@@ -293,6 +293,7 @@ export class DaemonShard {
   /** Settlement work still pending for each conversation, one entry per submission. */
   readonly #activeRuns = new Map<string, Set<Promise<void>>>();
   readonly #terminalStatus = new Map<string, DaemonConversationStatus>();
+  readonly #lastPublished = new Map<string, DaemonConversationSummary>();
   readonly #meshStores = new Map<string, MeshStore>();
   readonly #workspaceCache: DaemonWorkspaceCache;
   #closed = false;
@@ -1068,8 +1069,13 @@ export class DaemonShard {
       createdAt: now,
       updatedAt: now,
     };
-    this.#bridge.onConversationUpdated(summary);
+    this.#publishSummary(summary);
     return summary;
+  }
+
+  #publishSummary(summary: DaemonConversationSummary): void {
+    this.#lastPublished.set(summary.id, summary);
+    this.#bridge.onConversationUpdated(summary);
   }
 
   async getConversationSummary(externalId: string): Promise<DaemonConversationSummary> {
@@ -1182,13 +1188,16 @@ export class DaemonShard {
         this.#activeRuns.delete(externalId);
         this.#terminalStatus.set(externalId, terminalStatus);
       }
-      this.#bridge.onConversationUpdated({ ...summary, status: runs.size ? summary.status : terminalStatus, ...changes });
+      this.#publishSummary({ ...summary, status: runs.size ? summary.status : terminalStatus, ...changes });
     };
     // Publish the active state before acknowledging submit, even for fast answers.
     const started = Promise.resolve()
       .then(() => this.getConversationSummary(externalId))
-      .then((summary) => this.#bridge.onConversationUpdated(summary))
-      .catch(() => undefined);
+      .then((summary) => this.#publishSummary(summary))
+      .catch(() => {
+        const cached = this.#lastPublished.get(externalId);
+        if (cached) this.#publishSummary({ ...cached, status: "running", updatedAt: Date.now() });
+      });
 
     const settlement: Promise<void> = started
       .then(() => submission.wait(BACKGROUND_CONTEXT))
@@ -1250,7 +1259,9 @@ export class DaemonShard {
       .catch(async (caught) => {
         const error = caught instanceof Error ? caught.message : String(caught);
         // A closing shard leaves the run resumable, so its stored status stays active.
-        const summary = this.#closed ? undefined : await this.getConversationSummary(externalId).catch(() => undefined);
+        const summary = this.#closed
+          ? undefined
+          : (await this.getConversationSummary(externalId).catch(() => undefined)) ?? this.#lastPublished.get(externalId);
         if (summary && !this.#closed) publish(summary, "failed", { lastError: error });
         else {
           runs.delete(settlement);
@@ -1278,7 +1289,7 @@ export class DaemonShard {
       await this.#piBridge.notifyRunAborted(conversation.id, meta, BACKGROUND_CONTEXT).catch(() => undefined);
     }
     const summary = await this.getConversationSummary(externalId);
-    this.#bridge.onConversationUpdated({
+    this.#publishSummary({
       ...summary,
       status: this.#activeRuns.has(externalId) ? summary.status : "stopped",
     });
@@ -1383,7 +1394,7 @@ export class DaemonShard {
     }
 
     const summary = await this.getConversationSummary(params.conversationId);
-    this.#bridge.onConversationUpdated(summary);
+    this.#publishSummary(summary);
     return summary;
   }
 
@@ -1466,7 +1477,7 @@ export class DaemonShard {
       await this.#piBridge.emitSessionTree(conversation.id, meta, entryId, BACKGROUND_CONTEXT);
     }
     const summary = await this.getConversationSummary(forkedExternalId);
-    this.#bridge.onConversationUpdated(summary);
+    this.#publishSummary(summary);
     return summary;
   }
 
