@@ -138,18 +138,24 @@ try {
       api.setActiveTools(["read", "fixture_echo", "fixture_late", "codemode", "tool_search", "mcp__fixture__echo", ...(!fullCodeMode && schemaMode !== "enforce" ? ["fabric_exec"] : [])]);
       await session.prompt("Verify explicit replacement without fabric_exec is repaired.");
       if (fullCodeMode) {
-        nextCode = 'const a = await extensions.fixture_echo({value:"rewrite"}); const b = await extensions.fixture_deferred({value:"deferred"}); const c = await extensions.mcp__fixture__echo({value:"native"}); const d = await extensions.tool_search({query:"fixture_deferred"}); const e = await extensions.codemode({code:"return 42;"}); return {a,b,c,d,e};';
+        nextCode = 'const a = await extensions.fixture_echo({value:"rewrite"}); const b = await extensions.fixture_deferred({value:"deferred"}); const c = await extensions.mcp__fixture__echo({value:"native"}); return {a,b,c};';
         await session.prompt("Exercise captured tools through fabric_exec.");
         const result = session.messages.findLast((m) => m.role === "toolResult" && m.toolName === "fabric_exec");
         assert.equal(result?.isError, false, JSON.stringify(result));
         assert.match(JSON.stringify(result.content), /redacted/);
         assert.match(JSON.stringify(result.content), /mcp:native/);
         assert.equal(calls, 2);
-        assert.ok(api.getActiveTools().includes("fixture_deferred"), "native tool_search activated the deferred tool");
         assert.equal(typeof toolContext.executeTool, "function");
         assert.ok(toolContext.tools.some((t) => t.name === "fixture_echo"));
         assert.ok(events.some((e) => e.toolName === "fixture_echo" && e.parentToolCallId?.startsWith("outer-")));
         assert.ok(result.nestedCalls?.calls?.length >= 3, JSON.stringify(result.nestedCalls));
+        // Model-only tools (tool_search, codemode) must stay out of callable extensions.
+        nextCode = 'const blocked = []; for (const name of ["tool_search", "codemode"]) { try { await extensions[name]({}); blocked.push(name + ":ok"); } catch { blocked.push(name + ":blocked"); } } return blocked;';
+        await session.prompt("Exclude model-only built-ins from callable extensions.");
+        const modelOnlyResult = session.messages.findLast((m) => m.role === "toolResult" && m.toolName === "fabric_exec");
+        assert.equal(modelOnlyResult?.isError, false, JSON.stringify(modelOnlyResult));
+        assert.match(JSON.stringify(modelOnlyResult.content), /tool_search:blocked/);
+        assert.match(JSON.stringify(modelOnlyResult.content), /codemode:blocked/);
         nextCode = 'return await extensions.fixture_prepare({value:"once"});';
         await session.prompt("Prepare captured arguments once, before approval and execution.");
         assert.equal(preparations, 1);
