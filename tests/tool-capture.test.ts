@@ -160,9 +160,12 @@ describe("registered extension tool capture", () => {
     runner.getAllRegisteredTools();
 
     const capturedProvider = new CapturedToolsProvider(catalog);
-    const piProvider = new PiToolsProvider(process.cwd(), undefined, catalog, capturedProvider);
+    const piProvider = new PiToolsProvider(process.cwd(), catalog, capturedProvider);
     const ctx = {
       cwd: process.cwd(),
+      signal: undefined,
+      parentToolCallId: "parent",
+      nestedToolCallId: "nested",
       extensionContext: {} as any,
       update: () => {},
       approve: async () => {},

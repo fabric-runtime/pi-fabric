@@ -1487,23 +1487,20 @@ it("resets the conversation abort controller after ctx.abort() so later bridged 
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const root = makeTempDir("bridge-abort-reset-");
   const signals: AbortSignal[] = [];
-  let triggerAbort: (() => void) | undefined;
   const bridge = await createPiExtensionBridge({
     agentDir: root, defaultCwd: root, models: createModels(), builtInTools: new Map(), discoverFromSettings: false,
     piExtensionFactories: [{ factory(pi) {
-      pi.on("session_start", (_event, ctx) => { triggerAbort = () => ctx.abort(); });
       pi.registerTool({
         name: "probe", label: "Probe", description: "Probe", parameters: Type.Object({}),
-        async execute(_id, _args, signal) {
+        async execute(_id, _args, signal, _onUpdate, ctx) {
           signals.push(signal!);
-          if (signals.length === 1) triggerAbort?.();
+          if (signals.length === 1) ctx.abort();
           return { content: [], details: {} };
         },
       });
     } }],
   });
   try {
-    await bridge.ensureConversationSessionStarted(1, { externalId: "c1", kind: "session", cwd: root } as any, BACKGROUND_CONTEXT);
     const tool = bridge.bridgeExtension.tools![0]!;
     const call = { conversationId: 1, callId: "probe", snapshot: async () => undefined, commit: async () => {} };
     await tool.execute({}, call as unknown as Parameters<typeof tool.execute>[1], BACKGROUND_CONTEXT);
