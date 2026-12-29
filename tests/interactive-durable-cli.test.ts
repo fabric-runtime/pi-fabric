@@ -18,7 +18,7 @@ import {
   type ResourceLoader,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { createDurableInteractiveRuntime } from "../src/cli/compat-pi.js";
+import { createDurableInteractiveRuntime, extractInteractiveArgs } from "../src/cli/compat-pi.js";
 import { openInteractiveDurableStorage } from "../src/durable/interactive-storage.js";
 import { createDurableInteractiveSession } from "../src/durable/session.js";
 
@@ -437,6 +437,30 @@ describe("interactive pi-durable wrapper", () => {
     expect(reopened.persistent).toBe(true);
     expect(reopened.warning).toBeUndefined();
     await reopened.close();
+  });
+
+  it("passes extension flags to the durable interactive Pi runtime", async () => {
+    const cwd = makeTempDir("pf-interactive-flags-");
+    const agentDir = path.join(cwd, "agent");
+    const extension = path.join(cwd, "flags.mjs");
+    fs.writeFileSync(extension, `export default function (pi) {
+      pi.registerFlag("no-sandbox", { type: "boolean", default: false });
+      pi.registerFlag("fixture-label", { type: "string" });
+    }`);
+    const { piArgv } = extractInteractiveArgs([
+      "--isolated", "--no-sandbox", "--fixture-label", "two words", "--no-mcp", "--no-extensions",
+    ]);
+    const { runtime } = await createDurableInteractiveRuntime({
+      cwd,
+      agentDir,
+      sessionManager: SessionManager.create(cwd, path.join(agentDir, "sessions")),
+      parsed: parseArgs(piArgv),
+      additionalExtensionPaths: [extension],
+    });
+    cleanup.push(() => runtime.dispose());
+    const flags = runtime.services.resourceLoader.getExtensions().runtime.flagValues;
+    expect(flags.get("no-sandbox")).toBe(true);
+    expect(flags.get("fixture-label")).toBe("two words");
   });
 
   it("evaluates pi-fabric extension injection per cwd and resolves project trust on cross-project /resume", async () => {

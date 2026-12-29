@@ -117,11 +117,20 @@ export async function runFabricCli(argv: string[]): Promise<number> {
   const nonInteractiveStdio = !process.stdin.isTTY || !process.stdout.isTTY;
 
   if (explicitHeadless || nonInteractiveStdio) {
-    const { parseFabricCliArgs, formatCliUsage } = await import("./args.js");
+    const { parseFabricCliArgs, formatCliUsage, UnknownCliOptionError } = await import("./args.js");
     let parsed;
     try {
       parsed = parseFabricCliArgs(argv);
     } catch (error) {
+      // Only Pi knows which flags its extensions register. Preserve the original
+      // argv, but never switch away from a requested daemon policy or endpoint.
+      if (error instanceof UnknownCliOptionError && !hasFlag(argv, [
+        "--read-only", "--writable-root", "--approval-mode", "--max-turns", "--no-full-code",
+        "--state-dir", "--runtime-dir", "--socket",
+      ])) {
+        const { runCompatPiCli } = await import("./compat-pi.js");
+        return runCompatPiCli(argv);
+      }
       process.stderr.write(`pi-fabric: ${error instanceof Error ? error.message : String(error)}\n`);
       return 2;
     }

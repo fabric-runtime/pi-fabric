@@ -50,6 +50,8 @@ const VALID_THINKING = new Set<FabricThinking>([
 
 const SUBCOMMANDS = new Set(["mesh", "decisions", "daemon", "attach"]);
 
+export class UnknownCliOptionError extends Error {}
+
 export function parseFabricCliArgs(argv: string[]): ParsedFabricCliArgs {
   const result: ParsedFabricCliArgs = {
     subcommandArgv: [],
@@ -228,7 +230,7 @@ export function parseFabricCliArgs(argv: string[]): ParsedFabricCliArgs {
         break;
       default:
         if (arg.startsWith("-")) {
-          throw new Error(`Unknown option: ${arg}`);
+          throw new UnknownCliOptionError(`Unknown option: ${arg}`);
         }
         pushPositional(result, arg);
         break;
@@ -312,6 +314,7 @@ export function formatCliUsage(): string {
     "  /fabric, /hide-models, /resume, themes, etc.). Windows share one warm",
     "  host daemon for ~100ms startup and low multi-window memory.",
     "  All standard Pi flags (-c, -r, -m, --thinking, --offline, etc.) apply.",
+    "  Headless options unknown to Fabric use native Pi instead of the daemon.",
     "  --isolated                           Run interactive Pi in-process instead of the shared UI host",
     "  --attach-ui <window-id>              Reattach to a detached interactive window",
     "  --thin-tui                           Use the lightweight zero-SDK daemon socket TUI instead",
