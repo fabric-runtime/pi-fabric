@@ -1317,10 +1317,12 @@ export class DaemonShard {
       };
       if (toolChange.tools !== undefined) {
         const nextAgent = await conversation.agent(BACKGROUND_CONTEXT);
+        const fabricExecTool = [...nextAgent.tools, ...nextAgent.callable].find((t) => t.name === "fabric_exec");
         this.#piBridge.setConversationTools(conversation.id, {
           callableTools: nextAgent.callable.map((t) => t.name),
           modelTools: nextAgent.tools.map((t) => t.name),
           fullCodeMode: nextFullCode,
+          ...(fabricExecTool ? { fabricExecTool } : {}),
         });
       }
       if (modelRef !== undefined) {

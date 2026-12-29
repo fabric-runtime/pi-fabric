@@ -102,9 +102,13 @@ describe("daemon bridge hook state and prompt composition", () => {
 
   it("does not report model-only fabric_exec as program-callable after configure narrows tools", async () => {
     let seen: FabricToolPlacementResultV1 | undefined;
+    let seenDefault: FabricToolPlacementResultV1 | undefined;
     const h = await harness((pi) => {
       pi.on("thinking_level_select", () => {
         seen = place(pi, ["read", "fabric_exec"]);
+        pi.events.emit(FABRIC_TOOL_PLACEMENT_EVENT, {
+          reply: (r: FabricToolPlacementResultV1) => { seenDefault = r; },
+        });
       });
     }, []);
     try {
@@ -112,6 +116,28 @@ describe("daemon bridge hook state and prompt composition", () => {
       await h.client.configure({ conversationId: conv.id, tools: ["read"], thinking: "low" });
       expect(seen?.tools.fabric_exec).toBe("model");
       expect(seen?.programCallable ?? []).not.toContain("fabric_exec");
+      expect(seenDefault?.tools.read).toBe("program");
+      expect(seenDefault?.tools.write).toBe("unavailable");
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  it("carries fabric_exec parameters into cached state when configure enables full-code mode", async () => {
+    let params: unknown;
+    const h = await harness((pi) => {
+      pi.on("thinking_level_select", () => {
+        params = (pi.getAllTools().find((t) => t.name === "fabric_exec") as { parameters?: unknown } | undefined)?.parameters;
+      });
+    }, []);
+    try {
+      const conv = await h.client.createConversation({ kind: "session", cwd: h.workDir, fullCodeMode: false });
+      // Prime the cached bridge state in orchestration mode.
+      await h.client.configure({ conversationId: conv.id, thinking: "low" });
+      expect(params).toBeUndefined();
+      // Switching to full-code mode must populate fabric_exec.parameters before hooks run.
+      await h.client.configure({ conversationId: conv.id, fullCodeMode: true, thinking: "medium" });
+      expect((params as { properties?: Record<string, unknown> } | undefined)?.properties ?? {}).toHaveProperty("code");
     } finally {
       await h.close();
     }

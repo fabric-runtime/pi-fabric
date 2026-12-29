@@ -248,6 +248,7 @@ export interface ConversationToolPolicy {
   readonly modelTools: readonly string[];
   readonly callableTools: readonly string[];
   readonly fullCodeMode: boolean;
+  readonly fabricExecTool?: ToolAgentTool;
 }
 
 export interface PiExtensionBridge {
@@ -1698,7 +1699,9 @@ export async function createPiExtensionBridge(
       const callable = policy ? policy.callableTools : active;
       const activeSet = new Set<string>(active);
       const callableSet = new Set<string>(callable);
-      const registered = [...new Set<string>([...active, ...callable])];
+      const registered = [
+        ...new Set<string>([...options.builtInTools.keys(), ...discoveredTools.keys(), ...active, ...callable]),
+      ];
       const mode: FabricToolPlacementMode =
         policy?.fullCodeMode === false ? "orchestration" : "full-code";
       const exclusive = mode !== "orchestration" && activeSet.has("fabric_exec");
@@ -3155,6 +3158,7 @@ export async function createPiExtensionBridge(
       const state = convStates.get(conversationId);
       if (state) {
         state.toolPolicy = copy;
+        if (policy.fabricExecTool) state.fabricExecTool = policy.fabricExecTool;
       }
     },
     emitUserBash: async (conversationId, meta, command, cwd, context) => {
