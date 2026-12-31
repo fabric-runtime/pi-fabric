@@ -1207,6 +1207,7 @@ interface FabricMemoryApi {
     scope?: string;
     branches?: FabricMemoryBranches;
     sessions?: FabricMemorySessionInfo[];
+    coverage?: FabricMemoryCoverage;
     error?: FabricMemoryError;
   }>;
 }
