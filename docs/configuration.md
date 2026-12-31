@@ -38,6 +38,17 @@ Monty is always sandboxed, including under schema enforce, and does not require 
 
 `executor.codemodeProfile` is `"additive"` by default: existing Fabric APIs stay unchanged, while `nativeTools` and nonconflicting `tools.<name>` methods provide native Pi tool results. Set `"native"` for unmodified Pi JavaScript examples: `tools` and the discovery globals use native semantics, while `fabric.tools` retains Fabric discovery. Both profiles preserve `pi.*`, `mcp.*`, `extensions.*`, approvals and sPTC safety. The setting is TypeScript-kernel-only; Python ignores it. See [native codemode compatibility](codemode-parity.md) for collisions, result contracts, images and state interoperability. The UI setting is **Executor → Codemode API (TS)**.
 
+### TypeScript checking & optional `ftl-ts` engine
+
+`executor.typeCheck` selects `"full"` (default) or `"fast"` (Node 24+ `module.stripTypeScriptTypes` + lexical global guard, falling back to full checking on syntax/global errors).
+
+`executor.typeCheckEngine` selects the full-checker backend:
+- `"auto"` (default): uses an installed `ftl-ts` binary when found on `PATH`, `$FTLC_INSTALL/bin`, or `~/.ftlc/bin` (avoiding loading the ~70 MB JS `typescript` package into worker V8 heaps), and transparently falls back to canonical `tsc` if `ftl-ts` is absent, returns a non-guest diagnostic, crashes, or times out (with a per-binary circuit breaker).
+- `"tsc"`: always uses the bundled JS `typescript` compiler and never probes or spawns an external binary (recommended for locked-down environments that disallow external compilers).
+- `"ftl-ts"`: prefers `ftl-ts` (from `executor.ftlTs.binary` or auto-discovery) with the same fail-safe fallback to `tsc`.
+
+`executor.ftlTs.binary` (default `""`) names an explicit executable or path (no shell arguments). `PI_FABRIC_TYPE_CHECK_ENGINE` (`auto` | `tsc` | `ftl-ts`) and `PI_FABRIC_FTL_TS_BINARY` override these settings per process. For repository development builds, `PI_FABRIC_TSC=auto|ftl-ts|tsc` (or `bun run typecheck:fast` / `bun run build:fast`) opts into `ftl-ts`, while `prepack` always stays pinned to canonical `tsc`.
+
 ### Executor timeouts and ceilings
 
 `executor.maxCpuSliceMs` bounds uninterrupted QuickJS guest execution between host yields. The ordinary default is `0` (disabled, preserving previous behavior); positive values are milliseconds. Configuration normalizes finite values to integers in `0..Number.MAX_SAFE_INTEGER`. A tight loop is interrupted with a CPU-limit error, keeping guest execution from blocking the host indefinitely; awaiting host work resets the slice. This is separate from whole-program deadlines and does not interrupt synchronous host-provider code. Managed hosts default to `1000` and can set a positive safe integer with the trusted factory option `managedHost.executor.maxCpuSliceMs`; ambient configuration cannot override it.

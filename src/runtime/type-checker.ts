@@ -1,8 +1,29 @@
 import * as nodeModule from "node:module";
+import { createRequire } from "node:module";
 import path from "node:path";
-import ts from "typescript";
-import { collectGuestPayloadKeys, mayReferencePayloads } from "./guest-payload-refs.js";
-import { wrapFabricGuestCode } from "./transpile.js";
+import type ts from "typescript";
+import type { FabricExecutorTypeCheckEngine } from "../config.js";
+import {
+  isFtlTsCircuitOpen,
+  resolveFtlTsBinary,
+  tryFtlTsTypeCheckFabricCode,
+} from "./ftl-ts-checker.js";
+import { collectGuestPayloadKeysFromCode, mayReferencePayloads } from "./guest-payload-refs.js";
+import { wrapFabricGuestCode } from "./wrap-guest-code.js";
+
+// Lazy third-party CJS load: when `ftl-ts` or Node's built-in `stripTypeScriptTypes`
+// handles guest preparation, the ~70 MB `typescript` package is never loaded into V8.
+const localRequire = createRequire(import.meta.url);
+let cachedTs: typeof ts | undefined;
+const loadTypeScript = (): typeof ts => {
+  if (!cachedTs) {
+    cachedTs = localRequire("typescript") as typeof ts;
+  }
+  return cachedTs;
+};
+
+/** Test/diagnostic helper: reports whether this process has loaded `typescript` via type-checker. */
+export const isTypeScriptCompilerLoaded = (): boolean => cachedTs !== undefined;
 
 type StripTypesFn = (code: string, options?: { mode?: "strip" | "transform" }) => string;
 const stripTypeScriptTypesFn: StripTypesFn | undefined =
@@ -24,8 +45,26 @@ const KNOWN_STANDARD_GLOBALS: ReadonlySet<string> = new Set([
   "true", "false", "NaN", "Infinity", "globalThis", "structuredClone",
 ]);
 
-// The Worker-safe half (no node:path) lives in transpile.ts; re-exported for existing importers.
-export { transpileFabricCodeWithSourceMap, wrapFabricGuestCode, type FabricTranspileResult } from "./transpile.js";
+// Re-export the zero-dep wrapper and a lazy transpile helper for existing importers.
+export { wrapFabricGuestCode };
+export type { FabricTranspileResult } from "./transpile.js";
+
+export const transpileFabricCodeWithSourceMap = (
+  code: string,
+): { code: string; sourceMap?: string } => {
+  const tsMod = loadTypeScript();
+  const result = tsMod.transpileModule(wrapFabricGuestCode(code), {
+    compilerOptions: {
+      target: tsMod.ScriptTarget.ES2022,
+      module: tsMod.ModuleKind.ESNext,
+      sourceMap: true,
+    },
+  });
+  return {
+    code: result.outputText,
+    ...(result.sourceMapText ? { sourceMap: result.sourceMapText } : {}),
+  };
+};
 
 export interface FabricTypeError {
   line: number;
@@ -40,24 +79,10 @@ export interface FabricTypeCheckResult {
   payloadKeys?: readonly string[];
 }
 
-const compilerOptions: ts.CompilerOptions = {
-  target: ts.ScriptTarget.ES2022,
-  module: ts.ModuleKind.ESNext,
-  moduleResolution: ts.ModuleResolutionKind.NodeNext,
-  strict: false,
-  noImplicitAny: false,
-  strictNullChecks: false,
-  strictFunctionTypes: false,
-  strictBindCallApply: false,
-  alwaysStrict: false,
-  strictPropertyInitialization: false,
-  noImplicitThis: false,
-  useUnknownInCatchVariables: false,
-  noEmit: false,
-  sourceMap: true,
-  skipLibCheck: true,
-  lib: ["lib.es2022.d.ts"],
-};
+export interface FabricTypeCheckOptions {
+  engine?: FabricExecutorTypeCheckEngine;
+  ftlTsBinary?: string;
+}
 
 const TYPE_CORRECTNESS_CODES = new Set<number>([
   2339, 2551,
@@ -71,23 +96,54 @@ let nextCheckerId = 0;
 export const normalizeTypeScriptPath = (fileName: string): string =>
   fileName.replaceAll("\\", "/");
 
+let cachedCompilerOptions: ts.CompilerOptions | undefined;
+let cachedLibDirectory: string | undefined;
+const sharedLibFiles = new Map<string, ts.SourceFile>();
+
+const getCompilerOptions = (tsMod: typeof ts): ts.CompilerOptions => {
+  if (!cachedCompilerOptions) {
+    cachedCompilerOptions = {
+      target: tsMod.ScriptTarget.ES2022,
+      module: tsMod.ModuleKind.ESNext,
+      moduleResolution: tsMod.ModuleResolutionKind.NodeNext,
+      strict: false,
+      noImplicitAny: false,
+      strictNullChecks: false,
+      strictFunctionTypes: false,
+      strictBindCallApply: false,
+      alwaysStrict: false,
+      strictPropertyInitialization: false,
+      noImplicitThis: false,
+      useUnknownInCatchVariables: false,
+      noEmit: false,
+      sourceMap: true,
+      skipLibCheck: true,
+      lib: ["lib.es2022.d.ts"],
+    };
+  }
+  return cachedCompilerOptions;
+};
+
 // TypeScript's own lib declarations are identical for every checker (the
 // compiler options above are fixed), and parsed they are several megabytes.
 // TypeScript's DocumentRegistry shares bound source files across programs the
 // same way. Other files a guest program reaches stay per checker, so evicting
 // a checker still releases them.
-const libDirectory = `${normalizeTypeScriptPath(
-  path.dirname(ts.getDefaultLibFilePath(compilerOptions)),
-)}/`;
-const sharedLibFiles = new Map<string, ts.SourceFile>();
-const isLibFile = (fileName: string): boolean =>
-  normalizeTypeScriptPath(fileName).startsWith(libDirectory);
-
+const isLibFile = (tsMod: typeof ts, fileName: string): boolean => {
+  if (cachedLibDirectory === undefined) {
+    cachedLibDirectory = `${normalizeTypeScriptPath(
+      path.dirname(tsMod.getDefaultLibFilePath(getCompilerOptions(tsMod))),
+    )}/`;
+  }
+  return normalizeTypeScriptPath(fileName).startsWith(cachedLibDirectory);
+};
 
 class FabricTypeChecker {
+  readonly #ts: typeof ts;
+  readonly #options: ts.CompilerOptions;
   readonly #guestFile: string;
   readonly #declarationFile: string;
-  readonly #baseHost = ts.createCompilerHost(compilerOptions, true);
+  readonly #baseHost: ts.CompilerHost;
   readonly #stableFiles = new Map<string, ts.SourceFile>();
   readonly #declarationSource: ts.SourceFile;
   readonly #host: ts.CompilerHost;
@@ -96,21 +152,26 @@ class FabricTypeChecker {
   #program: ts.Program | undefined;
 
   constructor(readonly declarations: string) {
+    const tsMod = loadTypeScript();
+    const options = getCompilerOptions(tsMod);
+    this.#ts = tsMod;
+    this.#options = options;
+    this.#baseHost = tsMod.createCompilerHost(options, true);
     const id = ++nextCheckerId;
     this.#guestFile = normalizeTypeScriptPath(path.resolve(`/__pi_fabric_guest_${id}.ts`));
     this.#declarationFile = normalizeTypeScriptPath(
       path.resolve(`/__pi_fabric_globals_${id}.d.ts`),
     );
-    this.#sourceFile = ts.createSourceFile(
+    this.#sourceFile = tsMod.createSourceFile(
       this.#guestFile,
       "",
-      ts.ScriptTarget.ES2022,
+      tsMod.ScriptTarget.ES2022,
       true,
     );
-    this.#declarationSource = ts.createSourceFile(
+    this.#declarationSource = tsMod.createSourceFile(
       this.#declarationFile,
       declarations,
-      ts.ScriptTarget.ES2022,
+      tsMod.ScriptTarget.ES2022,
       true,
     );
     const isGuestFile = (fileName: string): boolean =>
@@ -133,7 +194,7 @@ class FabricTypeChecker {
       getSourceFile: (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
         if (isGuestFile(fileName)) return this.#sourceFile;
         if (isDeclarationFile(fileName)) return this.#declarationSource;
-        const files = isLibFile(fileName) ? sharedLibFiles : this.#stableFiles;
+        const files = isLibFile(this.#ts, fileName) ? sharedLibFiles : this.#stableFiles;
         const cached = files.get(fileName);
         if (cached) return cached;
         const source = this.#baseHost.getSourceFile(
@@ -149,16 +210,17 @@ class FabricTypeChecker {
   }
 
   check(code: string, includeTypeCorrectness = false): FabricTypeCheckResult {
+    const tsMod = this.#ts;
     this.#sourceText = wrapFabricGuestCode(code);
-    this.#sourceFile = ts.createSourceFile(
+    this.#sourceFile = tsMod.createSourceFile(
       this.#guestFile,
       this.#sourceText,
-      ts.ScriptTarget.ES2022,
+      tsMod.ScriptTarget.ES2022,
       true,
     );
-    const program = ts.createProgram({
+    const program = tsMod.createProgram({
       rootNames: [this.#declarationFile, this.#guestFile],
-      options: compilerOptions,
+      options: this.#options,
       host: this.#host,
       ...(this.#program ? { oldProgram: this.#program } : {}),
     });
@@ -170,7 +232,7 @@ class FabricTypeChecker {
         .filter((diagnostic) => includeTypeCorrectness || !TYPE_CORRECTNESS_CODES.has(diagnostic.code)),
     ];
     const errors = diagnostics.map((diagnostic) => {
-      const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n");
+      const message = tsMod.flattenDiagnosticMessageText(diagnostic.messageText, "\n");
       if (!diagnostic.file || diagnostic.start === undefined) {
         return { line: 0, column: 0, message };
       }
@@ -193,7 +255,7 @@ class FabricTypeChecker {
       errors,
       ...(javascript ? { javascript } : {}),
       ...(sourceMap ? { sourceMap } : {}),
-      payloadKeys: mayReferencePayloads(code) ? collectGuestPayloadKeys(this.#sourceFile) : [],
+      payloadKeys: mayReferencePayloads(code) ? collectGuestPayloadKeysFromCode(code) : [],
     };
   }
 }
@@ -218,15 +280,46 @@ const checkerFor = (declarations: string): FabricTypeChecker => {
   return checker;
 };
 
+const envEngineOverride = (): FabricExecutorTypeCheckEngine | undefined => {
+  const raw = process.env.PI_FABRIC_TYPE_CHECK_ENGINE?.trim();
+  if (raw === "tsc" || raw === "auto" || raw === "ftl-ts") return raw;
+  return undefined;
+};
+
+const activeFtlTsBinary = (options?: FabricTypeCheckOptions): string | undefined => {
+  const engine = envEngineOverride() ?? options?.engine ?? "tsc";
+  if (engine === "tsc") return undefined;
+  const binary = resolveFtlTsBinary({
+    ...(options?.ftlTsBinary ? { binary: options.ftlTsBinary } : {}),
+  });
+  if (!binary || isFtlTsCircuitOpen(binary)) return undefined;
+  return binary;
+};
 
 export const typeCheckFabricCode = (
   code: string,
   declarations: string,
   includeTypeCorrectness = false,
-): FabricTypeCheckResult => checkerFor(declarations).check(code, includeTypeCorrectness);
+  options?: FabricTypeCheckOptions,
+): FabricTypeCheckResult => {
+  const ftlBinary = activeFtlTsBinary(options);
+  if (ftlBinary) {
+    const outcome = tryFtlTsTypeCheckFabricCode(code, declarations, includeTypeCorrectness, {
+      binary: ftlBinary,
+    });
+    if (outcome.ok) return outcome.result;
+  }
+  return checkerFor(declarations).check(code, includeTypeCorrectness);
+};
 
 /** Pre-warm the cached TypeScript program for `declarations` while tool arguments stream. */
-export const prewarmTypeChecker = (declarations: string): void => {
+export const prewarmTypeChecker = (
+  declarations: string,
+  options?: FabricTypeCheckOptions,
+): void => {
+  // When ftl-ts handles checks out-of-process, avoid loading the ~70 MB JS
+  // typescript compiler into V8 just to pre-warm an unused program.
+  if (activeFtlTsBinary(options)) return;
   const existing = checkerCache.get(declarations);
   if (existing) return;
   try {
@@ -319,9 +412,10 @@ const stripStringsAndComments = (source: string): string => {
 /**
  * Fast TypeScript preparation using Node 22.13+'s built-in C++ SWC
  * `module.stripTypeScriptTypes` + a lightweight lexical root guard.
- * Falls back cleanly to full `typeCheckFabricCode` on any syntax error,
- * unsupported TS construct (enums/namespaces/parameter properties), or
- * suspect/unavailable global reference so diagnostics stay 100% faithful.
+ * Falls back cleanly to full `typeCheckFabricCode` (preferring `ftl-ts` when
+ * configured/available, else `tsc`) on any syntax error, unsupported TS
+ * construct (enums/namespaces/parameter properties), or suspect/unavailable
+ * global reference so diagnostics stay 100% faithful.
  */
 export const fastTypeCheckFabricCode = (
   code: string,
@@ -330,17 +424,23 @@ export const fastTypeCheckFabricCode = (
     unavailableGlobals?: readonly string[];
     providerGlobals?: readonly string[];
     includeTypeCorrectness?: boolean;
+    engine?: FabricExecutorTypeCheckEngine;
+    ftlTsBinary?: string;
   } = {},
 ): FabricTypeCheckResult => {
+  const checkOptions: FabricTypeCheckOptions = {
+    ...(options.engine ? { engine: options.engine } : {}),
+    ...(options.ftlTsBinary ? { ftlTsBinary: options.ftlTsBinary } : {}),
+  };
   if (!stripTypeScriptTypesFn || options.includeTypeCorrectness === true) {
-    return typeCheckFabricCode(code, declarations, options.includeTypeCorrectness ?? false);
+    return typeCheckFabricCode(code, declarations, options.includeTypeCorrectness ?? false, checkOptions);
   }
   const wrapped = wrapFabricGuestCode(code);
   let javascript: string;
   try {
     javascript = stripTypeScriptTypesFn(wrapped, { mode: "strip" });
   } catch {
-    return typeCheckFabricCode(code, declarations, false);
+    return typeCheckFabricCode(code, declarations, false, checkOptions);
   }
   const unavailable = new Set(options.unavailableGlobals ?? []);
   const allowedGlobals = new Set(KNOWN_STANDARD_GLOBALS);
@@ -370,35 +470,33 @@ export const fastTypeCheckFabricCode = (
     else addBindingList(m[1] ?? m[2] ?? "");
   }
 
-  // 1. Any forbidden host global (process, require, Buffer, fetch, ...) falls back to tsc.
+  // 1. Any forbidden host global (process, require, Buffer, fetch, ...) falls back to full check.
   const identRe = /(?:^|[^\w$.])([a-zA-Z_$][\w$]*)\b/g;
   while ((m = identRe.exec(scrubbed)) !== null) {
     const id = m[1]!;
     if (FORBIDDEN_HOST_GLOBALS.has(id) && !locals.has(id)) {
-      return typeCheckFabricCode(code, declarations, false);
+      return typeCheckFabricCode(code, declarations, false, checkOptions);
     }
   }
 
-  // 2. Dotted roots (`foo.bar` or `foo.bar(...)`): unknown or unavailable root falls back to tsc.
+  // 2. Dotted roots (`foo.bar` or `foo.bar(...)`): unknown or unavailable root falls back to full check.
   const dottedRootRe = /(?:^|[^\w$.])([a-zA-Z_$][\w$]*)\s*\.\s*[a-zA-Z_$]/g;
   while ((m = dottedRootRe.exec(scrubbed)) !== null) {
     const root = m[1]!;
     if (!JS_KEYWORDS.has(root) && !allowedGlobals.has(root) && !locals.has(root)) {
-      return typeCheckFabricCode(code, declarations, false);
+      return typeCheckFabricCode(code, declarations, false, checkOptions);
     }
   }
 
-  // 3. Bare function calls (`foo(...)`): unknown or unavailable callable falls back to tsc.
+  // 3. Bare function calls (`foo(...)`): unknown or unavailable callable falls back to full check.
   const bareCallRe = /(?:^|[^\w$.])([a-zA-Z_$][\w$]*)\s*\(/g;
   while ((m = bareCallRe.exec(scrubbed)) !== null) {
     const callee = m[1]!;
     if (!JS_KEYWORDS.has(callee) && !allowedGlobals.has(callee) && !locals.has(callee)) {
-      return typeCheckFabricCode(code, declarations, false);
+      return typeCheckFabricCode(code, declarations, false, checkOptions);
     }
   }
 
-  const payloadKeys = mayReferencePayloads(code)
-    ? collectGuestPayloadKeys(ts.createSourceFile("fabric-exec.ts", wrapped, ts.ScriptTarget.ES2022, false, ts.ScriptKind.TS))
-    : [];
+  const payloadKeys = mayReferencePayloads(code) ? collectGuestPayloadKeysFromCode(code) : [];
   return { errors: [], javascript, payloadKeys };
 };

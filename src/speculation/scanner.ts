@@ -1,6 +1,16 @@
-import ts from "typescript";
+import { TreeFragment, type SyntaxNode } from "@lezer/common";
 import { stableJsonHash } from "../core/stable-hash.js";
 import { speculativeNativeRef } from "../core/native-tool-names.js";
+import {
+  collectBindingNames,
+  evalStaticLezerExpr,
+  extractCallArgNodes,
+  extractMemberChain,
+  hasSyntaxError,
+  parseVariableDeclaration,
+  significantChildren,
+  tsLezerParser,
+} from "../runtime/lezer-ts-eval.js";
 import type { FabricSpeculationCandidate } from "./types.js";
 
 // Root namespaces the model can call from a fabric program. Calls are emitted
@@ -26,11 +36,6 @@ const PI_POSITIONAL_FIELDS: Readonly<Record<string, readonly string[]>> = {
   edit: ["path", "oldText", "newText"],
 };
 
-type LiteralResult = { ok: true; value: unknown } | { ok: false };
-
-const literalOk = (value: unknown): LiteralResult => ({ ok: true, value });
-const LITERAL_FAIL_RESULT: LiteralResult = { ok: false };
-
 // Accept only values that survive a JSON round trip unchanged in structure so
 // the speculation key (stableJsonHash over prepared args) cannot drift from
 // what the real invocation produces.
@@ -52,124 +57,11 @@ const isJsonShape = (value: unknown): boolean => {
   }
 };
 
-const evalLiteral = (
-  node: ts.Expression,
-  constEnv: ReadonlyMap<string, unknown>,
-  shadowed: ReadonlySet<string>,
-): LiteralResult => {
-  if (ts.isParenthesizedExpression(node)) return evalLiteral(node.expression, constEnv, shadowed);
-  if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) {
-    return evalLiteral(node.expression, constEnv, shadowed);
-  }
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-    return literalOk(node.text);
-  }
-  if (ts.isTemplateExpression(node)) {
-    let out = node.head.text;
-    for (const span of node.templateSpans) {
-      const part = evalLiteral(span.expression, constEnv, shadowed);
-      if (!part.ok || (typeof part.value !== "string" && typeof part.value !== "number" && typeof part.value !== "boolean")) {
-        return LITERAL_FAIL_RESULT;
-      }
-      out += String(part.value) + span.literal.text;
-    }
-    return literalOk(out);
-  }
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = evalLiteral(node.left, constEnv, shadowed);
-    const right = evalLiteral(node.right, constEnv, shadowed);
-    if (left.ok && right.ok) {
-      if (typeof left.value === "string" && (typeof right.value === "string" || typeof right.value === "number")) {
-        return literalOk(left.value + String(right.value));
-      }
-      if (typeof right.value === "string" && typeof left.value === "number") {
-        return literalOk(String(left.value) + right.value);
-      }
-      if (typeof left.value === "number" && typeof right.value === "number" && Number.isFinite(left.value + right.value)) {
-        return literalOk(left.value + right.value);
-      }
-    }
-    return LITERAL_FAIL_RESULT;
-  }
-  if (ts.isIdentifier(node)) {
-    if (!shadowed.has(node.text) && constEnv.has(node.text)) {
-      return literalOk(constEnv.get(node.text));
-    }
-    return LITERAL_FAIL_RESULT;
-  }
-  if (ts.isNumericLiteral(node)) {
-    if (node.text.endsWith("n")) return LITERAL_FAIL_RESULT; // bigint
-    const value = Number(node.text);
-    return Number.isFinite(value) ? literalOk(value) : LITERAL_FAIL_RESULT;
-  }
-  if (
-    ts.isPrefixUnaryExpression(node) &&
-    (node.operator === ts.SyntaxKind.MinusToken || node.operator === ts.SyntaxKind.PlusToken) &&
-    ts.isNumericLiteral(node.operand)
-  ) {
-    if (node.operand.text.endsWith("n")) return LITERAL_FAIL_RESULT;
-    const value = Number(node.operand.text);
-    if (!Number.isFinite(value)) return LITERAL_FAIL_RESULT;
-    return literalOk(node.operator === ts.SyntaxKind.MinusToken ? -value : value);
-  }
-  if (node.kind === ts.SyntaxKind.TrueKeyword) return literalOk(true);
-  if (node.kind === ts.SyntaxKind.FalseKeyword) return literalOk(false);
-  if (node.kind === ts.SyntaxKind.NullKeyword) return literalOk(null);
-  if (ts.isArrayLiteralExpression(node)) {
-    const items: unknown[] = [];
-    for (const element of node.elements) {
-      if (ts.isSpreadElement(element) || ts.isOmittedExpression(element)) return LITERAL_FAIL_RESULT;
-      const item = evalLiteral(element, constEnv, shadowed);
-      if (!item.ok) return item;
-      items.push(item.value);
-    }
-    return literalOk(items);
-  }
-  if (ts.isObjectLiteralExpression(node)) {
-    const record: Record<string, unknown> = {};
-    for (const property of node.properties) {
-      if (ts.isShorthandPropertyAssignment(property)) {
-        const name = property.name.text;
-        if (shadowed.has(name) || !constEnv.has(name)) return LITERAL_FAIL_RESULT;
-        record[name] = constEnv.get(name);
-        continue;
-      }
-      if (!ts.isPropertyAssignment(property)) return LITERAL_FAIL_RESULT;
-      const name = property.name;
-      if (!ts.isIdentifier(name) && !ts.isStringLiteral(name)) return LITERAL_FAIL_RESULT;
-      const value = evalLiteral(property.initializer, constEnv, shadowed);
-      if (!value.ok) return value;
-      record[name.text] = value.value;
-    }
-    return literalOk(record);
-  }
-  return LITERAL_FAIL_RESULT;
-};
-
-const collectBoundNames = (name: ts.BindingName, into: Set<string>): void => {
-  if (ts.isIdentifier(name)) {
-    into.add(name.text);
-    return;
-  }
-  for (const element of name.elements) {
-    if (ts.isBindingElement(element)) collectBoundNames(element.name, into);
-  }
-};
-
-/** Property-access chain as segments, e.g. mcp.exa.search -> ["mcp","exa","search"]. */
-const accessChain = (node: ts.Expression): string[] | undefined => {
-  const segments: string[] = [];
-  let current: ts.Expression = node;
-  while (ts.isPropertyAccessExpression(current)) {
-    segments.unshift(current.name.text);
-    current = current.expression;
-  }
-  if (!ts.isIdentifier(current)) return undefined;
-  segments.unshift(current.text);
-  return segments;
-};
-
-const refFromChain = (segments: string[], tainted: Set<string>, nativeRef: (name: string, root: string) => string | undefined): string | undefined => {
+const refFromChain = (
+  segments: string[],
+  tainted: Set<string>,
+  nativeRef: (name: string, root: string) => string | undefined,
+): string | undefined => {
   const root = segments[0]!;
   if (!ROOTS.has(root) || tainted.has(root)) return undefined;
   if (segments.length === 2 && (root === "tools" || root === "nativeTools")) return nativeRef(segments[1]!, root);
@@ -182,127 +74,172 @@ const refFromChain = (segments: string[], tainted: Set<string>, nativeRef: (name
  * Scans a growing partial TypeScript program for completed calls on the spec
  * namespaces whose arguments are statically resolvable (literals, documented
  * `pi.*` positional shorthands, and top-level static `const` bindings /
- * template expressions). Reparses the full prefix only when newly appended
- * text contains a ")" — the earliest point a call expression can complete.
+ * template expressions). Uses Lezer's error-tolerant incremental TypeScript
+ * parser so streaming never imports the full `typescript` compiler.
  */
 export class LiteralCallScanner {
-  constructor(readonly nativeRef: (name: string, root: string) => string | undefined = name => speculativeNativeRef(name)) {}
-  #scannedLength = 0;
+  constructor(readonly nativeRef: (name: string, root: string) => string | undefined = (name) => speculativeNativeRef(name)) {}
+  #code = "";
+  #fragments: readonly TreeFragment[] = [];
   readonly #tainted = new Set<string>();
   readonly #emitted = new Set<string>();
 
   push(code: string): FabricSpeculationCandidate[] {
-    const appended = code.slice(this.#scannedLength);
-    const forceScan = code.length < this.#scannedLength;
-    if (!forceScan && !appended.includes(")")) return [];
-    this.#scannedLength = code.length;
+    if (code === this.#code) return [];
+    const grewFromPrefix = code.startsWith(this.#code);
+    const appended = grewFromPrefix ? code.slice(this.#code.length) : code;
+    if (grewFromPrefix && !appended.includes(")")) return [];
 
-    const source = ts.createSourceFile(
-      "speculation.ts",
-      code,
-      ts.ScriptTarget.ESNext,
-      true,
-      ts.ScriptKind.TS,
-    );
+    if (!grewFromPrefix) {
+      this.#fragments = [];
+      this.#code = "";
+      this.#tainted.clear();
+    }
 
-    // Collect top-level static `const` literals (Case-2 folding) and taint any
-    // namespace root shadowed anywhere in the program. A name declared more
-    // than once or mutated/shadowed in a nested scope is conservatively dropped
-    // from `constEnv`.
+    const fragments = TreeFragment.applyChanges(this.#fragments, [
+      { fromA: this.#code.length, toA: this.#code.length, fromB: this.#code.length, toB: code.length },
+    ]);
+    const tree = tsLezerParser.parse(code, fragments);
+    this.#fragments = TreeFragment.addTree(tree, [], true);
+    this.#code = code;
+
+    const root = tree.topNode;
+
+    // Collect all declared bindings (to taint shadowed namespace roots) and
+    // top-level static `const` literals (Case-2 folding).
     const constEnv = new Map<string, unknown>();
     const shadowedConsts = new Set<string>();
-    for (const statement of source.statements) {
-      this.#collectStatementBindings(statement, this.#tainted);
-    }
-    this.#collectTopLevelConsts(source, constEnv, shadowedConsts);
+    this.#collectBindingsAndNativeAliases(root, code, this.#tainted);
+    this.#collectTopLevelConsts(root, code, constEnv, shadowedConsts);
 
     const candidates: FabricSpeculationCandidate[] = [];
-    const visit = (node: ts.Node, localShadows: ReadonlySet<string>): void => {
+    const visit = (node: SyntaxNode, localShadows: ReadonlySet<string>): void => {
       let nextShadows = localShadows;
       if (
-        ts.isFunctionDeclaration(node) ||
-        ts.isFunctionExpression(node) ||
-        ts.isArrowFunction(node) ||
-        ts.isMethodDeclaration(node)
+        node.name === "FunctionDeclaration" ||
+        node.name === "FunctionExpression" ||
+        node.name === "ArrowFunction" ||
+        node.name === "MethodDeclaration"
       ) {
-        const added = new Set(localShadows);
-        for (const param of node.parameters) collectBoundNames(param.name, added);
-        nextShadows = added;
-      } else if (ts.isBlock(node) && node.parent !== source) {
+        const paramList = significantChildren(node).find((child) => child.name === "ParamList");
+        if (paramList) {
+          const added = new Set(localShadows);
+          collectBindingNames(paramList, code, added);
+          nextShadows = added;
+        }
+      } else if (node.name === "Block" && node.parent && node.parent.name !== "Script") {
         let added: Set<string> | undefined;
-        for (const stmt of node.statements) {
-          if (ts.isVariableStatement(stmt)) {
-            added ??= new Set(localShadows);
-            for (const decl of stmt.declarationList.declarations) collectBoundNames(decl.name, added);
+        for (const stmt of significantChildren(node)) {
+          if (stmt.name === "VariableDeclaration") {
+            const parsed = parseVariableDeclaration(stmt, code);
+            if (parsed) {
+              added ??= new Set(localShadows);
+              for (const decl of parsed.declarators) collectBindingNames(decl.target, code, added);
+            }
           }
         }
         if (added) nextShadows = added;
       }
-      if (ts.isCallExpression(node)) {
-        const segments = accessChain(node.expression);
-        if (segments) {
-          const ref = refFromChain(segments, this.#tainted, this.nativeRef);
-          if (ref) {
-            const nativeToolResult = segments[0] === "tools" || segments[0] === "nativeTools";
-            const args = this.#literalArgs(ref, nativeToolResult, node, constEnv, nextShadows);
-            if (args !== undefined) {
-              const key = `${ref}\n${nativeToolResult}\n${stableJsonHash(args)}`;
-              if (!this.#emitted.has(key)) {
-                this.#emitted.add(key);
-                candidates.push({ ref, args, ...(nativeToolResult ? { nativeToolResult: true } : {}) });
+
+      if (node.name === "CallExpression" && !hasSyntaxError(node)) {
+        const callParts = significantChildren(node);
+        if (callParts.length >= 2) {
+          const segments = extractMemberChain(callParts[0]!, code);
+          if (segments) {
+            const ref = refFromChain(segments, this.#tainted, this.nativeRef);
+            if (ref) {
+              const nativeToolResult = segments[0] === "tools" || segments[0] === "nativeTools";
+              const args = this.#literalArgs(ref, nativeToolResult, node, code, constEnv, nextShadows);
+              if (args !== undefined) {
+                const key = `${ref}\n${nativeToolResult}\n${stableJsonHash(args)}`;
+                if (!this.#emitted.has(key)) {
+                  this.#emitted.add(key);
+                  candidates.push({ ref, args, ...(nativeToolResult ? { nativeToolResult: true } : {}) });
+                }
               }
             }
           }
         }
       }
-      ts.forEachChild(node, (child) => visit(child, nextShadows));
+
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        visit(child, nextShadows);
+      }
     };
-    visit(source, shadowedConsts);
+    visit(root, shadowedConsts);
     return candidates;
   }
 
   #collectTopLevelConsts(
-    source: ts.SourceFile,
+    root: SyntaxNode,
+    code: string,
     constEnv: Map<string, unknown>,
     shadowedConsts: Set<string>,
   ): void {
     const seen = new Set<string>();
-    const empty = new Set<string>();
-    for (const stmt of source.statements) {
-      if (!ts.isVariableStatement(stmt)) continue;
-      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
-      for (const decl of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(decl.name)) {
-          collectBoundNames(decl.name, shadowedConsts);
+    for (const stmt of significantChildren(root)) {
+      if (stmt.name !== "VariableDeclaration") continue;
+      const parsed = parseVariableDeclaration(stmt, code);
+      if (!parsed) continue;
+      const isConst = parsed.keyword === "const";
+      for (const decl of parsed.declarators) {
+        if (decl.target.name !== "VariableDefinition") {
+          collectBindingNames(decl.target, code, shadowedConsts);
           continue;
         }
-        const name = decl.name.text;
+        const name = code.slice(decl.target.from, decl.target.to);
         if (seen.has(name) || !isConst || !decl.initializer) {
           shadowedConsts.add(name);
           constEnv.delete(name);
           continue;
         }
         seen.add(name);
-        const evaluated = evalLiteral(decl.initializer, constEnv, shadowedConsts);
-        if (evaluated.ok && isJsonShape(evaluated.value) && (typeof evaluated.value !== "object" || evaluated.value === null)) {
+        const evaluated = evalStaticLezerExpr(decl.initializer, {
+          source: code,
+          constEnv,
+          shadowed: shadowedConsts,
+          allowNumberAddition: true,
+          allowTypeAssertions: true,
+        });
+        if (
+          evaluated.ok &&
+          isJsonShape(evaluated.value) &&
+          (typeof evaluated.value !== "object" || evaluated.value === null)
+        ) {
           constEnv.set(name, evaluated.value);
         } else {
           shadowedConsts.add(name);
         }
       }
     }
-    // Check for any non-const mutation or re-assignment anywhere in the file.
-    const checkMutation = (node: ts.Node): void => {
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-        if (ts.isIdentifier(node.left)) {
-          shadowedConsts.add(node.left.text);
-          constEnv.delete(node.left.text);
+
+    // Check for any assignment/mutation anywhere in the file.
+    const checkMutation = (node: SyntaxNode): void => {
+      if (node.name === "AssignmentExpression") {
+        const parts = significantChildren(node);
+        if (parts[0]?.name === "VariableName") {
+          const name = code.slice(parts[0].from, parts[0].to);
+          shadowedConsts.add(name);
+          constEnv.delete(name);
+        }
+      } else if (node.name === "PostfixExpression" || node.name === "UnaryExpression") {
+        const parts = significantChildren(node);
+        const target = parts.find((p) => p.name === "VariableName");
+        const op = parts.find((p) => p.name === "ArithOp");
+        if (target && op) {
+          const opText = code.slice(op.from, op.to);
+          if (opText === "++" || opText === "--") {
+            const name = code.slice(target.from, target.to);
+            shadowedConsts.add(name);
+            constEnv.delete(name);
+          }
         }
       }
-      ts.forEachChild(node, checkMutation);
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        checkMutation(child);
+      }
     };
-    checkMutation(source);
-    void empty;
+    checkMutation(root);
   }
 
   // Zero-arg calls mean `{}`; a single object literal is the documented
@@ -312,15 +249,24 @@ export class LiteralCallScanner {
   #literalArgs(
     ref: string,
     nativeToolResult: boolean,
-    node: ts.CallExpression,
+    callNode: SyntaxNode,
+    code: string,
     constEnv: ReadonlyMap<string, unknown>,
     shadowed: ReadonlySet<string>,
   ): Record<string, unknown> | undefined {
-    if (node.arguments.length === 0) return {};
+    const argNodes = extractCallArgNodes(callNode);
+    if (!argNodes) return undefined;
+    if (argNodes.length === 0) return {};
+
     const values: unknown[] = [];
-    for (const arg of node.arguments) {
-      if (ts.isSpreadElement(arg)) return undefined;
-      const evaluated = evalLiteral(arg, constEnv, shadowed);
+    for (const arg of argNodes) {
+      const evaluated = evalStaticLezerExpr(arg, {
+        source: code,
+        constEnv,
+        shadowed,
+        allowNumberAddition: true,
+        allowTypeAssertions: true,
+      });
       if (!evaluated.ok || !isJsonShape(evaluated.value)) return undefined;
       values.push(evaluated.value);
     }
@@ -364,38 +310,59 @@ export class LiteralCallScanner {
     return undefined;
   }
 
-  #collectStatementBindings(node: ts.Node, into: Set<string>): void {
-    const visit = (current: ts.Node): void => {
-      if (ts.isVariableDeclaration(current)) collectBoundNames(current.name, into);
-      else if (
-        (ts.isFunctionDeclaration(current) || ts.isClassDeclaration(current)) &&
-        current.name
-      ) {
-        into.add(current.name.text);
+  #collectBindingsAndNativeAliases(node: SyntaxNode, code: string, into: Set<string>): void {
+    const visit = (current: SyntaxNode): void => {
+      if (current.name === "TypeAnnotation" || current.name === "TypeParamList" || current.name === "ObjectType") {
+        return;
+      }
+      if (current.name === "VariableDeclaration") {
+        const parsed = parseVariableDeclaration(current, code);
+        if (parsed) {
+          for (const decl of parsed.declarators) collectBindingNames(decl.target, code, into);
+        }
       } else if (
-        ts.isFunctionExpression(current) ||
-        ts.isArrowFunction(current) ||
-        ts.isMethodDeclaration(current)
+        current.name === "FunctionDeclaration" ||
+        current.name === "ClassDeclaration"
       ) {
-        for (const parameter of current.parameters) collectBoundNames(parameter.name, into);
-      } else if (ts.isImportDeclaration(current) && current.importClause) {
-        const clause = current.importClause;
-        if (clause.name) into.add(clause.name.text);
-        if (clause.namedBindings) {
-          if (ts.isNamespaceImport(clause.namedBindings)) {
-            into.add(clause.namedBindings.name.text);
-          } else {
-            for (const element of clause.namedBindings.elements) into.add(element.name.text);
+        const nameNode = significantChildren(current).find((child) => child.name === "VariableDefinition");
+        if (nameNode) into.add(code.slice(nameNode.from, nameNode.to));
+      } else if (
+        current.name === "FunctionExpression" ||
+        current.name === "ArrowFunction" ||
+        current.name === "MethodDeclaration"
+      ) {
+        const paramList = significantChildren(current).find((child) => child.name === "ParamList");
+        if (paramList) collectBindingNames(paramList, code, into);
+      } else if (current.name === "ImportDeclaration") {
+        collectBindingNames(current, code, into);
+      }
+
+      // Also collect FunctionDeclaration parameters (which live in its ParamList).
+      if (current.name === "FunctionDeclaration") {
+        const paramList = significantChildren(current).find((child) => child.name === "ParamList");
+        if (paramList) collectBindingNames(paramList, code, into);
+      }
+
+      // Aliases/mutations of the native facade can change what a dotted call means.
+      if (current.name === "VariableName") {
+        const name = code.slice(current.from, current.to);
+        if (name === "tools" || name === "nativeTools") {
+          let access: SyntaxNode = current;
+          while (
+            access.parent?.name === "MemberExpression" &&
+            access.parent.firstChild?.from === access.from
+          ) {
+            access = access.parent;
+          }
+          if (!(access.parent?.name === "CallExpression" && access.parent.firstChild?.from === access.from)) {
+            into.add(name);
           }
         }
       }
-      // Aliases/mutations of the native facade can change what a dotted call means.
-      if (ts.isIdentifier(current) && ["tools", "nativeTools"].includes(current.text)) {
-        let access: ts.Node = current;
-        while (ts.isPropertyAccessExpression(access.parent) && access.parent.expression === access) access = access.parent;
-        if (!(ts.isCallExpression(access.parent) && access.parent.expression === access)) into.add(current.text);
+
+      for (let child = current.firstChild; child; child = child.nextSibling) {
+        visit(child);
       }
-      ts.forEachChild(current, visit);
     };
     visit(node);
   }

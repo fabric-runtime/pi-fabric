@@ -1,6 +1,5 @@
 import releaseSyncVariant from "@jitl/quickjs-singlefile-mjs-release-sync";
 import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
-import ts from "typescript";
 import { runAbortable, settleWithin } from "../async-settlement.js";
 import { fabricControlAbort } from "../core/control-abort.js";
 import { piBashExitMetadata } from "../core/pi-bash-error.js";
@@ -8,9 +7,8 @@ import { PI_ARGUMENT_NORMALIZATION_SOURCE } from "../core/pi-arguments.js";
 import { PI_CORE_TOOL_NAMES } from "../core/pi-tools.js";
 import { providerGlobalNames } from "../provider-globals.js";
 import { HumanWaitDeadlinePause } from "./deadline-pause.js";
-import { collectGuestPayloadKeys, mayReferencePayloads } from "./guest-payload-refs.js";
+import { collectGuestPayloadKeysFromCode, mayReferencePayloads } from "./guest-payload-refs.js";
 import { createGuestStackMap, remapGuestErrorText } from "./guest-stack-map.js";
-import { transpileFabricCodeWithSourceMap } from "./transpile.js";
 
 import type {
   FabricHostCall,
@@ -31,16 +29,9 @@ export type {
 type QuickJsModule = Awaited<ReturnType<typeof newQuickJSWASMModuleFromVariant>>;
 
 // Direct runtime callers (native scripts and journal replay) may not have a
-// compiler AST. Parse only when a literal or an escape can spell π.
-const referencedPiKeys = (code: string): readonly string[] => mayReferencePayloads(code)
-  ? collectGuestPayloadKeys(ts.createSourceFile(
-      "fabric-exec.ts",
-      `async function __fabricProgram() {\n${code}\n}`,
-      ts.ScriptTarget.Latest,
-      false,
-      ts.ScriptKind.TS,
-    ))
-  : [];
+// compiler AST. Scan lexically only when a literal or escape can spell π.
+const referencedPiKeys = (code: string): readonly string[] =>
+  mayReferencePayloads(code) ? collectGuestPayloadKeysFromCode(code) : [];
 
 const WASM_PAGE_BYTES = 65_536;
 /** The emscripten allocator grows by at least this factor when it may. */
@@ -960,117 +951,308 @@ const OPAQUE_BLOB_MIN_CHARS = 16_384;
 const OPAQUE_BLOB_KEY = "__fabricBlobRef";
 
 /**
- * Sound static check: returns true only when every `pi.read(...)` result in
- * `code` is passed through verbatim (into `return`, object/array literals, or
- * arguments of another call) without any property access, indexing, `typeof`,
- * concatenation, or user-function inspection inside the guest.
+ * Sound, zero-dependency, Worker-safe static check: returns true only when
+ * every `pi.read(...)` result in `code` is passed through verbatim (into
+ * `return`, object/array literals, or `Promise.all([...])` destructuring)
+ * without any property access, indexing, `typeof`, concatenation, or
+ * function-call inspection inside the guest. Conservatively returns `false`
+ * on any ambiguous syntax so the guest receives a normal string.
  */
 const canUseOpaqueReadHandles = (code: string): boolean => {
   if (!code.includes("pi.read")) return false;
-  let source: ts.SourceFile;
-  try {
-    source = ts.createSourceFile(
-      "opaque-check.ts",
-      `async function __fabricProgram() {\n${code}\n}`,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TS,
-    );
-  } catch {
-    return false;
-  }
-  const trackedNames = new Set<string>();
-  const isPiReadCall = (node: ts.Node): boolean =>
-    ts.isCallExpression(node) &&
-    ts.isPropertyAccessExpression(node.expression) &&
-    ts.isIdentifier(node.expression.expression) &&
-    node.expression.expression.text === "pi" &&
-    node.expression.name.text === "read";
 
-  const isSafeReadParent = (node: ts.Node): boolean => {
-    const parent = node.parent;
-    if (!parent) return false;
-    if (ts.isAwaitExpression(parent)) return isSafeReadParent(parent);
-    if (ts.isParenthesizedExpression(parent)) return isSafeReadParent(parent);
-    if (ts.isReturnStatement(parent)) return true;
-    if (ts.isArrayLiteralExpression(parent)) return true;
-    if (ts.isPropertyAssignment(parent) && parent.initializer === node) return true;
-    if (ts.isShorthandPropertyAssignment(parent)) return true;
-    if (ts.isVariableDeclaration(parent) && parent.initializer === node) {
-      if (ts.isIdentifier(parent.name)) {
-        trackedNames.add(parent.name.text);
-        return true;
+  type Tok = { kind: "ident" | "punct" | "lit"; text: string };
+  const tokens: Tok[] = [];
+  const n = code.length;
+  let i = 0;
+  let canRegex = true;
+  const regexKeywords = new Set([
+    "return", "throw", "case", "delete", "void", "typeof",
+    "in", "instanceof", "of", "new", "await", "yield", "else", "do",
+  ]);
+  const regexPunct = new Set(["(", "[", "{", ",", ";", ":", "?", "!", "~", "+", "-", "*", "/", "%", "&", "|", "^", "=", "<", ">"]);
+
+  while (i < n) {
+    const ch = code[i]!;
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === "/" && code[i + 1] === "/") {
+      i += 2;
+      while (i < n && code[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && code[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++;
+      i = i < n ? i + 2 : n;
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      const q = ch;
+      i++;
+      while (i < n && code[i] !== q) {
+        if (code[i] === "\\") i += 2;
+        else i++;
+      }
+      if (i >= n) return false;
+      i++;
+      tokens.push({ kind: "lit", text: "\"\"" });
+      canRegex = false;
+      continue;
+    }
+    if (ch === "`") {
+      // Template literal: conservatively bail if it contains `${` interpolation
+      // because interpolated variables convert handles to strings.
+      i++;
+      while (i < n && code[i] !== "`") {
+        if (code[i] === "\\") { i += 2; continue; }
+        if (code[i] === "$" && code[i + 1] === "{") return false;
+        i++;
+      }
+      if (i >= n) return false;
+      i++;
+      tokens.push({ kind: "lit", text: "``" });
+      canRegex = false;
+      continue;
+    }
+    if (ch === "/" && canRegex) {
+      i++;
+      let inClass = false;
+      while (i < n) {
+        const rc = code[i]!;
+        if (rc === "\\") { i += 2; continue; }
+        if (rc === "[") inClass = true;
+        else if (rc === "]") inClass = false;
+        else if (rc === "/" && !inClass) {
+          i++;
+          while (i < n && /[a-zA-Z]/.test(code[i]!)) i++;
+          break;
+        } else if (rc === "\n") return false;
+        i++;
+      }
+      tokens.push({ kind: "lit", text: "//" });
+      canRegex = false;
+      continue;
+    }
+    if (/[a-zA-Z_$]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < n && /[\w$]/.test(code[i]!)) i++;
+      const text = code.slice(start, i);
+      tokens.push({ kind: "ident", text });
+      canRegex = regexKeywords.has(text);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      i++;
+      while (i < n && /[\w.]/.test(code[i]!)) i++;
+      tokens.push({ kind: "lit", text: "0" });
+      canRegex = false;
+      continue;
+    }
+    tokens.push({ kind: "punct", text: ch });
+    canRegex = regexPunct.has(ch);
+    i++;
+  }
+
+  // Pair brackets `( )`, `[ ]`, `{ }` and mark `{` that start object literals (not blocks).
+  const matchClose = new Map<number, number>();
+  const matchOpen = new Map<number, number>();
+  const stack: Array<{ ch: string; idx: number }> = [];
+  const objectOpeners = new Set<number>();
+  const objExprPreceders = new Set(["return", "(", "[", "=", ":", ",", "?", "&&", "||"]);
+
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const t = tokens[idx]!;
+    if (t.kind === "punct" && (t.text === "(" || t.text === "[" || t.text === "{")) {
+      stack.push({ ch: t.text, idx });
+      if (t.text === "{") {
+        const prev = tokens[idx - 1];
+        if (prev && objExprPreceders.has(prev.text)) objectOpeners.add(idx);
+      }
+    } else if (t.kind === "punct" && (t.text === ")" || t.text === "]" || t.text === "}")) {
+      const top = stack.pop();
+      const expected = top?.ch === "(" ? ")" : top?.ch === "[" ? "]" : "}";
+      if (!top || t.text !== expected) return false;
+      matchClose.set(top.idx, idx);
+      matchOpen.set(idx, top.idx);
+    }
+  }
+  if (stack.length > 0) return false;
+
+  // Map each token index to its innermost enclosing opener index (or -1 for top-level).
+  const enclosingOpen: number[] = new Array(tokens.length).fill(-1);
+  const openStack: number[] = [];
+  for (let idx = 0; idx < tokens.length; idx++) {
+    if (matchOpen.has(idx)) openStack.pop();
+    enclosingOpen[idx] = openStack.length > 0 ? openStack[openStack.length - 1]! : -1;
+    if (matchClose.has(idx)) openStack.push(idx);
+  }
+
+  const trackedNames = new Set<string>();
+  const declTokenIndices = new Set<number>();
+
+  // Expand a range `[start, end]` outward across enclosing `await` and `(...)`.
+  const unwrapSpan = (start: number, end: number): [number, number] => {
+    let s = start;
+    let e = end;
+    while (true) {
+      if (s > 0 && tokens[s - 1]?.kind === "ident" && tokens[s - 1]?.text === "await") {
+        s--;
+        continue;
+      }
+      if (s > 0 && e + 1 < tokens.length && tokens[s - 1]?.text === "(" && matchClose.get(s - 1) === e + 1) {
+        s--;
+        e++;
+        continue;
+      }
+      break;
+    }
+    return [s, e];
+  };
+
+  const isTerminator = (idx: number): boolean => {
+    if (idx >= tokens.length) return true;
+    const t = tokens[idx]!;
+    return t.kind === "punct" && (t.text === ";" || t.text === "}");
+  };
+
+  const isSafeValueSpan = (start: number, end: number): boolean => {
+    const [s, e] = unwrapSpan(start, end);
+    const prev = s > 0 ? tokens[s - 1] : undefined;
+    const next = e + 1 < tokens.length ? tokens[e + 1] : undefined;
+
+    // 1. `return <expr>`
+    if (prev?.kind === "ident" && prev.text === "return") {
+      return isTerminator(e + 1) || next?.kind === "ident";
+    }
+
+    // 2. Variable declaration: `const|let|var x = <expr>` or `const [a, b] = <expr>`
+    if (prev?.kind === "punct" && prev.text === "=") {
+      const beforeEq = s - 2;
+      if (beforeEq >= 1) {
+        // Simple identifier (optionally with `: Type` skipped only for single ident)
+        if (tokens[beforeEq]?.kind === "ident") {
+          const kw = tokens[beforeEq - 1];
+          if (kw?.kind === "ident" && (kw.text === "const" || kw.text === "let" || kw.text === "var")) {
+            if (!isTerminator(e + 1) && next?.kind !== "ident") return false;
+            trackedNames.add(tokens[beforeEq]!.text);
+            declTokenIndices.add(beforeEq);
+            return true;
+          }
+        }
+        // Array destructuring: `const [a, b] = await Promise.all([...])`
+        if (tokens[beforeEq]?.kind === "punct" && tokens[beforeEq]?.text === "]") {
+          const openArr = matchOpen.get(beforeEq);
+          if (openArr !== undefined && openArr >= 1) {
+            const kw = tokens[openArr - 1];
+            if (kw?.kind === "ident" && (kw.text === "const" || kw.text === "let" || kw.text === "var")) {
+              if (!isTerminator(e + 1) && next?.kind !== "ident") return false;
+              let expectIdent = true;
+              for (let k = openArr + 1; k < beforeEq; k++) {
+                const kt = tokens[k]!;
+                if (kt.kind === "punct" && kt.text === ",") {
+                  if (expectIdent) return false;
+                  expectIdent = true;
+                } else if (expectIdent && kt.kind === "ident") {
+                  trackedNames.add(kt.text);
+                  declTokenIndices.add(k);
+                  expectIdent = false;
+                } else {
+                  return false;
+                }
+              }
+              return true;
+            }
+          }
+        }
       }
       return false;
     }
-    if (ts.isCallExpression(parent)) {
-      // Allow Promise.all([...]) wrapping read calls. Never pass an opaque handle
-      // into arbitrary function calls (e.g. JSON.stringify, console.log, Object.keys).
+
+    // 3. Direct element of an array literal `[..., <expr>, ...]` (including `Promise.all([...])`)
+    const enc = enclosingOpen[s] ?? -1;
+    if (enc >= 0 && tokens[enc]?.text === "[") {
+      const okBefore = prev?.text === "[" || prev?.text === ",";
+      const okAfter = next?.text === "," || next?.text === "]";
+      if (!okBefore || !okAfter) return false;
+      const arrClose = matchClose.get(enc)!;
+      // If this array is the sole argument to `Promise.all([...])`, verify `Promise.all(...)` itself is safe!
       if (
-        ts.isPropertyAccessExpression(parent.expression) &&
-        ts.isIdentifier(parent.expression.expression) &&
-        parent.expression.expression.text === "Promise" &&
-        parent.expression.name.text === "all"
+        enc >= 4 &&
+        tokens[enc - 1]?.text === "(" &&
+        matchClose.get(enc - 1) === arrClose + 1 &&
+        tokens[enc - 2]?.kind === "ident" && tokens[enc - 2]?.text === "all" &&
+        tokens[enc - 3]?.kind === "punct" && tokens[enc - 3]?.text === "." &&
+        tokens[enc - 4]?.kind === "ident" && tokens[enc - 4]?.text === "Promise"
       ) {
-        return isSafeReadParent(parent);
+        return isSafeValueSpan(enc - 4, arrClose + 1);
       }
+      return true;
     }
+
+    // 4. Direct property value in an object literal `{ key: <expr> }`
+    if (enc >= 0 && objectOpeners.has(enc)) {
+      const okBefore = prev?.text === ":";
+      const okAfter = next?.text === "," || next?.text === "}";
+      return okBefore && okAfter;
+    }
+
     return false;
   };
 
-  let safe = true;
   let sawRead = false;
-  const collectCalls = (node: ts.Node): void => {
-    if (!safe) return;
-    if (isPiReadCall(node)) {
-      sawRead = true;
-      if (!isSafeReadParent(node)) {
-        safe = false;
-        return;
-      }
-    }
-    // Check `const [a, b] = await Promise.all([pi.read(...), ...])`
+  for (let idx = 0; idx < tokens.length - 3; idx++) {
     if (
-      ts.isVariableDeclaration(node) &&
-      ts.isArrayBindingPattern(node.name) &&
-      node.initializer &&
-      ts.isAwaitExpression(node.initializer) &&
-      ts.isCallExpression(node.initializer.expression) &&
-      ts.isPropertyAccessExpression(node.initializer.expression.expression) &&
-      ts.isIdentifier(node.initializer.expression.expression.expression) &&
-      node.initializer.expression.expression.expression.text === "Promise" &&
-      node.initializer.expression.expression.name.text === "all"
+      tokens[idx]?.kind === "ident" && tokens[idx]?.text === "pi" &&
+      tokens[idx + 1]?.kind === "punct" && tokens[idx + 1]?.text === "." &&
+      tokens[idx + 2]?.kind === "ident" && tokens[idx + 2]?.text === "read" &&
+      tokens[idx + 3]?.kind === "punct" && tokens[idx + 3]?.text === "("
     ) {
-      for (const el of node.name.elements) {
-        if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) trackedNames.add(el.name.text);
-        else { safe = false; return; }
-      }
+      if (idx > 0 && tokens[idx - 1]?.text === ".") return false;
+      const closeParen = matchClose.get(idx + 3);
+      if (closeParen === undefined) return false;
+      sawRead = true;
+      if (!isSafeValueSpan(idx, closeParen)) return false;
     }
-    ts.forEachChild(node, collectCalls);
-  };
-  collectCalls(source);
-  if (!safe || !sawRead) return false;
+  }
+  if (!sawRead) return false;
   if (trackedNames.size === 0) return true;
 
-  // Verify every reference to a tracked variable is only used in a safe pass-through position.
-  const verifyUses = (node: ts.Node): void => {
-    if (!safe) return;
-    if (ts.isIdentifier(node) && trackedNames.has(node.text)) {
-      const parent = node.parent;
-      if (!parent) { safe = false; return; }
-      if ((ts.isVariableDeclaration(parent) || ts.isBindingElement(parent)) && parent.name === node) return;
-      if (ts.isPropertyAssignment(parent) && parent.name === node) return;
-      if (ts.isReturnStatement(parent) && parent.expression === node) return;
-      if (ts.isArrayLiteralExpression(parent)) return;
-      if (ts.isPropertyAssignment(parent) && parent.initializer === node) return;
-      if (ts.isShorthandPropertyAssignment(parent) && parent.name === node) return;
-      safe = false;
-      return;
+  // Verify every non-declaration reference to a tracked variable is a safe pass-through.
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const t = tokens[idx]!;
+    if (t.kind !== "ident" || !trackedNames.has(t.text)) continue;
+    if (declTokenIndices.has(idx)) continue;
+    const prev = idx > 0 ? tokens[idx - 1] : undefined;
+    const next = idx + 1 < tokens.length ? tokens[idx + 1] : undefined;
+    const enc = enclosingOpen[idx] ?? -1;
+
+    // Property access on another object (`other.<trackedName>`) is not a reference to the variable.
+    if (prev?.kind === "punct" && prev.text === ".") continue;
+    // Property key in an object literal (`{ <trackedName>: expr }`) is not a read of the variable.
+    if (enc >= 0 && objectOpeners.has(enc) && (prev?.text === "{" || prev?.text === ",") && next?.text === ":") {
+      continue;
     }
-    ts.forEachChild(node, verifyUses);
-  };
-  verifyUses(source);
-  return safe;
+    // Shorthand property in an object literal (`{ <trackedName> }`).
+    if (enc >= 0 && objectOpeners.has(enc) && (prev?.text === "{" || prev?.text === ",") && (next?.text === "," || next?.text === "}")) {
+      continue;
+    }
+    // Property value in an object literal (`{ key: <trackedName> }`).
+    if (enc >= 0 && objectOpeners.has(enc) && prev?.text === ":" && (next?.text === "," || next?.text === "}")) {
+      continue;
+    }
+    // Array literal element (`[ <trackedName> ]`).
+    if (enc >= 0 && tokens[enc]?.text === "[" && (prev?.text === "[" || prev?.text === ",") && (next?.text === "," || next?.text === "]")) {
+      continue;
+    }
+    // Direct return (`return <trackedName>;`).
+    if (prev?.kind === "ident" && prev.text === "return" && (isTerminator(idx + 1) || next?.kind === "ident")) {
+      continue;
+    }
+    return false;
+  }
+
+  return true;
 };
 
 interface StandbyQuickJsSlot {
@@ -1827,7 +2009,7 @@ export class QuickJsRuntime {
       executionGate = context.newPromise();
       context.setProp(context.global, "__fabricExecutionGate", executionGate.handle);
       const guestBundle = options.transpiledCode === undefined
-        ? transpileFabricCodeWithSourceMap(code)
+        ? (await import("./transpile.js")).transpileFabricCodeWithSourceMap(code)
         : { code: options.transpiledCode, sourceMap: options.transpiledSourceMap };
       const guestStackMap = createGuestStackMap(guestBundle.sourceMap);
       const guestLineCount = guestBundle.code.split("\n").length;

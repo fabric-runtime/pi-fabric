@@ -1,6 +1,15 @@
-import ts from "typescript";
+import type { SyntaxNode } from "@lezer/common";
 import { normalizePiArguments } from "../core/pi-arguments.js";
-import { wrapFabricGuestCode } from "./transpile.js";
+import {
+  evalStaticLezerExpr,
+  extractCallArgNodes,
+  extractMemberChain,
+  hasSyntaxError,
+  parseVariableDeclaration,
+  significantChildren,
+  tsLezerParser,
+} from "./lezer-ts-eval.js";
+import { wrapFabricGuestCode } from "./wrap-guest-code.js";
 
 // Built-in Fabric provider namespaces that dispatch directly to ActionRegistry.invoke()
 // without any guest-only wrapper logic, nested program runners (`programs.*`),
@@ -62,110 +71,22 @@ export interface ZeroVmDetectOptions {
   piToolCanonicalFields?: Readonly<Record<string, readonly string[]>>;
 }
 
-type EvalResult = { ok: true; value: unknown } | { ok: false };
-
-const evalStatic = (
-  node: ts.Expression,
-  constEnv: ReadonlyMap<string, unknown>,
-  strings: Readonly<Record<string, string>>,
-): EvalResult => {
-  if (ts.isParenthesizedExpression(node)) return evalStatic(node.expression, constEnv, strings);
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return { ok: true, value: node.text };
-  if (ts.isTemplateExpression(node)) {
-    let out = node.head.text;
-    for (const span of node.templateSpans) {
-      const part = evalStatic(span.expression, constEnv, strings);
-      if (!part.ok || (typeof part.value !== "string" && typeof part.value !== "number" && typeof part.value !== "boolean")) {
-        return { ok: false };
-      }
-      out += String(part.value) + span.literal.text;
-    }
-    return { ok: true, value: out };
+const unwrapAwait = (expr: SyntaxNode): SyntaxNode => {
+  if (expr.name === "AwaitExpression") {
+    const parts = significantChildren(expr);
+    if (parts.length === 2 && parts[0]?.name === "await") return parts[1]!;
   }
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = evalStatic(node.left, constEnv, strings);
-    const right = evalStatic(node.right, constEnv, strings);
-    if (left.ok && right.ok && typeof left.value === "string" && (typeof right.value === "string" || typeof right.value === "number")) {
-      return { ok: true, value: left.value + String(right.value) };
-    }
-    return { ok: false };
-  }
-  if (
-    ts.isPropertyAccessExpression(node) &&
-    ts.isIdentifier(node.expression) &&
-    node.expression.text === "π"
-  ) {
-    const key = node.name.text;
-    if (Object.prototype.hasOwnProperty.call(strings, key)) {
-      return { ok: true, value: strings[key] };
-    }
-    return { ok: false };
-  }
-  if (ts.isIdentifier(node) && constEnv.has(node.text)) {
-    return { ok: true, value: constEnv.get(node.text) };
-  }
-  if (ts.isNumericLiteral(node)) {
-    if (node.text.endsWith("n")) return { ok: false };
-    const value = Number(node.text);
-    return Number.isFinite(value) ? { ok: true, value } : { ok: false };
-  }
-  if (
-    ts.isPrefixUnaryExpression(node) &&
-    (node.operator === ts.SyntaxKind.MinusToken || node.operator === ts.SyntaxKind.PlusToken) &&
-    ts.isNumericLiteral(node.operand)
-  ) {
-    if (node.operand.text.endsWith("n")) return { ok: false };
-    const value = Number(node.operand.text);
-    if (!Number.isFinite(value)) return { ok: false };
-    return { ok: true, value: node.operator === ts.SyntaxKind.MinusToken ? -value : value };
-  }
-  if (node.kind === ts.SyntaxKind.TrueKeyword) return { ok: true, value: true };
-  if (node.kind === ts.SyntaxKind.FalseKeyword) return { ok: true, value: false };
-  if (node.kind === ts.SyntaxKind.NullKeyword) return { ok: true, value: null };
-  if (ts.isArrayLiteralExpression(node)) {
-    const items: unknown[] = [];
-    for (const el of node.elements) {
-      if (ts.isSpreadElement(el) || ts.isOmittedExpression(el)) return { ok: false };
-      const v = evalStatic(el, constEnv, strings);
-      if (!v.ok) return { ok: false };
-      items.push(v.value);
-    }
-    return { ok: true, value: items };
-  }
-  if (ts.isObjectLiteralExpression(node)) {
-    const obj: Record<string, unknown> = {};
-    for (const prop of node.properties) {
-      if (ts.isShorthandPropertyAssignment(prop)) {
-        const name = prop.name.text;
-        if (!constEnv.has(name)) return { ok: false };
-        obj[name] = constEnv.get(name);
-        continue;
-      }
-      if (!ts.isPropertyAssignment(prop)) return { ok: false };
-      const key = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : undefined;
-      if (!key) return { ok: false };
-      const v = evalStatic(prop.initializer, constEnv, strings);
-      if (!v.ok) return { ok: false };
-      obj[key] = v.value;
-    }
-    return { ok: true, value: obj };
-  }
-  return { ok: false };
+  return expr;
 };
 
 const extractDottedRef = (
-  expr: ts.Expression,
+  expr: SyntaxNode,
+  source: string,
   allowedRoots: ReadonlySet<string>,
   unavailable: ReadonlySet<string>,
 ): string | undefined => {
-  const segments: string[] = [];
-  let cur: ts.Expression = expr;
-  while (ts.isPropertyAccessExpression(cur)) {
-    segments.unshift(cur.name.text);
-    cur = cur.expression;
-  }
-  if (!ts.isIdentifier(cur)) return undefined;
-  segments.unshift(cur.text);
+  const segments = extractMemberChain(expr, source);
+  if (!segments || segments.length < 2) return undefined;
   const root = segments[0]!;
   if (!allowedRoots.has(root) || unavailable.has(root)) return undefined;
   if (root === "mcp") {
@@ -180,22 +101,27 @@ const extractDottedRef = (
 };
 
 const parseDirectCall = (
-  expr: ts.Expression,
+  expr: SyntaxNode,
+  source: string,
   constEnv: ReadonlyMap<string, unknown>,
   strings: Readonly<Record<string, string>>,
   allowedRoots: ReadonlySet<string>,
   unavailable: ReadonlySet<string>,
   canonicalFields?: Readonly<Record<string, readonly string[]>>,
 ): ZeroVmCall | undefined => {
-  const inner = ts.isAwaitExpression(expr) ? expr.expression : expr;
-  if (!ts.isCallExpression(inner)) return undefined;
-  const ref = extractDottedRef(inner.expression, allowedRoots, unavailable);
+  const inner = unwrapAwait(expr);
+  if (inner.name !== "CallExpression") return undefined;
+  const callParts = significantChildren(inner);
+  if (callParts.length !== 2) return undefined;
+  const ref = extractDottedRef(callParts[0]!, source, allowedRoots, unavailable);
   if (!ref) return undefined;
 
+  const argNodes = extractCallArgNodes(inner);
+  if (!argNodes) return undefined;
+
   const argValues: unknown[] = [];
-  for (const arg of inner.arguments) {
-    if (ts.isSpreadElement(arg)) return undefined;
-    const ev = evalStatic(arg, constEnv, strings);
+  for (const arg of argNodes) {
+    const ev = evalStaticLezerExpr(arg, { source, constEnv, strings });
     if (!ev.ok) return undefined;
     argValues.push(ev.value);
   }
@@ -262,36 +188,53 @@ const parseDirectCall = (
 };
 
 const parsePromiseAll = (
-  expr: ts.Expression,
+  expr: SyntaxNode,
+  source: string,
   constEnv: ReadonlyMap<string, unknown>,
   strings: Readonly<Record<string, string>>,
   allowedRoots: ReadonlySet<string>,
   unavailable: ReadonlySet<string>,
   canonicalFields?: Readonly<Record<string, readonly string[]>>,
 ): ZeroVmCall[] | undefined => {
-  const awaited = ts.isAwaitExpression(expr) ? expr.expression : expr;
-  if (
-    !ts.isCallExpression(awaited) ||
-    !ts.isPropertyAccessExpression(awaited.expression) ||
-    !ts.isIdentifier(awaited.expression.expression) ||
-    awaited.expression.expression.text !== "Promise" ||
-    awaited.expression.name.text !== "all" ||
-    awaited.arguments.length !== 1
-  ) {
+  const awaited = unwrapAwait(expr);
+  if (awaited.name !== "CallExpression") return undefined;
+  const callParts = significantChildren(awaited);
+  if (callParts.length !== 2) return undefined;
+  const calleeChain = extractMemberChain(callParts[0]!, source);
+  if (!calleeChain || calleeChain.length !== 2 || calleeChain[0] !== "Promise" || calleeChain[1] !== "all") {
     return undefined;
   }
-  const firstArg = awaited.arguments[0];
-  if (!firstArg || !ts.isArrayLiteralExpression(firstArg)) {
+  const args = extractCallArgNodes(awaited);
+  if (!args || args.length !== 1 || args[0]?.name !== "ArrayExpression") return undefined;
+
+  const arrayParts = significantChildren(args[0]);
+  if (arrayParts.length < 2 || arrayParts[0]?.name !== "[" || arrayParts[arrayParts.length - 1]?.name !== "]") {
     return undefined;
   }
   const calls: ZeroVmCall[] = [];
-  for (const el of firstArg.elements) {
-    if (ts.isSpreadElement(el) || ts.isOmittedExpression(el)) return undefined;
-    const call = parseDirectCall(el, constEnv, strings, allowedRoots, unavailable, canonicalFields);
+  let expectExpr = true;
+  for (let i = 1; i < arrayParts.length - 1; i++) {
+    const el = arrayParts[i]!;
+    if (el.name === ",") {
+      if (expectExpr) return undefined;
+      expectExpr = true;
+      continue;
+    }
+    if (!expectExpr || el.name === "Spread") return undefined;
+    const call = parseDirectCall(el, source, constEnv, strings, allowedRoots, unavailable, canonicalFields);
     if (!call) return undefined;
     calls.push(call);
+    expectExpr = false;
   }
   return calls.length > 0 ? calls : undefined;
+};
+
+const returnExpressionOf = (stmt: SyntaxNode): SyntaxNode | undefined => {
+  if (stmt.name !== "ReturnStatement") return undefined;
+  const parts = significantChildren(stmt);
+  if (parts.length < 2 || parts[0]?.name !== "return") return undefined;
+  const expr = parts[1]!;
+  return expr.name === ";" ? undefined : expr;
 };
 
 /**
@@ -309,25 +252,20 @@ export const detectZeroVmPlan = (
   if (/\b(?:for|while|switch|try|catch|class|function|throw|new|print|console)\b/.test(code)) {
     return undefined;
   }
-  let sf: ts.SourceFile;
-  try {
-    sf = ts.createSourceFile(
-      "zero-vm.ts",
-      wrapFabricGuestCode(code),
-      ts.ScriptTarget.ES2022,
-      true,
-      ts.ScriptKind.TS,
-    );
-  } catch {
+  const wrapped = wrapFabricGuestCode(code);
+  const tree = tsLezerParser.parse(wrapped);
+  // Bail cleanly on any syntax error so full checker produces exact diagnostics.
+  if (hasSyntaxError(tree.topNode)) return undefined;
+
+  const topStmts = significantChildren(tree.topNode);
+  if (topStmts.length !== 1 || topStmts[0]?.name !== "FunctionDeclaration") return undefined;
+  const fnBlock = significantChildren(topStmts[0]).find((child) => child.name === "Block");
+  if (!fnBlock) return undefined;
+  const blockChildren = significantChildren(fnBlock);
+  if (blockChildren.length < 2 || blockChildren[0]?.name !== "{" || blockChildren[blockChildren.length - 1]?.name !== "}") {
     return undefined;
   }
-  // Bail cleanly on any syntax error so full tsc produces exact diagnostics.
-  if ((sf as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics?.length) {
-    return undefined;
-  }
-  const fn = sf.statements[0];
-  if (!fn || !ts.isFunctionDeclaration(fn) || !fn.body) return undefined;
-  const stmts = fn.body.statements;
+  const stmts = blockChildren.slice(1, -1).filter((stmt) => stmt.name !== "EmptyStatement");
   if (stmts.length === 0) return undefined;
 
   const unavailable = options.unavailableProviders ?? new Set<string>();
@@ -339,22 +277,23 @@ export const detectZeroVmPlan = (
   const constEnv = new Map<string, unknown>();
   let idx = 0;
   while (idx < stmts.length - 1) {
-    const s = stmts[idx]!;
-    if (!ts.isVariableStatement(s) || (s.declarationList.flags & ts.NodeFlags.Const) === 0) break;
+    const parsed = parseVariableDeclaration(stmts[idx]!, wrapped);
+    if (!parsed || parsed.keyword !== "const" || parsed.declarators.length === 0) break;
     let allStatic = true;
-    for (const d of s.declarationList.declarations) {
-      if (!ts.isIdentifier(d.name) || !d.initializer) {
+    for (const decl of parsed.declarators) {
+      if (decl.target.name !== "VariableDefinition" || !decl.initializer) {
         allStatic = false;
         break;
       }
+      const name = wrapped.slice(decl.target.from, decl.target.to);
       // Shadowing a provider root disqualifies Zero-VM bypass.
-      if (allowedRoots.has(d.name.text)) return undefined;
-      const ev = evalStatic(d.initializer, constEnv, strings);
+      if (allowedRoots.has(name)) return undefined;
+      const ev = evalStaticLezerExpr(decl.initializer, { source: wrapped, constEnv, strings });
       if (!ev.ok) {
         allStatic = false;
         break;
       }
-      constEnv.set(d.name.text, ev.value);
+      constEnv.set(name, ev.value);
     }
     if (!allStatic) break;
     idx++;
@@ -362,10 +301,11 @@ export const detectZeroVmPlan = (
 
   // Pattern A: `return await ns.fn(...)` or `return await Promise.all([...])`
   if (idx === stmts.length - 1) {
-    const last = stmts[idx]!;
-    if (!ts.isReturnStatement(last) || !last.expression) return undefined;
+    const retExpr = returnExpressionOf(stmts[idx]!);
+    if (!retExpr) return undefined;
     const single = parseDirectCall(
-      last.expression,
+      retExpr,
+      wrapped,
       constEnv,
       strings,
       allowedRoots,
@@ -374,7 +314,8 @@ export const detectZeroVmPlan = (
     );
     if (single) return { kind: "single", call: single };
     const all = parsePromiseAll(
-      last.expression,
+      retExpr,
+      wrapped,
       constEnv,
       strings,
       allowedRoots,
@@ -387,29 +328,39 @@ export const detectZeroVmPlan = (
 
   // Pattern B: `const [a, b] = await Promise.all([...]); return { a, b };`
   if (idx === stmts.length - 2) {
-    const declStmt = stmts[idx]!;
-    const retStmt = stmts[idx + 1]!;
+    const declParsed = parseVariableDeclaration(stmts[idx]!, wrapped);
+    const retExpr = returnExpressionOf(stmts[idx + 1]!);
     if (
-      !ts.isVariableStatement(declStmt) ||
-      (declStmt.declarationList.flags & ts.NodeFlags.Const) === 0 ||
-      declStmt.declarationList.declarations.length !== 1 ||
-      !ts.isReturnStatement(retStmt) ||
-      !retStmt.expression ||
-      !ts.isObjectLiteralExpression(retStmt.expression)
+      !declParsed ||
+      declParsed.keyword !== "const" ||
+      declParsed.declarators.length !== 1 ||
+      !retExpr ||
+      retExpr.name !== "ObjectExpression"
     ) {
       return undefined;
     }
-    const decl = declStmt.declarationList.declarations[0]!;
-    if (!ts.isArrayBindingPattern(decl.name) || !decl.initializer) return undefined;
+    const decl = declParsed.declarators[0]!;
+    if (decl.target.name !== "ArrayPattern" || !decl.initializer) return undefined;
+    const patParts = significantChildren(decl.target);
+    if (patParts.length < 2 || patParts[0]?.name !== "[" || patParts[patParts.length - 1]?.name !== "]") {
+      return undefined;
+    }
     const bindingNames: string[] = [];
-    for (const el of decl.name.elements) {
-      if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name) || el.dotDotDotToken || el.initializer) {
-        return undefined;
+    let expectIdent = true;
+    for (let i = 1; i < patParts.length - 1; i++) {
+      const el = patParts[i]!;
+      if (el.name === ",") {
+        if (expectIdent) return undefined;
+        expectIdent = true;
+        continue;
       }
-      bindingNames.push(el.name.text);
+      if (!expectIdent || el.name !== "VariableDefinition") return undefined;
+      bindingNames.push(wrapped.slice(el.from, el.to));
+      expectIdent = false;
     }
     const calls = parsePromiseAll(
       decl.initializer,
+      wrapped,
       constEnv,
       strings,
       allowedRoots,
@@ -418,20 +369,41 @@ export const detectZeroVmPlan = (
     );
     if (!calls || calls.length !== bindingNames.length) return undefined;
     const indexByName = new Map(bindingNames.map((name, i) => [name, i]));
+    const objParts = significantChildren(retExpr);
+    if (objParts.length < 2 || objParts[0]?.name !== "{" || objParts[objParts.length - 1]?.name !== "}") {
+      return undefined;
+    }
     const propertyMap: Array<{ key: string; index: number }> = [];
-    for (const prop of retStmt.expression.properties) {
-      if (ts.isShorthandPropertyAssignment(prop)) {
-        const index = indexByName.get(prop.name.text);
+    for (let i = 1; i < objParts.length - 1; i++) {
+      const prop = objParts[i]!;
+      if (prop.name === ",") continue;
+      if (prop.name !== "Property") return undefined;
+      const pParts = significantChildren(prop);
+      if (pParts.length === 1 && pParts[0]?.name === "PropertyDefinition") {
+        const key = wrapped.slice(pParts[0].from, pParts[0].to);
+        const index = indexByName.get(key);
         if (index === undefined) return undefined;
-        propertyMap.push({ key: prop.name.text, index });
+        propertyMap.push({ key, index });
       } else if (
-        ts.isPropertyAssignment(prop) &&
-        (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) &&
-        ts.isIdentifier(prop.initializer)
+        pParts.length === 3 &&
+        pParts[1]?.name === ":" &&
+        pParts[2]?.name === "VariableName"
       ) {
-        const index = indexByName.get(prop.initializer.text);
+        const keyNode = pParts[0]!;
+        let key: string | undefined;
+        if (keyNode.name === "PropertyDefinition") {
+          key = wrapped.slice(keyNode.from, keyNode.to);
+        } else if (keyNode.name === "String") {
+          const rawKey = wrapped.slice(keyNode.from, keyNode.to);
+          const ev = evalStaticLezerExpr(keyNode, { source: wrapped, constEnv, strings });
+          if (ev.ok && typeof ev.value === "string") key = ev.value;
+          else void rawKey;
+        }
+        if (key === undefined) return undefined;
+        const valName = wrapped.slice(pParts[2].from, pParts[2].to);
+        const index = indexByName.get(valName);
         if (index === undefined) return undefined;
-        propertyMap.push({ key: prop.name.text, index });
+        propertyMap.push({ key, index });
       } else {
         return undefined;
       }

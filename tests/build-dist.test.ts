@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildDist, swapIntoPlace } from "../scripts/build-dist.mjs";
+import { buildDist, resolveDeclarationStep, swapIntoPlace } from "../scripts/build-dist.mjs";
+import { findFtlTsExecutable, resolveTsCompiler } from "../scripts/resolve-ts-compiler.mjs";
 
 const temporary: string[] = [];
 afterEach(() => { for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -113,8 +114,59 @@ describe("build-dist", () => {
 
   it("is what the package build runs, with no step that deletes dist/ first", () => {
     const root = fileURLToPath(new URL("../", import.meta.url));
-    const build = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).scripts.build as string;
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    const build = manifest.scripts.build as string;
     expect(build).toContain("node scripts/build-dist.mjs");
     expect(build).not.toMatch(/rmSync|rm -rf|rimraf/);
+    // Release prepack must stay pinned to canonical tsc even if PI_FABRIC_TSC is set.
+    expect(manifest.scripts.prepack).toContain("scripts/typecheck.mjs --compiler=tsc");
+    expect(manifest.scripts.prepack).toContain("scripts/build-dist.mjs --compiler=tsc");
+  });
+
+  it("resolves tsc by default and supports opt-in ftl-ts / auto compiler selection", () => {
+    const dir = packageRoot();
+    const binDir = path.join(dir, "bin");
+    const ftlcHome = path.join(dir, "ftlc-home");
+    const ftlcBinDir = path.join(ftlcHome, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(ftlcBinDir, { recursive: true });
+    const fakeFtlName = process.platform === "win32" ? "ftl-ts.exe" : "ftl-ts";
+    const fakeFtl = path.join(binDir, fakeFtlName);
+    fs.writeFileSync(fakeFtl, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const fakeHomeFtl = path.join(ftlcBinDir, fakeFtlName);
+    fs.writeFileSync(fakeHomeFtl, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const emptyEnv = { PATH: "" };
+    // Default is always canonical tsc.
+    expect(resolveTsCompiler({ env: emptyEnv, homeDir: dir, tscPath: "/tsc.js" })).toEqual({
+      kind: "tsc",
+      command: process.execPath,
+      argsPrefix: ["/tsc.js"],
+    });
+    // Auto falls back cleanly to tsc when ftl-ts is absent.
+    expect(resolveTsCompiler({ requested: "auto", env: emptyEnv, homeDir: dir, tscPath: "/tsc.js" }).kind).toBe("tsc");
+    // Auto picks ftl-ts from PATH when present.
+    expect(resolveTsCompiler({ requested: "auto", env: { PATH: binDir }, homeDir: dir, tscPath: "/tsc.js" })).toEqual({
+      kind: "ftl-ts",
+      command: fakeFtl,
+      argsPrefix: [],
+    });
+    // Auto picks ftl-ts from FTLC_INSTALL/bin when not on PATH.
+    expect(findFtlTsExecutable({ env: { PATH: "", FTLC_INSTALL: ftlcHome }, homeDir: dir })).toBe(fakeHomeFtl);
+    // Explicit CLI --compiler=tsc overrides PI_FABRIC_TSC=ftl-ts.
+    expect(resolveTsCompiler({
+      requested: "tsc",
+      env: { PATH: binDir, PI_FABRIC_TSC: "ftl-ts" },
+      homeDir: dir,
+      tscPath: "/tsc.js",
+    }).kind).toBe("tsc");
+    // Explicit ftl-ts fails loudly when unavailable.
+    expect(() => resolveTsCompiler({ requested: "ftl-ts", env: emptyEnv, homeDir: dir, tscPath: "/tsc.js" })).toThrow(/no executable 'ftl-ts' binary was found/i);
+    // Invalid selector fails loudly.
+    expect(() => resolveTsCompiler({ requested: "bogus-compiler", env: emptyEnv, homeDir: dir, tscPath: "/tsc.js" })).toThrow(/Invalid TypeScript compiler/);
+    // Declaration step uses the resolved compiler cleanly.
+    expect(resolveDeclarationStep(".dist-stage", { requested: "auto", env: { PATH: binDir }, homeDir: dir })).toEqual([
+      fakeFtl, "-p", "tsconfig.build.json", "--emitDeclarationOnly", "--outDir", ".dist-stage",
+    ]);
   });
 });

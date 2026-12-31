@@ -100,6 +100,7 @@ const lazy = [
   "runtime/quickjs-runtime.js",
   "runtime/zero-vm-bypass.js",
   "runtime/exec-journal.js",
+  "runtime/transpile.js",
   "runtime/type-checker.js",
   "speculation/scanner.js",
   "speculation/python-scanner.js",
@@ -276,7 +277,7 @@ const startupBytes = [...startupFiles].reduce((sum, file) => sum + Buffer.byteLe
 if (startupBytes > 1000 * 1024 || startupFiles.size > 41) {
   throw new Error(`Startup static graph grew beyond its budget: ${startupBytes} bytes in ${startupFiles.size} files`);
 }
-const optionalPackages = ["diff", "yaml", "@lezer/python", "shiki", "@shikijs/langs", "@shikijs/themes", "typescript", "mcporter", "jev-fabric", "@earendil-works/pi-durable", "@earendil-works/chord", "pi-fabric-worker-sdk"];
+const optionalPackages = ["diff", "yaml", "@lezer/python", "@lezer/javascript", "shiki", "@shikijs/langs", "@shikijs/themes", "typescript", "mcporter", "jev-fabric", "@earendil-works/pi-durable", "@earendil-works/chord", "pi-fabric-worker-sdk"];
 for (const file of startupFiles) {
   for (const match of readFileSync(file, "utf8").matchAll(staticImport)) {
     if (optionalPackages.some(name => match[1] === name || match[1]?.startsWith(`${name}/`))) {

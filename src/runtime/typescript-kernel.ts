@@ -1,4 +1,8 @@
-import type { FabricExecutorRuntime, FabricExecutorTypeCheckMode } from "../config.js";
+import type {
+  FabricExecutorRuntime,
+  FabricExecutorTypeCheckEngine,
+  FabricExecutorTypeCheckMode,
+} from "../config.js";
 import type { FabricGuestTypeSources } from "../protocol.js";
 import type { FabricKernelRuntime, FabricHostCall, FabricSandboxOptions } from "./kernel.js";
 import { QuickJsRuntime } from "./quickjs-runtime.js";
@@ -37,6 +41,8 @@ export class TypeScriptKernelRuntime implements FabricKernelRuntime {
     includeTypeCorrectness = false,
     codemodeProfile: "additive" | "native" = "additive",
     typeCheckMode: FabricExecutorTypeCheckMode = "full",
+    typeCheckEngine: FabricExecutorTypeCheckEngine = "auto",
+    ftlTsBinary?: string,
   ): { code: string; checked: FabricTypeCheckResult } {
     // Native scripts are JavaScript, not repaired/type-checked TypeScript.
     // Dispatch still validates every tool argument and applies all policy.
@@ -50,13 +56,18 @@ export class TypeScriptKernelRuntime implements FabricKernelRuntime {
       dynamic: buildDynamicGuestDeclarations(sources),
       ...(coreOverrides ? { coreOverrides } : {}),
     });
+    const engineOptions = {
+      engine: typeCheckEngine,
+      ...(ftlTsBinary ? { ftlTsBinary } : {}),
+    };
     const checked = typeCheckMode === "fast" && !includeTypeCorrectness
       ? fastTypeCheckFabricCode(code, declarations, {
           unavailableGlobals: unavailable,
           providerGlobals: sources.providers?.map((entry) => entry.provider) ?? [],
           includeTypeCorrectness,
+          ...engineOptions,
         })
-      : typeCheckFabricCode(code, declarations, includeTypeCorrectness);
+      : typeCheckFabricCode(code, declarations, includeTypeCorrectness, engineOptions);
     return { code, checked };
   }
 
@@ -66,6 +77,8 @@ export class TypeScriptKernelRuntime implements FabricKernelRuntime {
     unavailable: string[];
     codemodeProfile: "additive" | "native";
     typeCheckMode: FabricExecutorTypeCheckMode;
+    typeCheckEngine?: FabricExecutorTypeCheckEngine;
+    ftlTsBinary?: string;
     piToolCanonicalFields?: Record<string, string[]>;
     nativeStoreEnabled?: boolean;
     providerGlobals?: readonly string[];
@@ -83,9 +96,15 @@ export class TypeScriptKernelRuntime implements FabricKernelRuntime {
       memoryLimitBytes: options.memoryLimitBytes,
     });
     if (options.codemodeProfile !== "native" && options.typeCheckMode === "full") {
-      prewarmTypeChecker(guestTypeDeclarations(options.fullCodeMode, {
-        excludeGlobals: options.unavailable,
-      }));
+      prewarmTypeChecker(
+        guestTypeDeclarations(options.fullCodeMode, {
+          excludeGlobals: options.unavailable,
+        }),
+        {
+          engine: options.typeCheckEngine ?? "auto",
+          ...(options.ftlTsBinary ? { ftlTsBinary: options.ftlTsBinary } : {}),
+        },
+      );
     }
   }
 

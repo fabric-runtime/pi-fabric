@@ -326,6 +326,8 @@ interface PrecompiledProgramEntry {
   fullCodeMode: boolean;
   codemodeProfile: "additive" | "native";
   typeCheckMode: "full" | "fast";
+  typeCheckEngine: "auto" | "tsc" | "ftl-ts";
+  ftlTsBinary: string;
   preparedCode: string;
   checked: FabricTypeCheckResult;
   guestTypeSources: FabricGuestTypeSources;
@@ -457,6 +459,8 @@ export class FabricExecutionService {
           unavailable,
           codemodeProfile: executor.codemodeProfile,
           typeCheckMode: executor.typeCheck,
+          typeCheckEngine: executor.typeCheckEngine,
+          ftlTsBinary: executor.ftlTs.binary,
           piToolCanonicalFields,
           nativeStoreEnabled: this.nativeCodemode.persistenceAvailable,
           providerGlobals,
@@ -485,6 +489,8 @@ export class FabricExecutionService {
     const effectiveFullCodeMode = this.config.fullCodeMode || enforce;
     const codemodeProfile = this.config.executor.codemodeProfile;
     const typeCheckMode = this.config.executor.typeCheck;
+    const typeCheckEngine = this.config.executor.typeCheckEngine;
+    const ftlTsBinary = this.config.executor.ftlTs.binary;
     void (async () => {
       let runtime = this.#runtimeKind === runtimeKind ? this.#runtime : undefined;
       if (!runtime) {
@@ -516,6 +522,8 @@ export class FabricExecutionService {
         false,
         codemodeProfile,
         typeCheckMode,
+        typeCheckEngine,
+        ftlTsBinary,
       );
       this.#precompiled = {
         toolCallId,
@@ -524,6 +532,8 @@ export class FabricExecutionService {
         fullCodeMode: effectiveFullCodeMode,
         codemodeProfile,
         typeCheckMode,
+        typeCheckEngine,
+        ftlTsBinary,
         preparedCode,
         checked,
         guestTypeSources,
@@ -697,7 +707,9 @@ export class FabricExecutionService {
         pre.runtimeKind === runtimeKind &&
         pre.fullCodeMode === effectiveFullCodeMode &&
         pre.codemodeProfile === codemodeProfile &&
-        pre.typeCheckMode === this.config.executor.typeCheck
+        pre.typeCheckMode === this.config.executor.typeCheck &&
+        pre.typeCheckEngine === this.config.executor.typeCheckEngine &&
+        pre.ftlTsBinary === this.config.executor.ftlTs.binary
       ) {
         this.#precompiled = undefined;
         guestTypeSources = pre.guestTypeSources;
@@ -726,6 +738,8 @@ export class FabricExecutionService {
           false,
           codemodeProfile,
           this.config.executor.typeCheck,
+          this.config.executor.typeCheckEngine,
+          this.config.executor.ftlTs.binary,
         ));
       }
     } else if (python) {

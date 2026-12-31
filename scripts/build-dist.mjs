@@ -12,9 +12,9 @@
 // in source maps and node_modules resolution are the same after the move.
 import { existsSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveTsCompiler } from "./resolve-ts-compiler.mjs";
 
 const STAGED = /^\.dist-(?:build|old)-(\d+)(?:-\d+)?$/;
 // Windows reports EPERM, EBUSY or EACCES while another process briefly holds a
@@ -124,16 +124,30 @@ export function buildDist({ root, steps, stage = join(root, `.dist-build-${proce
   }
 }
 
+export function resolveDeclarationStep(outdir, options = {}) {
+  const compiler = resolveTsCompiler(options);
+  return [compiler.command, ...compiler.argsPrefix, "-p", "tsconfig.build.json", "--emitDeclarationOnly", "--outDir", outdir];
+}
+
 // Node resolves the main module's URL through realpathSync; compare the same way
 // so a checkout reached through a symlink or junction still builds.
 const main = process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (main) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  const tsc = createRequire(import.meta.url).resolve("typescript/bin/tsc");
+  let requestedCompiler;
+  for (let i = 2; i < process.argv.length; i += 1) {
+    const arg = process.argv[i];
+    if (arg === "--compiler" && i + 1 < process.argv.length) {
+      requestedCompiler = process.argv[++i];
+    } else if (arg.startsWith("--compiler=")) {
+      requestedCompiler = arg.slice("--compiler=".length);
+    }
+  }
+  const compiler = resolveTsCompiler({ requested: requestedCompiler });
   buildDist({
     root,
     steps: (outdir) => [
-      [process.execPath, tsc, "-p", "tsconfig.build.json", "--emitDeclarationOnly", "--outDir", outdir],
+      [compiler.command, ...compiler.argsPrefix, "-p", "tsconfig.build.json", "--emitDeclarationOnly", "--outDir", outdir],
       [process.execPath, "scripts/build.mjs", "--outdir", outdir],
       [process.execPath, "scripts/build-native-proxy.mjs", "--outdir", outdir],
       [process.execPath, "scripts/assert-build-artifacts.mjs", "--dist", outdir],

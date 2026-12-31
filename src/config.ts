@@ -61,6 +61,7 @@ export type FabricResultFormat = "auto" | "yaml" | "json" | "text";
 export type FabricPrewalkMode = "in-place" | "trajectory";
 export type FabricExecutorRuntime = "quickjs" | "node-process" | "bun-process";
 export type FabricExecutorTypeCheckMode = "full" | "fast";
+export type FabricExecutorTypeCheckEngine = "auto" | "tsc" | "ftl-ts";
 export type FabricConfigScope = "global" | "project";
 type FabricCompactionEngine = "pi" | "fabric";
 type FabricActorScope = "project" | "session";
@@ -83,6 +84,10 @@ interface FabricExecutorConfig {
   codemodeProfile: "additive" | "native";
   /** TypeScript pre-execution gate: "full" (default, incremental tsc) or "fast" (Node C++ stripTypeScriptTypes + lexical global guard with tsc fallback on error). */
   typeCheck: FabricExecutorTypeCheckMode;
+  /** TypeScript checker engine: "auto" (use ftl-ts when installed, falling back to tsc), "tsc" (bundled JS tsc only), or "ftl-ts" (prefer ftl-ts with safe tsc fallback). */
+  typeCheckEngine: FabricExecutorTypeCheckEngine;
+  /** Optional external ftl-ts binary configuration (`binary: ""` auto-discovers PATH, $FTLC_INSTALL/bin, ~/.ftlc/bin). */
+  ftlTs: { binary: string };
   /** Bypass tsc + QuickJS for pure literal single-call or flat Promise.all forwarding programs while preserving the full registry/approval/audit pipeline. */
   zeroVmBypass: boolean;
   /** Use the zero-heap C11 posix_spawn forwarder for simple direct non-shell pi.bash commands on POSIX. */
@@ -649,6 +654,8 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     runtime: "quickjs",
     codemodeProfile: "additive",
     typeCheck: "full",
+    typeCheckEngine: "auto",
+    ftlTs: { binary: "" },
     zeroVmBypass: true,
     nativeExecForwarder: true,
     timeoutMs: 120_000,
@@ -1094,6 +1101,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
   const executor = objectValue(input.executor);
   const cpython = objectValue(executor.cpython);
   const jevFabric = objectValue(executor.jevFabric);
+  const ftlTs = objectValue(executor.ftlTs);
   const executorKernel = executorKernelValue(executor.kernel, DEFAULT_FABRIC_CONFIG.executor.kernel);
   const executorMaxTimeoutMs = boundedInteger(
     executor.maxTimeoutMs,
@@ -1244,6 +1252,13 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
       runtime: executorRuntime,
       codemodeProfile: executor.codemodeProfile === "native" ? "native" : "additive",
       typeCheck: executor.typeCheck === "fast" ? "fast" : "full",
+      typeCheckEngine:
+        executor.typeCheckEngine === "tsc" || executor.typeCheckEngine === "ftl-ts" || executor.typeCheckEngine === "auto"
+          ? executor.typeCheckEngine
+          : DEFAULT_FABRIC_CONFIG.executor.typeCheckEngine,
+      ftlTs: {
+        binary: stringValue(ftlTs.binary)?.trim() ?? DEFAULT_FABRIC_CONFIG.executor.ftlTs.binary,
+      },
       zeroVmBypass: booleanValue(
         executor.zeroVmBypass,
         DEFAULT_FABRIC_CONFIG.executor.zeroVmBypass,

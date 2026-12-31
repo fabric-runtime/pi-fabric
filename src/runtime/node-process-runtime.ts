@@ -8,7 +8,6 @@ import { guestSetupSource } from "./quickjs-runtime.js";
 import type { FabricHostCall, FabricSandboxOptions, FabricSandboxResult } from "./kernel.js";
 import { NODE_PROCESS_CHILD_SOURCE } from "./node-process-child-source.js";
 import { createGuestStackMap, remapGuestErrorText } from "./guest-stack-map.js";
-import { transpileFabricCodeWithSourceMap } from "./type-checker.js";
 import {
   resolveScriptRuntime,
   resolveScriptRuntimeSync,
@@ -308,7 +307,7 @@ export class NodeProcessRuntime {
     let partialChars = 0;
 
     const guestBundle = options.transpiledCode === undefined
-      ? transpileFabricCodeWithSourceMap(code)
+      ? (await import("./transpile.js")).transpileFabricCodeWithSourceMap(code)
       : { code: options.transpiledCode, sourceMap: options.transpiledSourceMap };
     const guestStackMap = createGuestStackMap(guestBundle.sourceMap);
     const guestLineCount = guestBundle.code.split("\n").length;

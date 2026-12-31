@@ -89,7 +89,9 @@
     "proof:dist": "node scripts/smoke-verified-kernels.mjs",
     "benchmark:verification": "node scripts/benchmark-verification.mjs",
     "build": "bun run proof:artifact && node scripts/build-dist.mjs",
-    "typecheck": "tsc --noEmit",
+    "build:fast": "bun run proof:artifact && node scripts/build-dist.mjs --compiler=auto",
+    "typecheck": "node scripts/typecheck.mjs",
+    "typecheck:fast": "node scripts/typecheck.mjs --compiler=auto",
     "test:pi1": "bun run build && vitest run tests/pi1-sdk.test.ts tests/pi1-public-contract.test.ts tests/pi110-compaction-contract.test.ts",
     "test:jev:live": "PI_FABRIC_JEV_LIVE=1 vitest run tests/jev-live.test.ts",
     "test:jev:dist": "node scripts/smoke-jev.mjs",
@@ -112,7 +114,7 @@
     "lint:dead": "knip --no-gitignore",
     "assert:lazy-graph": "node scripts/assert-lazy-graph-host-free.mjs",
     "assert:build-artifacts": "node scripts/assert-build-artifacts.mjs",
-    "prepack": "bun run proof:check && bun run typecheck && bun run build && node scripts/bundle-pi-packages.mjs"
+    "prepack": "bun run proof:check && node scripts/typecheck.mjs --compiler=tsc && bun run proof:artifact && node scripts/build-dist.mjs --compiler=tsc && node scripts/bundle-pi-packages.mjs"
   },
   "keywords": [
     "pi-package",
@@ -158,6 +160,7 @@
     "@earendil-works/pi-durable": "1.12.0",
     "@jitl/quickjs-singlefile-mjs-release-sync": "^0.32.0",
     "@lezer/common": "^1.5.2",
+    "@lezer/javascript": "^1.5.8",
     "@lezer/python": "^1.1.19",
     "@pydantic/monty": "0.0.23",
     "@shikijs/langs": "4.4.3",

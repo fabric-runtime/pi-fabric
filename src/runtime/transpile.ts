@@ -1,11 +1,10 @@
 import ts from "typescript";
+import { wrapFabricGuestCode } from "./wrap-guest-code.js";
 
 // Guest transpilation without the type checker's compiler host: no node:path or
 // file system, so the QuickJS kernel loads in a Cloudflare Worker too.
 
-/** Guest programs execute inside this wrapper; user code starts on wrapped line 2. */
-export const wrapFabricGuestCode = (code: string): string =>
-  `async function __piFabricMain() {\n${code}\n}\n`;
+export { wrapFabricGuestCode };
 
 export interface FabricTranspileResult {
   code: string;

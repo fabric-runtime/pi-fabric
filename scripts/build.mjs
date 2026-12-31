@@ -156,6 +156,7 @@ const lazyEntryPoints = [
   "src/runtime/quickjs-runtime.ts",
   "src/runtime/zero-vm-bypass.ts",
   "src/runtime/exec-journal.ts",
+  "src/runtime/transpile.ts",
   "src/runtime/type-checker.ts",
   "src/speculation/scanner.ts",
   "src/speculation/python-scanner.ts",

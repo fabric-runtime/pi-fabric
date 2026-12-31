@@ -10,5 +10,6 @@ coverage/
 .pi/fabric/worktrees/
 .veda/
 *.log
+*.tsbuildinfo
 .DS_Store
 native-proof/target/
