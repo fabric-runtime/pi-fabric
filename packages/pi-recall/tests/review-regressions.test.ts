@@ -16,6 +16,7 @@ import path from "node:path";
 import { INDEX_DIR_ENV } from "../src/config.js";
 import { buildCliContext } from "../src/cli/context.js";
 import { runRecall } from "../src/cli/recall.js";
+import { runSessions } from "../src/cli/sessions.js";
 import { resolveMemoryId, runExpandCall } from "../src/cli/expand.js";
 import { presentRecall } from "../src/memory/context.js";
 import type { DigestShard, Shard } from "../src/memory/index.js";
@@ -526,5 +527,34 @@ describe("BM25 planned tokens", () => {
     const terms = plan.kind === "terms" ? plan.terms : [];
     expect(terms).toHaveLength(1);
     expect(bm25Score([shard], terms, {})).toHaveLength(1);
+  });
+});
+
+describe("session listing coverage", () => {
+  test("CLI warns when the index work budget leaves saved sessions unindexed", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "pi-recall-sessions-coverage-"));
+    try {
+      const agentDir = path.join(root, "agent");
+      const projectDir = path.join(agentDir, "sessions", "--tmp-recall-proj--");
+      mkdirSync(projectDir, { recursive: true });
+      for (const [index, id] of ["first", "second", "third"].entries()) {
+        writeSession(path.join(projectDir, `2026-11-11T0${index}-00-00-000Z_${id}.jsonl`), id, [`saved conversation ${id}`]);
+      }
+      const config = { indexDir: path.join(root, "index"), hotSessions: 0, maxSyncSessions: 1 };
+      const partial = await runSessions({ scope: "global" }, buildCliContext({ agentDir, config }));
+      expect(partial.ok).toBe(true);
+      expect(partial.lines[0]).toContain("count=3");
+      expect(partial.lines.filter(line => line.includes("entries=0"))).toHaveLength(2);
+      expect(partial.lines).toContain("coverage=incomplete indexed=1 eligible=3 stale=2 reasons=max_sync_sessions");
+      const complete = await runSessions(
+        { scope: "global" },
+        buildCliContext({ agentDir, config: { ...config, maxSyncSessions: 10 } }),
+      );
+      expect(complete.ok).toBe(true);
+      expect(complete.lines.filter(line => line.includes("entries=1"))).toHaveLength(3);
+      expect(complete.lines.some(line => line.startsWith("coverage="))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -332,7 +332,7 @@ export default function (pi: ExtensionAPI): void {
     name: "memory_sessions",
     exposure: "direct",
     label: "Memory sessions",
-    description: "List known sessions in scope with id, file, cwd, mtime, entry count, and hot/cold tier.",
+    description: "List known sessions in scope with id, file, cwd, mtime, entry count, and hot/cold tier. Incomplete index coverage is reported when counts may be partial.",
     parameters: Type.Object({
       source: SOURCE_PARAM,
       scope: Type.Optional(Type.String({ description: "session | project | global. Defaults to session." })),

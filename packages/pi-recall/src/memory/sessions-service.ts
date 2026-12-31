@@ -96,5 +96,10 @@ export async function processMemorySessions(
       lineageFingerprint: shard?.lineageFingerprint ?? digest?.lineageFingerprint ?? null,
     };
   });
-  return { scope: scope ?? "session", branches, sessions };
+  return {
+    scope: scope ?? "session",
+    branches,
+    sessions,
+    ...(index.coverage.complete ? {} : { coverage: index.coverage }),
+  };
 }

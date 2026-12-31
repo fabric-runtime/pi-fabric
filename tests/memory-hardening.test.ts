@@ -271,6 +271,48 @@ describe("memory query and pointer hardening", () => {
     expect(budget.coverage.reasons).toContain("max_sync_sessions");
   });
 
+  it("reports incomplete filesystem session listings when the index work budget is reached", async () => {
+    for (const id of ["first", "second", "third"]) {
+      seed(`${id}.jsonl`, id, [`saved conversation ${id}`]);
+    }
+    const listed = await provider({ hotSessions: 0, maxSyncSessions: 1 }).invoke(
+      "sessions",
+      { scope: "project" },
+      invocationContext(cwd),
+    ) as { sessions: Array<{ id: string; entryCount: number }>; coverage?: {
+      complete: boolean; indexedSessions: number; eligibleSessions: number; staleSessions: number; reasons: string[];
+    } };
+    expect(listed.sessions).toHaveLength(3);
+    expect(listed.sessions.filter((session) => session.entryCount === 0)).toHaveLength(2);
+    expect(listed.coverage).toMatchObject({
+      complete: false, indexedSessions: 1, eligibleSessions: 3, staleSessions: 2,
+      reasons: expect.arrayContaining(["max_sync_sessions"]),
+    });
+    const complete = await provider({ hotSessions: 0 }).invoke(
+      "sessions", { scope: "project" }, invocationContext(cwd),
+    ) as typeof listed;
+    expect(complete.sessions.every((session) => session.entryCount === 1)).toBe(true);
+    expect(complete.coverage).toBeUndefined();
+  });
+
+  it("declares the optional session coverage in the public action schema", async () => {
+    const descriptor = await provider().describe("sessions", invocationContext(cwd));
+    expect(descriptor?.outputSchema).toMatchObject({
+      properties: {
+        coverage: {
+          type: "object",
+          properties: {
+            complete: { type: "boolean" },
+            indexedSessions: { type: "number" },
+            eligibleSessions: { type: "number" },
+            staleSessions: { type: "number" },
+            reasons: { type: "array" },
+          },
+        },
+      },
+    });
+  });
+
   it("keeps unique-token cold caches within source ratio and configured hard bounds", async () => {
     const tokens = Array.from({ length: 2_000 }, (_, index) => `unique_${String(index).padStart(5, "0")}`);
     const file = seed("ratio.jsonl", "ratio", tokens.map((token) => `${token} context payload`));
