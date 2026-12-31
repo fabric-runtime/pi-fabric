@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FabricInvocationContext } from "../src/protocol.js";
-import { FabricShellJobStore } from "../src/core/shell-jobs.js";
+import { FabricShellJobStore, SHELL_READ_MAX_BYTES } from "../src/core/shell-jobs.js";
 import { PiToolsProvider } from "../src/providers/pi-tools-provider.js";
 import { TasksProvider } from "../src/providers/tasks-provider.js";
 const stores: FabricShellJobStore[] = [];
@@ -121,6 +121,47 @@ describe("tasks provider", () => {
     const done = await provider.invoke("watch", { id: job.id, match: "nothing" }, context);
     expect(done).toMatchObject({ reason: "finished", lines: [], more: false });
     expect(job.abort.signal.aborted).toBe(false);
+  });
+  it("waits for an incomplete UTF-8 character without spinning or consuming it", async () => {
+    const { store, provider } = setup();
+    const job = store.begin("bash", "server"); job.spill();
+    const character = Buffer.from("中");
+    job.append(Buffer.concat([Buffer.from("READY "), character.subarray(0, 2)]));
+    // Guard the real reader so a recurrence of the synchronous spin fails
+    // promptly instead of hanging the test worker (and its timeout).
+    const read = job.read.bind(job);
+    let reads = 0;
+    vi.spyOn(job, "read").mockImplementation((...args) => {
+      if (++reads > 8) throw new Error("watch repeatedly read without waiting");
+      return read(...args);
+    });
+    expect(await provider.invoke("watch", { id: job.id, match: "READY", timeoutMs: 10 }, context)).toMatchObject({ reason: "timeout", lines: [], nextCursor: 0 });
+    const controller = new AbortController();
+    const readsBeforeCancel = reads;
+    const cancelled = expect(provider.invoke("watch", { id: job.id, match: "READY" }, { ...context, signal: controller.signal })).rejects.toThrow("watch cancelled");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(reads).toBeGreaterThan(readsBeforeCancel);
+    controller.abort(new Error("watch cancelled"));
+    await cancelled;
+    const readsBeforeWake = reads;
+    const pending = provider.invoke("watch", { id: job.id, match: "READY", timeoutMs: 1000 }, context);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(reads).toBeGreaterThan(readsBeforeWake);
+    job.append(Buffer.concat([character.subarray(2), Buffer.from("\n")]));
+    expect(await pending).toMatchObject({ reason: "event", lines: ["READY 中"], nextCursor: job.written, more: false });
+    expect(job.abort.signal.aborted).toBe(false);
+  });
+  it("advances past a clipped line when a UTF-8 character straddles the read-page boundary", async () => {
+    const { store, provider } = setup();
+    const job = store.begin("bash", "server"); job.spill();
+    job.append(Buffer.concat([Buffer.alloc(SHELL_READ_MAX_BYTES - 1, 97), Buffer.from("中\nREADY\n")]));
+    const read = job.read.bind(job);
+    let reads = 0;
+    vi.spyOn(job, "read").mockImplementation((...args) => {
+      if (++reads > 8) throw new Error("watch repeatedly read without advancing");
+      return read(...args);
+    });
+    expect(await provider.invoke("watch", { id: job.id, match: "READY", timeoutMs: 1000 }, context)).toMatchObject({ reason: "event", lines: ["READY"], nextCursor: job.written, more: false });
   });
   it("cancels an in-flight watch without stopping its monitor or consuming an event", async () => {
     const { store, provider } = setup();
