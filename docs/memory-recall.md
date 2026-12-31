@@ -361,7 +361,10 @@ cache bytes. The cleanup byte budget is shared with
 `maxSyncSourceBytes`. Reaching a work budget stops additional indexing
 and sets `coverage.complete: false`. All eligible sessions remain
 counted. Fabric bounds every background job, and the index needs no
-database dependency.
+database dependency. When `memory.sessions` lists sessions whose index coverage
+is incomplete, it includes the same coverage report; an `entryCount` of zero
+for an unindexed session does not establish that the session is empty.
+Complete session listings omit this optional field.
 
 Query mode and no-query browse mode both discover every eligible session.
 `memory.maxSessions` limits session listing only. Search materialization

@@ -2,6 +2,7 @@
 // the fork's processMemorySessions verbatim; this is only the text rendering
 // in the same style as the recall/expand tiers.
 import type { MemoryProviderContext } from "../memory/request-context.js";
+import type { MemoryCoverage } from "../memory/index.js";
 import { processMemorySessions } from "../memory/sessions-service.js";
 import { normalizeMemoryArgs } from "../providers/memory-provider.js";
 
@@ -17,6 +18,7 @@ interface SessionsView {
     tier?: string;
     lineageFingerprint?: string | null;
   }>;
+  coverage?: MemoryCoverage;
   error?: { code?: string; message?: string };
 }
 
@@ -36,6 +38,18 @@ export const renderSessions = (response: unknown): { ok: boolean; lines: string[
   const lines = [
     `scope=${view.scope ?? "-"} branches=${view.branches ?? "-"} count=${sessions.length}`,
   ];
+  const coverage = view.coverage;
+  if (coverage?.complete === false) {
+    const parts = [
+      "coverage=incomplete",
+      `indexed=${coverage.indexedSessions}`,
+      `eligible=${coverage.eligibleSessions}`,
+    ];
+    if (coverage.staleSessions) parts.push(`stale=${coverage.staleSessions}`);
+    if (coverage.incompleteSessions) parts.push(`incomplete=${coverage.incompleteSessions}`);
+    if (coverage.reasons.length > 0) parts.push(`reasons=${coverage.reasons.join(",")}`);
+    lines.push(parts.join(" "));
+  }
   sessions.forEach((session, position) => {
     const parts = [
       `sid=${session.id ?? "-"}`,

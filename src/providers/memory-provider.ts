@@ -313,6 +313,7 @@ const sessionsOutputSchema: Record<string, unknown> = {
         ],
       },
     },
+    coverage: coverageOutputSchema,
     error: errorOutputSchema,
   },
 };
@@ -553,7 +554,7 @@ export const memoryActionDescriptors: FabricActionDescriptor[] = [
   },
   {
     name: "sessions",
-    description: "List known sessions in scope with id, file, cwd, mtime, entry count, and hot/cold tier.",
+    description: "List known sessions in scope with id, file, cwd, mtime, entry count, and hot/cold tier. Incomplete index coverage is reported when counts may be partial.",
     inputSchema: {
       type: "object",
       properties: {

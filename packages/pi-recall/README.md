@@ -30,6 +30,8 @@ planned; the code is ours.
   entry id, or operation address, with bounded lossless chunking and an exact
   role filter that rides the continuation.
 - **sessions** — scope-bounded session listing with tier/lineage metadata.
+  Incomplete index coverage is reported; zero entries in an unindexed session
+  does not establish that the session is empty.
 - **sources** — portable source registry; `fs` adapters walk any directory of
   session JSONL (multi-machine archives through rsync mounts).
 - **integrity** — expected-source-hash / expected-lineage-fingerprint
