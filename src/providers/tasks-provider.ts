@@ -96,7 +96,11 @@ export class TasksProvider implements FabricProvider {
     let cursor = after;
     let omittedBytes = 0;
     for (;;) {
+      const written = job.written;
       const page = job.read(cursor);
+      // Text reads may return fewer bytes than the raw page when its last
+      // character is incomplete. Distinguish a full raw page from the live tail.
+      const fullPage = written - page.offset >= SHELL_READ_MAX_BYTES;
       omittedBytes += page.omittedBytes;
       const text = page.text ?? "";
       let consumed = 0;
@@ -112,17 +116,19 @@ export class TasksProvider implements FabricProvider {
         if (line.includes(match)) lines.push(clean(line).slice(0, WATCH_LINE_CHARS));
       }
       // A single line longer than a page would stall the cursor; consume it as clipped.
-      if (consumed === 0 && page.bytes >= SHELL_READ_MAX_BYTES) consumed = text.length;
+      if (consumed === 0 && fullPage) consumed = text.length;
       cursor = page.offset + Buffer.byteLength(text.slice(0, consumed));
       const result = (reason: "event" | "finished" | "timeout") =>
         ({ task: job.info(), reason, lines, omittedBytes, more: cursor < job.written, nextCursor: cursor });
       if (lines.length) return result("event");
       if (page.eof) return result("finished");
-      // Bytes already past this page (a full page, or output that raced the read).
-      if (job.written > page.next) continue;
+      // Continue scanning only if another raw page is available. At the live
+      // tail, waiting on page.next could resolve immediately for bytes retained
+      // by the UTF-8 decoder, starving the task that would complete the character.
+      if (fullPage && written > page.next) continue;
       const remaining = deadline - Date.now();
       if (remaining <= 0) return result("timeout");
-      await job.whenOutput(page.next, remaining, signal);
+      await job.whenOutput(written, remaining, signal);
     }
   }
 }
