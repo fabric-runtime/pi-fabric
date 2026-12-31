@@ -32,7 +32,7 @@
         "@types/cross-spawn": "^6.0.6",
         "@types/node": "^26.1.2",
         "esbuild": "^0.25.12",
-        "gdp-wired": "0.76.0",
+        "gdp-wired": "0.77.0",
         "knip": "^6.29.0",
         "typebox": "1.3.27",
         "vitest": "^4.1.10",
@@ -590,7 +590,7 @@
 
     "gcp-metadata": ["gcp-metadata@8.1.2", "", { "dependencies": { "gaxios": "7.3.0", "google-logging-utils": "1.1.3", "json-bigint": "1.0.0" } }, "sha512-zV/5HKTfCeKWnxG0Dmrw51hEWFGfcF2xiXqcA3+J90WDuP0SvoiSO5ORvcBsifmx/FoIjgQN3oNOGaQ5PhLFkg=="],
 
-    "gdp-wired": ["gdp-wired@0.76.0", "", { "optionalDependencies": { "webgpu": "0.6.2" }, "peerDependencies": { "@gdp-ts/core": ">=0.1.0", "typescript": ">=5.0.0" }, "optionalPeers": ["@gdp-ts/core", "typescript"], "bin": { "gdp-wired": "dist/core/cli.js", "gdp-wired-check": "dist/interchange/cli.js", "gdp-wired-polyregular": "dist/research/polyregular/source-cli.js", "gdp-wired-agent-consult": "dist/core/agent-consult/cli.js" } }, "sha512-4mPNUYGo5AGw7W9/GfOI0eYX3KVRq1IopWmUMu5lSjMSTt1ygiZB1J5fslP9APN/Ct9nePxZrbtBQiQ6hjOE/Q=="],
+    "gdp-wired": ["gdp-wired@0.77.0", "", { "optionalDependencies": { "webgpu": "0.6.2" }, "peerDependencies": { "@gdp-ts/core": ">=0.1.0", "typescript": ">=5.0.0" }, "optionalPeers": ["@gdp-ts/core", "typescript"], "bin": { "gdp-wired": "dist/core/cli.js", "gdp-wired-check": "dist/interchange/cli.js", "gdp-wired-polyregular": "dist/research/polyregular/source-cli.js", "gdp-wired-agent-consult": "dist/core/agent-consult/cli.js" } }, "sha512-fUmbUPuyRLZanMXartEy4gAIybzKuEkgDfQIzp4rJ0Q9RwpaGdGU/j9JWbN7JnV6re5x+YP+JswYET+/SbXn4w=="],
 
     "get-east-asian-width": ["get-east-asian-width@1.6.0", "", {}, "sha512-QRbvDIbx6YklUe6RxeTeleMR0yv3cYH6PsPZHcnVn7xv7zO1BHN8r0XETu8n6Ye3Q+ahtSarc3WgtNWmehIBfA=="],
 
