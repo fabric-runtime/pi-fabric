@@ -11,7 +11,7 @@ loading a session.
 At a real turn boundary or committed compaction, Fabric consults core's
 `buildContextEntries()` and leaves every active-context entry untouched. Inactive
 message fields of at least 16 KiB (such as content, output and details) are
-serialized to a private temporary archive. Only those bulky fields become
+serialized to a private archive on disk. Only those bulky fields become
 synchronous read-through accessors backed by weak references. Entry and message
 objects, plus ordinary role/usage/timestamp metadata, stay resident and keep their
 identities. TPS and accounting can inspect metadata without hydrating the body.
@@ -40,10 +40,13 @@ other extensions are not replaced. Unsupported host adapters are skipped.
 - Paged objects are JSON snapshots, not cross-GC identity guarantees. Non-JSON payloads
   which fail serialization stay in memory. Small payloads and custom entries also
   remain resident. Metadata and active context are not bounded by this feature.
-- Archives use a private temporary directory and a mode-0600 file. Cold reads
-  use the descriptor that wrote the payload. On POSIX, Fabric removes the file
-  name and directory as soon as the file opens. Temporary-file cleanup cannot
-  remove the open file. Windows keeps the path until cleanup.
+- Archives use a private directory and a mode-0600 file under `fabric/history` in
+  Pi's agent directory. The system temp directory is not used there because many
+  Linux systems keep `/tmp` in RAM (tmpfs), where paging frees no memory. Windows
+  uses the system temp directory. Cold reads use the descriptor that wrote the
+  payload. On POSIX, Fabric removes the file name and directory as soon as the
+  file opens. Temporary-file cleanup cannot remove the open file. Windows keeps
+  the path until cleanup.
 - Paging passes share the newest archive. Once it reaches 64 MiB, the next
   payload starts a new archive. The last payload can push an archive past that
   threshold. Each archive uses one descriptor and holds its disk space until all
