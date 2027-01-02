@@ -274,7 +274,10 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     const signal = context.signal ? AbortSignal.any([controller.signal, context.signal]) : controller.signal;
     const run = { manager, controller, pending: Promise.resolve() };
     run.pending = import("./memory/history-paging.js")
-      .then(module => module.pageSessionHistory(manager, signal))
+      // Next to the session files, on a real disk: /tmp is often RAM on Linux. Windows cannot unlink an open
+      // archive, so a crash there still leaves it where the system cleans up.
+      .then(module => module.pageSessionHistory(manager, signal,
+        process.platform === "win32" ? {} : { directory: path.join(resolveAgentDir(), "fabric", "history") }))
       .then(() => undefined)
       .catch(error => {
         if (!signal.aborted) console.warn(`[pi-fabric] history paging failed: ${error instanceof Error ? error.message : String(error)}`);

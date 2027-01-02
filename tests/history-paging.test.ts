@@ -55,6 +55,31 @@ describe("inactive session payload paging", () => {
     } finally { cold.mockRestore(); opened.mockRestore(); }
   });
 
+  it("keeps archives in the requested directory and apart from those of other directories", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "history-paging-test-"));
+    const directory = path.join(root, "nested", "history");
+    const opened = vi.spyOn(fs, "openSync");
+    const cold = vi.spyOn(WeakRef.prototype, "deref").mockReturnValue(undefined);
+    try {
+      for (const options of [undefined, { directory }, undefined, { directory }]) {
+        const manager = SessionManager.inMemory();
+        const id = manager.appendMessage(message(large));
+        manager.appendCompaction("summary", null, 10000);
+        expect((await pageSessionHistory(manager, undefined, options)).entries).toBe(1);
+        const cached = Object.getOwnPropertyDescriptor(manager.getEntry(id)!, "message")!.value;
+        expect(cached.content).toBe(large);
+      }
+      const parents = opened.mock.calls.map(call => String(call[0])).filter(file => file.endsWith("payloads.jsonl"))
+        .map(file => path.dirname(path.dirname(file)));
+      expect(parents).toEqual([os.tmpdir(), directory]);
+      if (process.platform !== "win32") expect(fs.readdirSync(directory)).toEqual([]);
+    } finally {
+      cold.mockRestore(); opened.mockRestore();
+      __historyPagingTest.closeAllArchives();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("releases an aborted pass's writer lease", async () => {
     __historyPagingTest.setMaxArchiveBytes(1);
     try {

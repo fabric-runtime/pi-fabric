@@ -29,8 +29,9 @@ export const __historyPagingTest = {
 };
 
 class PayloadArchive implements HistoryPagingArchiveInspector {
-  readonly directory = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-history-"));
-  readonly file = path.join(this.directory, "payloads.jsonl");
+  readonly root: string;
+  readonly directory: string;
+  readonly file: string;
   fd: number | undefined;
   offset = 0;
   owners = 0;
@@ -38,7 +39,11 @@ class PayloadArchive implements HistoryPagingArchiveInspector {
   closed = false;
   private unlinked = false;
 
-  constructor() {
+  constructor(root: string) {
+    this.root = root;
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    this.directory = fs.mkdtempSync(path.join(root, "pi-fabric-history-"));
+    this.file = path.join(this.directory, "payloads.jsonl");
     try {
       this.fd = fs.openSync(this.file, "wx+", 0o600);
       if (process.platform !== "win32") {
@@ -168,12 +173,22 @@ function installPayload(owner: object, key: string, value: string | object, enum
 
 export interface HistoryPagingResult { entries: number; bytes: number }
 
+export interface HistoryPagingOptions {
+  /**
+   * Parent of the private archive directories, created when missing. Defaults to the system temp
+   * directory, which many Linux systems keep in RAM (tmpfs): payloads paged there free no memory.
+   */
+  directory?: string;
+}
+
 /** Invoked at actual turn/compaction boundaries, never registration or idle boot.
  * Cooperative work keeps abort from waiting for a full historical scan/write. */
 export async function pageSessionHistory(
   manager: ExtensionContext["sessionManager"],
   signal?: AbortSignal,
+  options: HistoryPagingOptions = {},
 ): Promise<HistoryPagingResult> {
+  const root = options.directory ?? os.tmpdir();
   const result = { entries: 0, bytes: 0 };
   if (signal?.aborted || typeof manager.buildContextEntries !== "function" || typeof manager.getEntries !== "function") return result;
   const active = new Set(manager.buildContextEntries().map(entry => entry.id));
@@ -207,8 +222,8 @@ export async function pageSessionHistory(
             if (!archive || archive.closed || archive.offset >= maxArchiveBytes) {
               archive?.finishWrites();
               archive = undefined;
-              const newest = [...openArchives].at(-1);
-              archive = newest && !newest.closed && newest.offset < maxArchiveBytes ? newest : new PayloadArchive();
+              const newest = [...openArchives].filter(open => open.root === root).at(-1);
+              archive = newest && !newest.closed && newest.offset < maxArchiveBytes ? newest : new PayloadArchive(root);
               archive.beginWrites();
             }
             const slot = archive.write(json);
